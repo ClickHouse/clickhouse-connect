@@ -383,6 +383,19 @@ class Enum(ClickHouseType):
     def _write_column_binary(self, column: Sequence | MutableSequence, dest: bytearray, ctx: InsertContext):
         lookup = self._name_map
         nullable = self.nullable
+        valid_codes = self._int_map
+
+        def check_codes(values):
+            for value in values:
+                if value is None or isinstance(value, str):
+                    continue
+                try:
+                    valid = value in valid_codes
+                except TypeError:
+                    continue
+                if not valid and not (nullable and value == 0):
+                    raise ctx.data_error(f"Enum code {value!r} is not defined in {self.name}") from None
+
         if isinstance(first_value(column, nullable), str):
             write_lookup = self._write_name_map
             try:
@@ -390,9 +403,11 @@ class Enum(ClickHouseType):
             except (KeyError, TypeError):
                 pass
             else:
+                check_codes(values)
                 write_array(self._array_type, values, dest, ctx.column_name)
                 return
         else:
+            check_codes(column)
             try:
                 if nullable:
                     column = [0 if value is None else value for value in column]
@@ -404,6 +419,7 @@ class Enum(ClickHouseType):
             column = [lookup[value] if isinstance(value, str) else 0 if value is None and nullable else value for value in column]
         except KeyError as ex:
             raise ctx.data_error(f"Enum label {ex.args[0]!r} is not defined in {self.name}") from None
+        check_codes(column)
         write_array(self._array_type, column, dest, ctx.column_name)
 
 

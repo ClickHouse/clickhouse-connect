@@ -77,3 +77,17 @@ def test_enum_write_lookup_preserves_name_map(enum_name, nullable):
     assert enum_type._write_name_map == ({"active": 1, "": 13, None: 0} if nullable else enum_type._name_map)
     if not nullable:
         assert enum_type._write_name_map is enum_type._name_map
+
+
+@pytest.mark.parametrize("enum_name", ["Enum8", "Enum16"])
+@pytest.mark.parametrize("column", [[5], [1, 5], ["active", 5], [None, 5]])
+def test_unknown_enum_code_is_rejected(enum_name, column):
+    enum_type = get_from_name(f"Nullable({enum_name}('active'=1))")
+    ctx = InsertContext("unused", ["status"], [enum_type])
+    ctx.start_column("status")
+    dest = bytearray(b"prefix")
+    with pytest.raises(DataError) as exc:
+        enum_type._write_column_binary(column, dest, ctx)
+    assert "status" in str(exc.value)
+    assert "5" in str(exc.value)
+    assert dest == b"prefix"
