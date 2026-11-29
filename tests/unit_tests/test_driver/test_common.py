@@ -2,7 +2,7 @@ import struct
 
 import pytest
 
-from clickhouse_connect.driver.common import write_array
+from clickhouse_connect.driver.common import SliceView, write_array
 from clickhouse_connect.driver.exceptions import DataError
 
 
@@ -141,3 +141,17 @@ def test_write_native_col_success(native_writer, code):
     dest = bytearray(b"prefix")
     assert native_writer(code, values, dest, "value") == 0
     assert dest == b"prefix" + struct.pack(f"<2{code}", *values)
+
+
+@pytest.mark.parametrize(
+    ("source_slice", "nested_slice", "expected"),
+    [
+        (slice(2, 8), slice(1, 3), [3, 4]),
+        (slice(2, 8), slice(-2, None), [6, 7]),
+        (slice(2, 8), slice(None, None, -1), [7, 6, 5, 4, 3, 2]),
+        (slice(1, 9, 2), slice(1, 3), [3, 5]),
+    ],
+)
+def test_slice_view_nested_slice(source_slice, nested_slice, expected):
+    view = SliceView(list(range(10)))[source_slice]
+    assert list(view[nested_slice]) == expected

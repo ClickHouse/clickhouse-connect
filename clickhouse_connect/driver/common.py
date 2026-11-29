@@ -304,7 +304,7 @@ class SliceView(Sequence):
 
     def __getitem__(self, i):
         if isinstance(i, slice):
-            return SliceView(self._source, i)
+            return SliceView(self, i)
         return self._source[self._range[i]]
 
     def __str__(self):
