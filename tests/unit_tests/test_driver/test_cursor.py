@@ -71,6 +71,32 @@ def test_fetchall_respects_cursor_position():
     assert empty_result == []
 
 
+@pytest.mark.parametrize("fetch", ["fetchone", "fetchmany", "fetchall"])
+def test_failed_execute_invalidates_previous_result(fetch):
+    client = create_mock_client([])
+    column_type = get_from_name("Int32")
+    client.query.side_effect = [
+        create_mock_query_result([(1,), (2,)], ["previous"], [column_type]),
+        DatabaseError("query failed"),
+        create_mock_query_result([(3,)], ["current"], [column_type]),
+    ]
+    cursor = Cursor(client)
+    cursor.execute("SELECT previous")
+    assert cursor.fetchone() == (1,)
+
+    with pytest.raises(DatabaseError, match="query failed"):
+        cursor.execute("SELECT invalid")
+
+    with pytest.raises(ProgrammingError, match="Cursor is not valid"):
+        getattr(cursor, fetch)()
+    assert cursor.description == []
+    assert cursor.rowcount == 0
+
+    cursor.execute("SELECT current")
+    assert cursor.fetchall() == [(3,)]
+    assert cursor.description[0][0] == "current"
+
+
 def test_fetchmany_respects_size_parameter():
     """Test that fetchmany() correctly handles the size parameter"""
     test_data = [

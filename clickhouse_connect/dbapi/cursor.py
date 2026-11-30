@@ -348,6 +348,13 @@ class Cursor:
         internal: bool = False,
         result_columns: Sequence[str] | Callable[[], Sequence[str] | None] | None = None,
     ) -> None:
+        # A failed query must not leave the previous result available to fetch.
+        self.data = None
+        self._rowcount = 0
+        self._ix = 0
+        self.names = []
+        self.types = []
+
         if pyformat_encoded and not parameters and isinstance(operation, str):
             # Per PEP 249 pyformat paramstyle, callers (e.g. SQLAlchemy) escape
             # literal percent signs as %% in operation strings.  When there are
@@ -373,11 +380,6 @@ class Cursor:
         self.data = query_result.result_set
         self._rowcount = len(self.data)
         self._summary.append(query_result.summary)
-
-        # Need to reset cursor _ix after performing an execute
-        self._ix = 0
-        self.names = []
-        self.types = []
 
         if query_result.column_names:
             self.names = query_result.column_names
