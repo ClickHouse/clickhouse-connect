@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import sqlalchemy as sa
 from alembic.autogenerate.api import render_python_code
 from alembic.operations import Operations, ops
 from alembic.runtime.migration import MigrationContext
@@ -10,11 +11,13 @@ from alembic.util import CommandError
 from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
+    ModifyClickHouseViewSQLSecurityOp,
     _CreateClickHouseFunctionOp,
     _CreateClickHouseViewOp,
     _DropClickHouseFunctionOp,
     _DropClickHouseViewOp,
 )
+from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import UInt32
 from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
 from clickhouse_connect.cc_sqlalchemy.inspector import get_clickhouse_function_definition, get_clickhouse_function_names
 
@@ -117,3 +120,102 @@ def test_parenthesized_view_name_preserves_schema():
         "DROP VIEW `warehouse`.`(managed)`;",
         "",
     ]
+
+
+@pytest.mark.parametrize(
+    ("options", "clause"),
+    [
+        ({"sql_security": "invoker"}, "SQL SECURITY INVOKER"),
+        ({"sql_security": "none"}, "SQL SECURITY NONE"),
+        ({"definer": "Current_User"}, "DEFINER = CURRENT_USER"),
+        (
+            {"columns": [sa.Column("value`%%", UInt32, server_default=sa.text("13"), comment="id")]},
+            "(`value\\`%%` UInt32 DEFAULT 13 COMMENT 'id')",
+        ),
+        (
+            {
+                "columns": [
+                    sa.Column("remainder", UInt32, server_default=sa.literal(79) % 13),
+                    sa.Column("bucket", UInt32, clickhousedb_alias=sa.column("remainder") % 13),
+                ]
+            },
+            "(`remainder` UInt32 DEFAULT 79 % 13, `bucket` UInt32 ALIAS `remainder` % 13)",
+        ),
+        (
+            {
+                "columns": [sa.Column("id", UInt32), sa.Column("other", UInt32, nullable=True)],
+                "definer": "user`1",
+                "sql_security": "definer",
+            },
+            "(`id` UInt32, `other` Nullable(UInt32)) DEFINER = `user\\`1` SQL SECURITY DEFINER",
+        ),
+    ],
+)
+def test_view_options_revision_sql(options, clause):
+    operation = _CreateClickHouseViewOp("v", "SELECT 13 AS id", **options)
+    buffer = StringIO()
+    dialect = ClickHouseDialect(paramstyle="pyformat")
+    code = render_python_code(ops.UpgradeOps([operation]), migration_context=MigrationContext.configure(dialect=dialect))
+    migration = Operations(MigrationContext.configure(dialect=dialect, opts={"as_sql": True, "output_buffer": buffer}))
+    exec(
+        "\n".join(line[4:] for line in code.splitlines() if line.startswith("    ")),
+        {"op": migration, "sa": sa, "UInt32": UInt32},
+    )
+    assert buffer.getvalue().strip() == f"CREATE VIEW `v` {clause} AS SELECT 13 AS id;"
+
+
+@pytest.mark.parametrize(
+    ("options", "clause"),
+    [
+        ({"sql_security": "none"}, "SQL SECURITY NONE"),
+        ({"definer": "CURRENT_USER"}, "DEFINER = CURRENT_USER"),
+        ({"sql_security": "dEfInEr", "definer": "user`1"}, "DEFINER = `user\\`1` SQL SECURITY DEFINER"),
+    ],
+)
+def test_modify_view_security_revision_and_reverse(options, clause):
+    operation = ModifyClickHouseViewSQLSecurityOp("(v)", schema="db", existing_sql_security="invoker", **options)
+    reverse = operation.reverse()
+    assert (reverse.name, reverse.schema, reverse.sql_security, reverse.definer) == ("(v)", "db", "INVOKER", None)
+    assert vars(reverse.reverse()) == vars(operation)
+    buffer = StringIO()
+    dialect = ClickHouseDialect()
+    code = render_python_code(ops.UpgradeOps([operation]), migration_context=MigrationContext.configure(dialect=dialect))
+    assert "existing_" not in code
+    migration = Operations(MigrationContext.configure(dialect=dialect, opts={"as_sql": True, "output_buffer": buffer}))
+    exec("\n".join(line[4:] for line in code.splitlines() if line.startswith("    ")), {"op": migration})
+    assert buffer.getvalue().strip() == f"ALTER TABLE `db`.`(v)` MODIFY {clause};"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"sql_security": "unknown"}, ValueError, "sql_security must be"),
+        ({"columns": []}, ValueError, "columns must contain at least one Column"),
+        ({"columns": "value UInt32"}, TypeError, "columns must contain SQLAlchemy Column objects"),
+    ],
+)
+def test_view_security_validation(kwargs, error, match):
+    with pytest.raises(error, match=match):
+        _CreateClickHouseViewOp("v", "SELECT 13", **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({}, "requires sql_security or definer"),
+        ({"sql_security": "unknown"}, "sql_security must be"),
+        ({"sql_security": "DEFINER", "existing_sql_security": "unknown"}, "sql_security must be"),
+    ],
+)
+def test_modify_view_security_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        ModifyClickHouseViewSQLSecurityOp("v", **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("prior", "match"),
+    [({}, "needs existing_sql_security"), ({"existing_sql_security": "DEFINER"}, "requires existing_definer")],
+)
+def test_modify_view_security_reverse_requires_prior_definition(prior, match):
+    with pytest.raises(NotImplementedError, match=match):
+        ModifyClickHouseViewSQLSecurityOp("v", "INVOKER", **prior).reverse()
