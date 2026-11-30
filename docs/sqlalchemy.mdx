@@ -825,6 +825,7 @@ ClickHouse-specific `op.*` helpers cover:
 - MergeTree table setting modification and reset.
 - Ordinary view and SQL function creation, replacement, and removal.
 - Materialized view creation with target tables or inner engines, refresh schedules, query and refresh modification, and removal.
+- Column lists, definers, and SQL security on ordinary and materialized views, and SQL security and definer modification.
 - Dictionary creation, removal, and reload.
 
 All ClickHouse operation helpers preserve percent signs in SQL fragments, comments, settings, and identifiers in online and offline migrations. This also applies to inline index, projection, engine, and other table clauses in `metadata.create_all` and `op.create_table`. Pass SQL as it should reach the server. Pass single percent signs for a single percent. Alembic offline SQL configured with a live pyformat dialect through `dialect=engine.dialect` or `connection=` renders percents as written in every statement. This includes `op.execute` text and raw strings, identifiers, `bulk_insert`, `add_column` defaults and comments, `alter_column`, `rename_table`, and `create_table_comment`. Bind placeholders render as `:x`. Standard `env.py` URL configurations with or without named `dialect_opts`, `dialect_name=`, and server-side parameter configurations also preserve literal percents.
