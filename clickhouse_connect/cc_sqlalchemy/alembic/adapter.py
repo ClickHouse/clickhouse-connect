@@ -456,7 +456,8 @@ def _render_reset_clickhouse_table_settings(autogen_context: AutogenContext, op:
 
 
 def _render_column_list(autogen_context: AutogenContext, columns: Sequence["Column[Any]"]) -> str:
-    return "[" + ", ".join(_render_clickhouse_column(column, autogen_context) for column in columns) + "]"
+    rendered = (_render_clickhouse_column(column, autogen_context) for column in columns)
+    return "[" + ", ".join(column for column in rendered if column) + "]"
 
 
 @render.renderers.dispatch_for(_CreateClickHouseViewOp)

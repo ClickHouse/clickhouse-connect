@@ -13,6 +13,7 @@ from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     ModifyClickHouseViewSQLSecurityOp,
     _CreateClickHouseFunctionOp,
+    _CreateClickHouseMaterializedViewOp,
     _CreateClickHouseViewOp,
     _DropClickHouseFunctionOp,
     _DropClickHouseViewOp,
@@ -162,6 +163,23 @@ def test_view_options_revision_sql(options, clause):
         {"op": migration, "sa": sa, "UInt32": UInt32},
     )
     assert buffer.getvalue().strip() == f"CREATE VIEW `v` {clause} AS SELECT 13 AS id;"
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        _CreateClickHouseViewOp("v", "SELECT 1 AS id", columns=[sa.Column("id", UInt32), sa.Column("skip", UInt32)]),
+        _CreateClickHouseMaterializedViewOp("mv", "t", "SELECT 1 AS id", columns=[sa.Column("id", UInt32), sa.Column("skip", UInt32)]),
+    ],
+)
+def test_view_columns_render_item_omits_column(operation):
+    def render_item(type_, obj, autogen_context):
+        return None if type_ == "column" and obj.name == "skip" else False
+
+    context = MigrationContext.configure(dialect=ClickHouseDialect(), opts={"render_item": render_item})
+    code = render_python_code(ops.UpgradeOps([operation]), migration_context=context, render_item=render_item)
+    assert "columns=[sa.Column('id'" in code
+    assert "skip" not in code
 
 
 @pytest.mark.parametrize(
