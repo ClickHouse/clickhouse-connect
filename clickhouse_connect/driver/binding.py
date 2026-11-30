@@ -40,6 +40,9 @@ _SQL_WHITESPACE = (
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u200b\u200c\u200d"
     "\u2028\u2029\u202f\u205f\u2060\u3000\ufeff"
 )
+_SQL_WS = f"[{re.escape(_SQL_WHITESPACE)}]"
+_table_function_re = re.compile(rf"{_SQL_WS}*(?:TABLE{_SQL_WS}+)?FUNCTION{_SQL_WS}+[A-Za-z_][A-Za-z0-9_]*{_SQL_WS}*\(", re.IGNORECASE)
+_table_keyword_re = re.compile(rf"TABLE{_SQL_WS}+", re.IGNORECASE)
 
 
 def _skip_quoted_token(query: str, index: int, quote: str) -> int:
@@ -109,6 +112,8 @@ def _skip_ascii_bareword(query: str, index: int) -> int:
     return index
 
 
+# clickhouse_connect/driverc/sqlscan.pyx mirrors this lexer, _sql_opaque_regions, and remove_sql_comments,
+# _matches_outside_quotes and _SQL_COMMENT_MARKERS in query.py. Keep them in sync.
 def _next_sql_token(query: str, index: int, heredoc_ends: dict[str, int]) -> tuple[int, int]:
     """Return the next SQL token kind and its exclusive end offset."""
     end = len(query)
@@ -184,8 +189,8 @@ _sql_opaque_token_re = re.compile(r"""'[^'\\]*'(?!')|"[^"\\]*"(?!")|`[^`\\]*`(?!
 def _sql_opaque_regions(query: str) -> Iterator[tuple[int, int]]:
     """Yield the (start, end) of each comment, quoted string, quoted identifier and heredoc, in order.
 
-    Stops at the first unterminated token. Jumps between possible starts, reading a "$" from its
-    enclosing ASCII word boundary because it can continue a bareword or open a heredoc.
+    Stops at the first unterminated token. Jumps between possible starts, reading a "$" from its enclosing ASCII word
+    boundary because it can continue a bareword or open a heredoc.
     """
     heredoc_ends: dict[str, int] = {}
     heredocs_scanned = False
@@ -764,6 +769,118 @@ def _binding_has_binary_values(parameters: Sequence | dict[str, Any] | None) -> 
     return isinstance(parameters, dict) and bool(_binary_bind_values(parameters))
 
 
+def _check_binary_bind_value(key: str, value: Any, open_tags: Collection[str] = ()) -> None:
+    # The server ends a heredoc at the first `$tag$` after the opening one. That text can also
+    # start in the last bytes of the value and end in the closing marker.
+    marker = key.encode()
+    data = value if isinstance(value, (bytes, bytearray)) else memoryview(value).tobytes()
+    if marker in data or marker in data[1 - len(marker) :] + marker[:-1]:
+        raise ProgrammingError(
+            f"The value of binary query parameter {key!r} contains {key!r} or ends with {key[:-1]!r}. "
+            "That ends the heredoc string that carries the value, and ClickHouse reads the text after it "
+            "as SQL. Use a parameter name that does not occur in the value."
+        )
+    if open_tags:
+        # A heredoc tag with no closing tag in the query text ends at its first copy after it, also
+        # one in this value or across the markers of the value.
+        heredoc = marker + data + marker
+        for tag in open_tags:
+            if tag.encode() in heredoc:
+                raise ProgrammingError(
+                    f"The value of binary query parameter {key!r} contains {tag!r}, and {tag!r} opens a heredoc "
+                    "string earlier in the query that has no closing tag. ClickHouse would end that heredoc string "
+                    "in the value and read the text after it as SQL. Close that heredoc string or change its tag."
+                )
+
+
+# Starts of the comments and quoted strings and identifiers that can hide a raw binary marker.
+_binary_marker_hiding_start_re = re.compile(r"""['"`\u2018\u201c]|--|//|/\*|#[ !]""")
+
+
+def _splice_binary_binds(query: str, binary_binds: dict[str, Any], client_params: dict[str, Any] | None, server_tz: tzinfo | None) -> bytes:
+    # Markers are located after client-side formatting, by the token rules of the server, so a
+    # marker inside a bound value is inside its quoted string and stays data.
+    if client_params:
+        query = query % {k: format_query_value(v, server_tz) for k, v in client_params.items()}
+    keys = sorted(binary_binds, key=len, reverse=True)
+    candidates: list[tuple[int, str]] = []
+    for key in keys:
+        index = query.find(key)
+        while index != -1:
+            candidates.append((index, key))
+            index = query.find(key, index + len(key))
+    candidates.sort()
+    open_tags: list[tuple[int, str]] = []
+    marker_ends = {index + len(key): key for index, key in candidates}
+    if candidates and (
+        len(marker_ends) != len(candidates)
+        or any(index < previous + len(key) for (previous, key), (index, _) in zip(candidates, candidates[1:]))
+        or _binary_marker_hiding_start_re.search(query, 0, candidates[-1][0]) is not None
+        or query.count("$", 0, candidates[-1][0]) != sum(key.count("$") for _, key in candidates[:-1])
+        or any(index and _is_ascii_bareword_char(query[index - 1]) for index, _ in candidates)
+    ):
+        # Each binary marker becomes its own heredoc after substitution.
+        heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query) if match.group(1) not in binary_binds}
+        limit = max(marker_ends)
+        marker_ends = {}
+        index = 0
+        while index < limit:
+            match = _sql_opaque_token_re.search(query, index)
+            if match is None:
+                break
+            start = match.start()
+            if match.end() - start > 1 and query[start] in _quote_closers:
+                index = match.end()
+                continue
+            token_limit = match.end()
+            if query[start] == "$":
+                while start > index and _is_ascii_bareword_char(query[start - 1]):
+                    start -= 1
+            index = start
+            while index < token_limit:
+                token, token_end = _next_sql_token(query, index, heredoc_ends)
+                if token == _SQL_TOKEN_INVALID:
+                    index = limit
+                    break
+                if query[index] == "{":
+                    # The server has no placeholder token. It reads the text inside the braces as SQL.
+                    token_end = index + 1
+                is_marker = False
+                if query[index] == "$":
+                    for key in keys:
+                        if query.startswith(key, index):
+                            token_end = index + len(key)
+                            marker_ends[token_end] = key
+                            is_marker = True
+                            break
+                opener = _heredoc_re.match(query, index) if query[index] == "$" else None
+                if not is_marker and (
+                    token == _SQL_TOKEN_WORD
+                    or (query[index] == "$" and (opener is None or heredoc_ends.get(opener.group(), -1) < opener.end()))
+                ):
+                    tag_start = query.find("$", index, token_end)
+                    while tag_start != -1:
+                        opener = _heredoc_re.match(query, tag_start)
+                        if opener is not None and heredoc_ends.get(opener.group()) == tag_start:
+                            open_tags.append((tag_start, opener.group()))
+                        tag_start = query.find("$", tag_start + 1, token_end)
+                index = token_end
+    last_markers: dict[str, int] = {}
+    for end, key in marker_ends.items():
+        last_markers[key] = end - len(key)
+    for key, value in binary_binds.items():
+        if key in last_markers:
+            _check_binary_bind_value(key, value, [tag for start, tag in open_tags if start < last_markers[key]])
+    parts: list[Any] = []
+    start = 0
+    for end in sorted(marker_ends):
+        key = marker_ends[end]
+        parts += [query[start:end].encode(), binary_binds[key], key.encode()]
+        start = end
+    parts.append(query[start:].encode())
+    return b"".join(parts)
+
+
 def _heredoc_collision_error(key: str) -> ProgrammingError:
     return ProgrammingError(
         f"Query parameter name {key!r} also appears elsewhere in the query text, and ClickHouse "
@@ -816,9 +933,35 @@ def quote_identifier(identifier: str) -> str:
 
 
 def _qualified_table(table: str, database: str | None = None) -> str:
-    # Dotted names stay as-is so existing db.table callers keep working.
-    if "." in table:
+    if _table_function_re.match(table):
         return table
+    # Split qualified names only at dots outside quoted identifiers.
+    parts = []
+    start = index = 0
+    while index < len(table):
+        char = table[index]
+        if char in ("`", '"'):
+            end = _skip_quoted_token(table, index, char)
+            if end == -1:
+                break
+            index = end
+        elif char == ".":
+            parts.append(table[start:index].strip(_SQL_WHITESPACE))
+            index += 1
+            start = index
+        else:
+            index += 1
+    if parts:
+        parts.append(table[start:].strip(_SQL_WHITESPACE))
+        keyword = _table_keyword_re.match(parts[0])
+        if keyword:
+            parts[0] = parts[0][keyword.end() :]
+        return ".".join(quote_identifier(part) for part in parts)
+    stripped = table.strip(_SQL_WHITESPACE)
+    keyword = _table_keyword_re.match(stripped)
+    candidate = stripped[keyword.end() :] if keyword else stripped
+    if candidate != table and quote_identifier(candidate) == candidate:
+        table = candidate
     if database:
         return f"{quote_identifier(database)}.{quote_identifier(table)}"
     return quote_identifier(table)
@@ -998,9 +1141,8 @@ def _promote_datetime64(type_str: str, value):
         return value
 
 
-def _pyformat_bind_names(query: str) -> set[str]:
-    """Read mapping keys using Python percent formatting rules."""
-    names: set[str] = set()
+def _pyformat_key_spans(query: str) -> Iterator[tuple[int, int]]:
+    """Locate mapping keys using Python percent formatting rules."""
     index = query.find("%")
     end = len(query)
     while index != -1:
@@ -1019,9 +1161,13 @@ def _pyformat_bind_names(query: str) -> set[str]:
                     depth -= 1
                 index += 1
             if depth == 0:
-                names.add(query[start : index - 1])
+                yield start, index - 1
         index = query.find("%", index)
-    return names
+
+
+def _pyformat_bind_names(query: str) -> set[str]:
+    """Read mapping keys using Python percent formatting rules."""
+    return {query[start:stop] for start, stop in _pyformat_key_spans(query)}
 
 
 def bind_query(
@@ -1034,6 +1180,7 @@ def bind_query(
         return query, {}
 
     binary_binds = None
+    client_params: dict[str, Any] | None = None
     bound_params: dict[str, str] = {}
 
     if isinstance(parameters, dict):
@@ -1090,7 +1237,11 @@ def bind_query(
                     v = DT64Param(v) if isinstance(v, datetime) else [DT64Param(x) for x in v]
             final_params[k] = v
         if not matches:
-            query, bound_params = finalize_query(query, final_params, server_tz), {}
+            if binary_binds:
+                client_params = final_params
+            else:
+                query = finalize_query(query, final_params, server_tz)
+            bound_params = {}
         else:
             param_types = {}
             for name, matched_type in matches:
@@ -1110,25 +1261,7 @@ def bind_query(
     else:
         query, bound_params = finalize_query(query, parameters, server_tz), {}
     if binary_binds:
-        binary_query = query.encode()
-        binary_indexes = {}
-        for k, v in binary_binds.items():
-            key = k.encode()
-            item_index = 0
-            while True:
-                item_index = binary_query.find(key, item_index)
-                if item_index == -1:
-                    break
-                binary_indexes[item_index + len(key)] = key, v
-                item_index += len(key)
-        binary_out = b""
-        start = 0
-        for loc in sorted(binary_indexes.keys()):
-            key, value = binary_indexes[loc]
-            binary_out += binary_query[start:loc] + value + key
-            start = loc
-        binary_out += binary_query[start:]
-        return binary_out, bound_params
+        return _splice_binary_binds(query, binary_binds, client_params, server_tz), bound_params
     return query, bound_params
 
 

@@ -7,7 +7,7 @@ from alembic.ddl.impl import DefaultImpl
 from alembic.util import CommandError
 from sqlalchemy import Column, Index, MetaData, String, Table, TypeDecorator, insert, text
 from sqlalchemy.sql.dml import Delete, Insert, Update
-from sqlalchemy.sql.elements import quoted_name
+from sqlalchemy.sql.elements import ClauseElement, quoted_name
 
 from clickhouse_connect.cc_sqlalchemy._schema import canonical_schema_kwargs
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import ChSqlaType, sqla_type_from_name
@@ -33,6 +33,7 @@ from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import (
     ClickHouseDDLHelper,
     column_specification,
 )
+from clickhouse_connect.cc_sqlalchemy.sql.preparer import literal_dialect
 from clickhouse_connect.datatypes.dynamic import JSON as ChJSON  # noqa: N811
 from clickhouse_connect.datatypes.registry import parse_name
 from clickhouse_connect.driver.binding import quote_identifier
@@ -135,6 +136,8 @@ class ClickHouseImpl(DefaultImpl):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        if self.as_sql and self.dialect.identifier_preparer._double_percents:
+            self.dialect = literal_dialect(self.dialect)
         self._add_integration_tag()
         if (
             not self.as_sql
@@ -145,6 +148,11 @@ class ClickHouseImpl(DefaultImpl):
             current_database = self.connection.execute(with_internal_query_formats(text("SELECT currentDatabase()"))).scalar()
             if current_database:
                 self.context_opts["version_table_schema"] = current_database
+
+    def render_ddl_sql_expr(self, expr: ClauseElement, is_server_default: bool = False, **kw: Any) -> str:
+        if self.dialect.identifier_preparer._double_percents:
+            return str(expr.compile(dialect=literal_dialect(self.dialect), compile_kwargs={"literal_binds": True, "include_table": False}))
+        return super().render_ddl_sql_expr(expr, is_server_default=is_server_default, **kw)
 
     def _add_integration_tag(self) -> None:
         if self.connection is None:
@@ -215,7 +223,7 @@ class ClickHouseImpl(DefaultImpl):
         ]
         if if_not_exists:
             sql.append("IF NOT EXISTS")
-        sql.append(column_specification(self.dialect, column))
+        sql.append(column_specification(literal_dialect(self.dialect), column))
         after = kw.get("after") or ClickHouseDDLHelper.get_option(column, "after")
         if after:
             sql.extend(["AFTER", quote_identifier(after)])
@@ -310,8 +318,12 @@ class ClickHouseImpl(DefaultImpl):
         **kw: Any,
     ) -> None:
         """Render ClickHouse column rename, comment, type, default, and nullable alters."""
+        settings = ClickHouseDDLHelper.render_settings(kw.get("clickhouse_settings"))
         if autoincrement is not None or existing_autoincrement is not None:
             return
+        has_default_value = server_default is not False and server_default is not None
+        if type_ is None and existing_type is None and (nullable is not None or has_default_value):
+            raise CommandError(f"ClickHouse alter_column requires existing_type for {table_name}.{column_name}")
         if name is not None:
             rename_sql = ["ALTER TABLE", full_table(table_name, schema), "RENAME COLUMN"]
             if if_exists:
@@ -320,7 +332,6 @@ class ClickHouseImpl(DefaultImpl):
             self._exec(text(" ".join(rename_sql)))
             column_name = name
 
-        settings = ClickHouseDDLHelper.render_settings(kw.get("clickhouse_settings"))
         # Explicit canonical None removes a property, even alongside a legacy value.
         for prop, _ in _REMOVABLE_COLUMN_PROPERTIES:
             if f"clickhousedb_{prop}" in kw:
@@ -341,7 +352,6 @@ class ClickHouseImpl(DefaultImpl):
             else:
                 passthrough[canonical] = value
 
-        has_default_value = server_default is not False and server_default is not None
         modify_needed = type_ is not None or nullable is not None or has_default_value or bool(passthrough)
 
         if comment is not False and not modify_needed:
@@ -349,8 +359,6 @@ class ClickHouseImpl(DefaultImpl):
 
         if modify_needed:
             effective_type = type_ if type_ is not None else existing_type
-            if effective_type is None and (type_ is not None or nullable is not None or has_default_value):
-                raise CommandError(f"ClickHouse alter_column requires existing_type for {table_name}.{column_name}")
             if nullable is not None:
                 effective_type = self._set_type_nullable(effective_type, nullable)
             modify_sql = ["ALTER TABLE", full_table(table_name, schema), "MODIFY COLUMN"]
@@ -358,7 +366,7 @@ class ClickHouseImpl(DefaultImpl):
                 modify_sql.append("IF EXISTS")
             modify_sql.append(
                 column_specification(
-                    self.dialect,
+                    literal_dialect(self.dialect),
                     Column(
                         column_name,
                         effective_type,

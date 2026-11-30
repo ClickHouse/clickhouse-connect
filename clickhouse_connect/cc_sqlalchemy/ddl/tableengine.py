@@ -10,6 +10,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ClauseElement, ColumnElement, TextClause
 from sqlalchemy.sql.schema import SchemaItem
 
+from clickhouse_connect.cc_sqlalchemy._schema import validate_setting_name
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import split_top_level, walk_sql
 from clickhouse_connect.driver.binding import _decode_ch_string_literal, _format_identifier, format_str, quote_identifier
 from clickhouse_connect.driver.common import unescape_identifier
@@ -121,7 +122,7 @@ def repr_engine_value(value: Any) -> str:
     if isinstance(value, TextClause):
         return f"sa.text({value.text!r})"
     if isinstance(value, Column):
-        return repr(value.name)
+        return repr(quote_identifier(value.name))
     if isinstance(value, tuple):
         items = ", ".join(repr_engine_value(item) for item in value)
         if len(value) == 1:
@@ -145,7 +146,7 @@ class TableEngine(SchemaItem):
     optional_args: set[str] = set()
     eng_params: Sequence[str] = ()
 
-    def __init_subclass__(cls, **kwargs):
+    def __init_subclass__(cls, **kwargs: Any) -> None:
         engine_map[cls.__name__] = cls
 
     def __init__(self, kwargs: dict[str, Any] | None = None, *, settings: dict[str, Any] | None = None) -> None:
@@ -154,7 +155,9 @@ class TableEngine(SchemaItem):
             kwargs = {}
         if settings is not None:
             kwargs["settings"] = settings
-        self.name = self.__class__.__name__
+        for key in kwargs.get("settings") or {}:
+            validate_setting_name(key)
+        self.name: str = self.__class__.__name__
         te_name = f"{self.name} Table Engine"
         self._orig_kwargs = kwargs.copy()
         engine_args = []
@@ -165,7 +168,7 @@ class TableEngine(SchemaItem):
                     continue
                 raise ValueError(f"Required engine parameter {arg_name} not provided for {te_name}")
             if arg_name in self.quoted_args:
-                engine_args.append(f"'{v}'")
+                engine_args.append(format_str(str(v)))
             else:
                 engine_args.append(v)
         if engine_args:
@@ -176,9 +179,9 @@ class TableEngine(SchemaItem):
             if v is not None:
                 params.append(tuple_expr(param_name.upper().replace("_", " "), v))
         settings = kwargs.pop("settings", None)
-        self.settings = settings or {}
+        self.settings: dict[str, Any] = settings or {}
 
-        self.full_engine = "Engine " + self.name
+        self.full_engine: str = "Engine " + self.name
         if engine_args:
             self.full_engine += f"({', '.join(engine_args)})"
         if params:
@@ -187,7 +190,7 @@ class TableEngine(SchemaItem):
             settings_expr = ", ".join(f"{k} = {_render_setting_value(v)}" for k, v in self.settings.items())
             self.full_engine += f" SETTINGS {settings_expr}"
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         """Produce Python code representation of the engine for Alembic autogeneration."""
         args = []
         for k, v in self._orig_kwargs.items():
@@ -198,10 +201,10 @@ class TableEngine(SchemaItem):
             args.append(f"{k}={repr_engine_value(v)}")
         return f"{self.name}({', '.join(args)})"
 
-    def compile(self):
+    def compile(self) -> str:
         return self.full_engine
 
-    def check_primary_keys(self, primary_keys: Sequence):
+    def check_primary_keys(self, primary_keys: Sequence[Any]) -> None:
         raise SQLAlchemyError(f"Table Engine {self.name} does not support primary keys")
 
     def _set_parent(self, parent, **_kwargs):
@@ -582,7 +585,15 @@ def _parse_positional_engine_args(full_engine: str, engine_cls: type["TableEngin
     if not engine_cls.arg_names:
         return {}
     _, arg_values, _ = parse_callable(full_engine)
-    return {arg_name: _strip_string_quotes(arg_value) for arg_name, arg_value in zip(engine_cls.arg_names, arg_values) if arg_value != ""}
+    params = {}
+    for arg_name, arg_value in zip(engine_cls.arg_names, arg_values):
+        if arg_value == "":
+            continue
+        value = _strip_string_quotes(arg_value)
+        if arg_name in engine_cls.quoted_args and isinstance(arg_value, str) and value != arg_value:
+            value = _decode_ch_string_literal(arg_value)
+        params[arg_name] = value
+    return params
 
 
 def _find_clause_markers(sql: str) -> list[tuple[int, str]]:

@@ -1,10 +1,13 @@
+import array
 import struct
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal, localcontext
+from uuid import UUID
 
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.driver import options
 from clickhouse_connect.driver.exceptions import DataError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
@@ -18,6 +21,79 @@ class NoOffsetTZ(tzinfo):
 
     def dst(self, dt):
         return None
+
+
+@pytest.mark.parametrize("type_name", ["Int128", "UInt128", "Int256", "UInt256"])
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("representation", ["int64", "uint64", "numpy-first", "int-first"])
+def test_bigint_numpy_native_bytes(type_name, nullable, representation):
+    np = pytest.importorskip("numpy")
+    values = {
+        "int64": [np.int64(13), np.int64(79)],
+        "uint64": [np.uint64(13), np.uint64(2**64 - 1)],
+        "numpy-first": [np.int64(13), 79],
+        "int-first": [13, np.uint64(79)],
+    }[representation]
+    if nullable:
+        type_name = f"Nullable({type_name})"
+        values = [None, *values, 0, None]
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("table", ["value"], [ch_type])
+    expected = bytearray(b"prefix")
+    ch_type.write_column([None if value is None else int(value) for value in values], expected, ctx)
+    dest = bytearray(b"prefix")
+    ch_type.write_column(values, dest, ctx)
+    assert dest == expected
+
+
+@pytest.mark.parametrize("type_name", ["Int128", "UInt128", "Int256", "UInt256"])
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("representation", ["float", "decimal"])
+@pytest.mark.parametrize("int_first", [False, True])
+def test_bigint_rejects_noninteger(type_name, nullable, representation, int_first):
+    value = {"float": 13.5, "decimal": Decimal("13.5")}[representation]
+    if nullable:
+        type_name = f"Nullable({type_name})"
+    values = [13, value] if int_first else [value]
+    ch_type = get_from_name(type_name)
+    with pytest.raises(TypeError):
+        ch_type.write_column(values, bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+@pytest.mark.parametrize("values", [[1.5, 2.0], []])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bfloat16_numpy_native_bytes(values, dtype):
+    np = pytest.importorskip("numpy")
+    ch_type = get_from_name("BFloat16")
+    ctx = InsertContext("table", ["value"], [ch_type])
+    expected = bytearray()
+    ch_type.write_column(values, expected, ctx)
+    dest = bytearray()
+    ch_type.write_column(np.array(values, dtype=dtype), dest, ctx)
+    assert dest == expected
+
+
+@pytest.mark.parametrize(
+    "type_name, expected",
+    [
+        ("Map(String, Nested(f1 Dynamic(max_types=1)))", "Map(String, Array(Tuple(String)))"),
+        ("Nested(f1 Dynamic, f2 UInt8)", "Array(Tuple(String, UInt8))"),
+        ("Tuple(a Nested(f1 Dynamic))", "Tuple(`a` Array(Tuple(String)))"),
+        ("Nested(f1 UInt8)", "Nested(f1 UInt8)"),
+        ("Nested(f1 Tuple(a UInt8))", "Nested(f1 Tuple(`a` UInt8))"),
+        ("Nested(f1 Decimal(10,2))", "Nested(f1 Decimal(10, 2))"),
+        ("Nested(f1 JSON(a UInt8), f2 UInt8)", "Nested(f1 JSON(`a` UInt8), f2 UInt8)"),
+        ("SimpleAggregateFunction(anyLast, Dynamic)", "String"),
+        ("SimpleAggregateFunction(anyLast, Array(Dynamic))", "Array(String)"),
+        ("Nullable(SimpleAggregateFunction(anyLast, Tuple(Dynamic)))", "Nullable(Tuple(String))"),
+        ("SimpleAggregateFunction(sum, UInt64)", "SimpleAggregateFunction(sum, UInt64)"),
+        ("Nested(f1 Array(Dynamic))", "Array(Tuple(Array(String)))"),
+        ("Nested(f1 Map(String, Dynamic))", "Array(Tuple(Map(String, String)))"),
+        ("Nested(f1 SimpleAggregateFunction(anyLast, Dynamic))", "Array(Tuple(String))"),
+    ],
+)
+def test_dynamic_container_insert_name(type_name, expected):
+    assert get_from_name(type_name).insert_name == expected
 
 
 LOW_CARD_OUTPUT = """
@@ -547,3 +623,293 @@ def test_nullable_integer_float_column_rejects_falsy_values(value):
     ch_type = get_from_name("Nullable(Int32)")
     with pytest.raises((TypeError, ValueError)):
         ch_type.write_column([13.0, value], bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+UUID_VALUES = [
+    UUID("1d439f79-c57d-5f23-52c6-ffccca93e1a9"),
+    UUID("00000000-0000-0000-0000-000000000000"),
+    UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+    UUID("00000000-0000-0001-8000-000000000000"),
+]
+
+
+def _uuid_wire(value: UUID | None) -> bytes:
+    # ClickHouse stores a UUID as two little-endian UInt64 values, high half first
+    x = value.int if value is not None else 0
+    return struct.pack("<QQ", x >> 64, x & 0xFFFFFFFFFFFFFFFF)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        UUID_VALUES,
+        [str(u) for u in UUID_VALUES],
+        [str(u).upper() for u in UUID_VALUES],
+        [u.hex for u in UUID_VALUES],
+        [u.int for u in UUID_VALUES],
+    ],
+    ids=["uuid", "str", "str_upper", "str_no_dashes", "int"],
+)
+def test_uuid_native_write(values):
+    ch_type = get_from_name("UUID")
+    dest = bytearray()
+    ch_type.write_column(values, dest, InsertContext("table", ["value"], [ch_type]))
+
+    assert bytes(dest) == b"".join(_uuid_wire(u) for u in UUID_VALUES)
+    assert list(ch_type.read_column(bytes_source(bytes(dest)), len(values), QueryContext())) == UUID_VALUES
+
+
+@pytest.mark.parametrize("type_name", ["Nullable(UUID)", "LowCardinality(Nullable(UUID))"])
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ([UUID_VALUES[0], None, UUID_VALUES[2]], [UUID_VALUES[0], None, UUID_VALUES[2]]),
+        ([None, str(UUID_VALUES[0]), None], [None, UUID_VALUES[0], None]),
+        ([None, UUID_VALUES[2].int], [None, UUID_VALUES[2]]),
+        ([None, None], [None, None]),
+    ],
+    ids=["uuid", "str_leading_none", "int_leading_none", "all_none"],
+)
+def test_uuid_native_write_nullable(type_name, values, expected):
+    ch_type = get_from_name(type_name)
+    dest = bytearray()
+    ch_type.write_column(values, dest, InsertContext("table", ["value"], [ch_type]))
+
+    read = ch_type.read_column(bytes_source(bytes(dest)), len(values), QueryContext())
+    assert list(read) == expected
+
+
+def test_uuid_native_write_nullable_wire():
+    ch_type = get_from_name("Nullable(UUID)")
+    dest = bytearray()
+    ch_type.write_column([UUID_VALUES[0], None, UUID_VALUES[2]], dest, InsertContext("table", ["value"], [ch_type]))
+
+    expected = b"\x00\x01\x00" + _uuid_wire(UUID_VALUES[0]) + _uuid_wire(None) + _uuid_wire(UUID_VALUES[2])
+    assert bytes(dest) == expected
+
+
+@pytest.mark.parametrize("convert", [lambda u: u, str, lambda u: u.int], ids=["uuid", "str", "int"])
+@pytest.mark.parametrize(
+    "type_name, build, expected",
+    [
+        ("Array(UUID)", lambda vals: [vals[:2], [], vals[2:]], [UUID_VALUES[:2], [], UUID_VALUES[2:]]),
+        ("Tuple(UUID, UUID)", lambda vals: [(vals[0], vals[1]), (vals[2], vals[3])], [UUID_VALUES[:2], UUID_VALUES[2:]]),
+        (
+            "Array(Tuple(UUID, String))",
+            lambda vals: [[(vals[0], "user_1"), (vals[1], "user_2")], []],
+            [[[UUID_VALUES[0], "user_1"], [UUID_VALUES[1], "user_2"]], []],
+        ),
+    ],
+    ids=["array", "tuple", "array_tuple"],
+)
+def test_uuid_native_write_composed(convert, type_name, build, expected):
+    ch_type = get_from_name(type_name)
+    column = build([convert(u) for u in UUID_VALUES])
+    dest = bytearray()
+    ch_type.write_column(column, dest, InsertContext("table", ["value"], [ch_type]))
+
+    read = ch_type.read_column(bytes_source(bytes(dest)), len(column), QueryContext())
+
+    def as_lists(value):
+        return [as_lists(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+    assert as_lists(read) == expected
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("1234", struct.pack("<QQ", 0, 0x1234)),
+        ("0" + UUID_VALUES[0].hex, _uuid_wire(UUID_VALUES[0])),
+        (0, _uuid_wire(None)),
+        ("", _uuid_wire(None)),
+    ],
+    ids=["short_hex", "zero_prefixed_hex", "int_zero", "empty_str"],
+)
+def test_uuid_native_write_lenient_values(value, expected):
+    ch_type = get_from_name("UUID")
+    dest = bytearray()
+    ch_type.write_column([value], dest, InsertContext("table", ["value"], [ch_type]))
+
+    assert bytes(dest) == expected
+
+
+@pytest.mark.parametrize(
+    "column, error",
+    [
+        ([-1], OverflowError),
+        ([2**128], OverflowError),
+        (["not-a-uuid"], ValueError),
+        (["1" + "0" * 32], OverflowError),
+        ([13, "user_1"], TypeError),
+    ],
+    ids=["negative_int", "int_too_large", "non_hex_str", "hex_too_large", "int_then_str"],
+)
+def test_uuid_native_write_invalid_values(column, error):
+    ch_type = get_from_name("UUID")
+    with pytest.raises(error):
+        ch_type.write_column(column, bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+UUID_COLUMN_SHAPES = pytest.mark.parametrize(
+    "type_name, build",
+    [
+        ("UUID", lambda vals: vals),
+        ("Nullable(UUID)", lambda vals: vals),
+        ("Array(UUID)", lambda vals: [vals]),
+        ("Tuple(UUID, String)", lambda vals: [(v, "user_1") for v in vals]),
+    ],
+    ids=["scalar", "nullable", "array", "tuple"],
+)
+
+
+@pytest.mark.parametrize(
+    "convert",
+    [bytes, bytearray, memoryview, lambda b: memoryview(array.array("H", b))],
+    ids=["bytes", "bytearray", "memoryview", "wide_memoryview"],
+)
+def test_uuid_native_write_binary(convert):
+    ch_type = get_from_name("UUID")
+    dest = bytearray()
+    ch_type.write_column([convert(u.bytes) for u in UUID_VALUES] + [b""], dest, InsertContext("table", ["value"], [ch_type]))
+
+    assert bytes(dest) == b"".join(_uuid_wire(u) for u in UUID_VALUES) + _uuid_wire(None)
+
+
+@UUID_COLUMN_SHAPES
+@pytest.mark.parametrize(
+    "value",
+    [
+        b"\x01" * 15,
+        b"\x01" * 17,
+        b"\x01" * 32,
+        bytearray(b"\x01" * 31),
+        memoryview(b"\x01"),
+        memoryview(array.array("H", [13] * 16)),
+    ],
+    ids=["short", "long", "two_uuids", "bytearray", "memoryview", "wide_memoryview"],
+)
+def test_uuid_native_write_rejects_binary_of_wrong_length(type_name, build, value):
+    ch_type = get_from_name(type_name)
+    column = build([UUID_VALUES[0].bytes, value, UUID_VALUES[2].bytes])
+    with pytest.raises(DataError, match=f"UUID bytes length is {memoryview(value).nbytes}, expected 16"):
+        ch_type.write_column(column, bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+@pytest.mark.parametrize(
+    "type_name, build",
+    [
+        ("UUID", lambda vals: vals),
+        ("Array(UUID)", lambda vals: [vals]),
+        ("Tuple(UUID, String)", lambda vals: [(v, "user_1") for v in vals]),
+        ("LowCardinality(UUID)", lambda vals: vals),
+        ("Map(String, UUID)", lambda vals: [{"value": v} for v in vals]),
+    ],
+    ids=["scalar", "array", "tuple", "low_cardinality", "map"],
+)
+@pytest.mark.parametrize(
+    "convert",
+    [lambda u: u, str, lambda u: u.int, lambda u: u.bytes],
+    ids=["uuid", "str", "int", "bytes"],
+)
+def test_uuid_native_write_leading_none(type_name, build, convert):
+    # None in a non-nullable column is the zero UUID in that row
+    ch_type = get_from_name(type_name)
+    dest = bytearray()
+    column = build([None, convert(UUID_VALUES[0]), None, convert(UUID_VALUES[2])])
+    ch_type.write_column(column, dest, InsertContext("table", ["value"], [ch_type]))
+
+    expected = bytearray()
+    zero_column = build([convert(UUID(int=0)), convert(UUID_VALUES[0]), convert(UUID(int=0)), convert(UUID_VALUES[2])])
+    ch_type.write_column(zero_column, expected, InsertContext("table", ["value"], [ch_type]))
+    assert dest == expected
+
+
+@pytest.mark.parametrize("value", [None, float("nan")], ids=["none", "nan"])
+def test_uuid_native_write_no_supported_value(value):
+    ch_type = get_from_name("UUID")
+    dest = bytearray()
+    ch_type.write_column([value, value], dest, InsertContext("table", ["value"], [ch_type]))
+
+    assert bytes(dest) == _uuid_wire(None) * 2
+
+
+@pytest.mark.parametrize("missing_name", ["np.nan", "pd.NA", "pd.NaT"])
+def test_uuid_native_write_optional_missing_values(missing_name):
+    if missing_name == "np.nan":
+        np = pytest.importorskip("numpy")
+        value = np.float64("nan")
+    else:
+        pd = pytest.importorskip("pandas")
+        value = pd.NA if missing_name == "pd.NA" else pd.NaT
+    ch_type = get_from_name("UUID")
+    dest = bytearray()
+    ch_type.write_column([None, value], dest, InsertContext("table", ["value"], [ch_type]))
+    assert bytes(dest) == _uuid_wire(None) * 2
+
+
+@pytest.mark.parametrize("value", [None, float("nan"), 1.5], ids=["none", "nan", "unsupported"])
+def test_uuid_native_write_without_pandas(monkeypatch, value):
+    monkeypatch.setattr(options, "pd", None)
+    ch_type = get_from_name("UUID")
+    ctx = InsertContext("table", ["value"], [ch_type])
+    dest = bytearray()
+    if value == 1.5:
+        with pytest.raises(DataError, match="Unsupported UUID value type: float"):
+            ch_type.write_column([value], dest, ctx)
+    else:
+        ch_type.write_column([value], dest, ctx)
+        assert bytes(dest) == _uuid_wire(None)
+
+
+class UUIDBytesDuck:
+    bytes = UUID_VALUES[0].bytes
+
+
+class UUIDIntDuck:
+    int = UUID_VALUES[0].int
+
+
+@UUID_COLUMN_SHAPES
+@pytest.mark.parametrize("with_none", [False, True])
+@pytest.mark.parametrize(
+    "value",
+    [1.5, float("inf"), Decimal("13"), Decimal("NaN"), [13, 79], {"id": 13}, UUIDBytesDuck(), UUIDIntDuck(), "np.int64"],
+    ids=["float", "inf", "decimal", "decimal_nan", "list", "dict", "bytes_duck", "int_duck", "numpy_int"],
+)
+def test_uuid_native_write_rejects_unsupported_only(type_name, build, with_none, value):
+    if isinstance(value, str):
+        value = pytest.importorskip("numpy").int64(13)
+    ch_type = get_from_name(type_name)
+    column = build([None, value] if with_none else [value, value])
+    with pytest.raises(DataError, match=f"Unsupported UUID value type: {type(value).__name__}"):
+        ch_type.write_column(column, bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+@UUID_COLUMN_SHAPES
+@pytest.mark.parametrize("value", [float("nan"), 1.5, [13, 79], {"id": 13}], ids=["nan", "float", "list", "dict"])
+def test_uuid_native_write_unsupported_first_value(type_name, build, value):
+    # An unsupported value before a supported one raises
+    ch_type = get_from_name(type_name)
+    column = build([value, UUID_VALUES[0], UUID_VALUES[2]])
+    with pytest.raises(AttributeError):
+        ch_type.write_column(column, bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+@pytest.mark.parametrize(
+    "type_name",
+    ["Nullable(DateTime)", "Nullable(DateTime64(3))", "Array(Nullable(DateTime))", "LowCardinality(Nullable(DateTime))"],
+)
+def test_datetime_sample_then_numpy_nat_writes_null(type_name):
+    np = pytest.importorskip("numpy")
+    value = datetime(2024, 1, 2, 3, 4, 5)
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("table", ["value"], [ch_type])
+    with_nat, with_none = [value, np.datetime64("NaT"), None], [value, None, None]
+    if type_name.startswith("Array"):
+        with_nat, with_none = [with_nat], [with_none]
+    expected = bytearray(b"prefix")
+    ch_type.write_column(with_none, expected, ctx)
+    dest = bytearray(b"prefix")
+    ch_type.write_column(with_nat, dest, ctx)
+    assert dest == expected

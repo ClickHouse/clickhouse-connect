@@ -1,17 +1,26 @@
+import array
 from collections.abc import Collection, MutableSequence, Sequence
 from typing import Any
 from uuid import UUID as PYUUID
 
 from clickhouse_connect.datatypes.base import ArrayType, ClickHouseType, TypeDef, UnsupportedType, _TypeArgs
+from clickhouse_connect.datatypes.container import _contains_dynamic
 from clickhouse_connect.datatypes.registry import _canonicalize_variant_name, get_from_name
 from clickhouse_connect.driver import options
-from clickhouse_connect.driver.common import first_value
 from clickhouse_connect.driver.ctypes import data_conv
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.types import ByteSource
 
 empty_uuid_b = bytes(b"\x00" * 16)
+_UUID_INPUT_TYPES = (str, int, PYUUID, bytes, bytearray, memoryview)
+
+
+def _write_big_endian_uuids(values: list[bytes], dest: bytearray):
+    # The values are big-endian and ClickHouse wants each 8 byte half little-endian, so swap every half
+    halves = array.array("Q", b"".join(values))
+    halves.byteswap()
+    dest += halves
 
 
 class UUID(ClickHouseType):
@@ -40,35 +49,35 @@ class UUID(ClickHouseType):
         return column
 
     def _write_column_binary(self, column: Sequence | MutableSequence, dest: bytearray, ctx: InsertContext):
-        first = first_value(column, self.nullable)
+        # The first str, int, UUID or binary value selects the writer
+        first = next((v for v in column if v is not None and isinstance(v, _UUID_INPUT_TYPES)), None)
         empty = empty_uuid_b
         if isinstance(first, str) or self.write_format(ctx) == "string":
-            for v in column:
-                if v:
-                    x = int(v.replace("-", ""), 16)
-                    dest += (x >> 64).to_bytes(8, "little") + (x & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
-                else:
-                    dest += empty
+            _write_big_endian_uuids([int(v.replace("-", ""), 16).to_bytes(16, "big") if v else empty for v in column], dest)
         elif isinstance(first, int):
-            for x in column:
-                if x:
-                    dest += (x >> 64).to_bytes(8, "little") + (x & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
-                else:
-                    dest += empty
+            # Unbound int.to_bytes so a non-int value later in the column still raises TypeError
+            _write_big_endian_uuids([int.to_bytes(x, 16, "big") if x else empty for x in column], dest)
         elif isinstance(first, PYUUID):
-            for v in column:
-                if v:
-                    x = v.int
-                    dest += (x >> 64).to_bytes(8, "little") + (x & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little")
-                else:
-                    dest += empty
+            _write_big_endian_uuids([v.bytes if v else empty for v in column], dest)
         elif isinstance(first, (bytes, bytearray, memoryview)):
             for v in column:
-                if v:
-                    dest += bytes(reversed(v[:8])) + bytes(reversed(v[8:]))
-                else:
+                # len() of a memoryview counts items, not bytes
+                if isinstance(v, memoryview):
+                    v = v.tobytes()
+                if not v:
                     dest += empty
+                elif len(v) != 16:
+                    raise ctx.data_error(f"UUID bytes length is {len(v)}, expected 16")
+                else:
+                    dest += v[7::-1] + v[:7:-1]
         else:
+            for v in column:
+                if (
+                    v is not None
+                    and not (isinstance(v, float) and v != v)
+                    and not (options.pd is not None and (v is options.pd.NA or v is options.pd.NaT))
+                ):
+                    raise ctx.data_error(f"Unsupported UUID value type: {type(v).__name__}")
             dest += empty * len(column)
 
 
@@ -92,6 +101,15 @@ class Nothing(ArrayType):
 class SimpleAggregateFunction(ClickHouseType):
     _slots = ("element_type",)
     _type_args = _TypeArgs(2, 2, nested=(1,))
+
+    @property
+    def insert_name(self) -> str:
+        if _contains_dynamic(self.element_type):
+            name = self.element_type.insert_name
+            for wrapper in reversed(self.wrappers):
+                name = f"{wrapper}({name})"
+            return name
+        return self.name
 
     def __init__(self, type_def: TypeDef):
         self.element_type: ClickHouseType = get_from_name(type_def.values[1])

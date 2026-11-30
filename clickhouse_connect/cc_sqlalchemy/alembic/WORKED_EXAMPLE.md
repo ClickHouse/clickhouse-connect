@@ -557,6 +557,8 @@ For DDL that Alembic does not model, use `op.execute(...)` directly with a raw S
 
 The integration also registers runtime `op.*` helpers for ClickHouse-specific DDL that standard Alembic does not model: skip indexes, projections, table settings, materialized views, and dictionaries. They render valid ClickHouse SQL in both online and offline `--sql` mode, quote identifiers for you, and helpers with a `clickhouse_settings={...}` parameter render it as an inline `SETTINGS` clause where ClickHouse accepts one. Because Alembic attaches these methods dynamically, static type checkers may not recognize them in migration scripts.
 
+All ClickHouse operation helpers preserve percent signs in SQL fragments, comments, settings, and identifiers in online and offline migrations. This also applies to inline index, projection, engine, and other table clauses in `metadata.create_all` and `op.create_table`. Pass SQL as it should reach the server. Pass single percent signs for a single percent. Alembic offline SQL configured with a live pyformat dialect through `dialect=engine.dialect` or `connection=` renders percents as written in every statement. This includes `op.execute` text and raw strings, identifiers, `bulk_insert`, `add_column` defaults and comments, `alter_column`, `rename_table`, and `create_table_comment`. Bind placeholders render as `:x`. Standard `env.py` URL configurations with or without named `dialect_opts`, `dialect_name=`, and server-side parameter configurations also preserve literal percents.
+
 Import the value objects from the integration package:
 
 ```python
@@ -679,7 +681,14 @@ op.reset_clickhouse_table_settings(
 Ordinary view helpers take a raw SQL SELECT body. SQL function helpers take a raw SQL lambda:
 
 ```python
-op.create_clickhouse_view("events_view", "SELECT id FROM alembic_demo.events", schema="alembic_demo")
+from sqlalchemy import Column
+from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import UInt32
+
+op.create_clickhouse_view(
+    "events_view", "SELECT id FROM alembic_demo.events", schema="alembic_demo",
+    columns=[Column("id", UInt32)], definer="CURRENT_USER", sql_security="DEFINER",
+)
+op.modify_clickhouse_view_sql_security("events_view", "INVOKER", schema="alembic_demo")
 op.create_clickhouse_view("events_view", "SELECT id FROM alembic_demo.events WHERE id > 13", schema="alembic_demo", or_replace=True)
 op.drop_clickhouse_view("events_view", schema="alembic_demo", if_exists=True)
 
@@ -690,6 +699,8 @@ op.drop_clickhouse_function("demo_increment_v1", if_exists=True)
 
 Create helpers accept `if_not_exists` or `or_replace`, never both. Both default to `False`. Names are quoted; function names are single identifiers and have no database qualifier or `schema` argument. SQL UDFs are server-global, so give them unique or versioned names and coordinate changes across databases. Replacement requires both create and drop function privileges.
 
+For ordinary and materialized views, pass a sequence of `Column` objects to declare output columns. A definer alone selects `SQL SECURITY DEFINER`. `"CURRENT_USER"` resolves when the migration runs. To restore a named definer, pass the original username to `op.modify_clickhouse_view_sql_security` in the downgrade.
+
 `CREATE OR REPLACE VIEW` can replace a table or materialized view with the same name and discard its data. `DROP VIEW` also accepts materialized views. Review collisions before opting into replacement. `IF NOT EXISTS` preserves an existing definition without validating it. Guarded creates and replacements refuse automatic reversal because the old state is unknown. Write explicit downgrade operations with the old definitions for replacements and drops. They cannot recover discarded data.
 
 `inspect(connection).get_view_definition(name, schema=...)` returns a view's stored SELECT. `get_clickhouse_function_names()` lists SQL UDFs only, and `get_clickhouse_function_definition(name)` returns the full stored `CREATE FUNCTION` statement unchanged. Missing functions raise `sqlalchemy.exc.NoResultFound`. SQL functions have no schema parameter. The stored CREATE statement is for inspection or explicit replay; the create helper still expects only the lambda body.
@@ -698,7 +709,7 @@ These helpers work online and offline, with sync connections and async `run_sync
 
 ### Materialized views
 
-Create and drop materialized views with an explicit target table. The `select` argument is raw SQL passthrough:
+Create materialized views with an explicit target table or an inner engine. The `select` argument is raw SQL passthrough:
 
 ```python
 op.create_clickhouse_materialized_view(
@@ -717,7 +728,55 @@ op.drop_clickhouse_materialized_view(
 )
 ```
 
-This helper intentionally models the `TO ... AS SELECT ...` form. ClickHouse rejects combining `TO` with `ENGINE` or `POPULATE`, so use `op.execute(...)` for exotic materialized view shapes. `create_clickhouse_materialized_view` does not accept `clickhouse_settings`, because ClickHouse parses `SETTINGS` after `AS SELECT` as part of the stored SELECT definition rather than as one-shot DDL settings.
+Use `ClickHouseRefresh` for a refreshable view. Pass `None` as the second positional argument for an inner-engine view:
+
+```python
+from clickhouse_connect.cc_sqlalchemy import ClickHouseRefresh, engines
+
+op.create_clickhouse_materialized_view(
+    "events_hourly_mv",
+    "events_rollup",
+    "SELECT id, event_name FROM alembic_demo.events",
+    schema="alembic_demo",
+    to_schema="alembic_demo",
+    refresh=ClickHouseRefresh(every="1 HOUR", offset="5 MINUTE", append=True),
+    empty=True,
+    comment="Hourly events",
+)
+
+op.create_clickhouse_materialized_view(
+    "events_inner_mv",
+    None,
+    "SELECT id, event_name FROM alembic_demo.events",
+    schema="alembic_demo",
+    engine=engines.MergeTree(order_by="id"),
+)
+
+op.modify_clickhouse_materialized_view_refresh(
+    "events_hourly_mv",
+    ClickHouseRefresh(every="2 HOUR", append=True),
+    schema="alembic_demo",
+)
+op.modify_clickhouse_materialized_view_query(
+    "events_inner_mv",
+    "SELECT id, event_name FROM alembic_demo.events WHERE id > 13",
+    schema="alembic_demo",
+)
+```
+
+Exactly one of `to_table` and `engine` is required. An engine can be a `TableEngine` object or a SQL string containing the text after `ENGINE =`, such as `"MergeTree ORDER BY id"`. A refresh can be used with either form. `empty=True` requires a refresh and skips the initial refresh. Comments belong to the view. The helper does not support `POPULATE`.
+
+All forms accept `columns`, `definer`, and `sql_security`. Materialized views support `DEFINER` and `NONE`. Use `op.modify_clickhouse_view_sql_security` to change either the mode or the definer after creation.
+
+`ClickHouseRefresh` requires exactly one of `every` and `after`. Intervals are raw SQL text. `offset` is valid only with `every`. Other fields are `randomize_for`, `depends_on`, refresh `settings`, and `append`. Refresh settings such as `refresh_retries` differ from SELECT settings. Dependency names can be strings such as `"analytics.source_mv"` or tuples such as `("analytics", "source.with.dot")`. Strings split on the first dot. Unqualified names resolve against the session database, even when the operation has a different `schema`. The server decides whether a dependency is valid with `after`.
+
+For non-APPEND refreshable views, target replication must match the database. A `Replicated` database requires a `Replicated*` or `Shared*` target engine. A non-Replicated database rejects those target engines for this form. This rule applies to both an inner engine and a TO target.
+
+`MODIFY REFRESH` replaces the full schedule, offset, randomization, dependencies, and refresh settings. Pass the full desired `ClickHouseRefresh`. It cannot change `append` or the `all_replicas` setting, or add or remove refresh behavior. Those changes require drop and create. `MODIFY QUERY` does not backfill data. For a TO-form view, the server can accept a query whose columns no longer match the target and use target defaults on the next insert. Check target columns before applying it. Inner-engine views reject unknown output columns. Query modification also works on refreshable views.
+
+Dropping an inner-engine view removes its inner table and all its data. Dropping a TO-form view preserves the target table. Automatic reversal of create uses a guarded drop. For an inner-engine view this also discards data, as reversing `create_table` does. Inner-engine or refreshable creates with `if_not_exists=True` refuse automatic reversal because the prior state is unknown. The plain TO form retains its guarded-drop reversal. Modify operations need the prior definition for automatic reversal. Hand-written downgrades should supply the previous SELECT, refresh schedule, or security definition. To reverse to `DEFINER`, include the previous definer.
+
+These operations work online, offline, and through async `run_sync`. They do not add autogenerate comparison or dependency ordering. `create_clickhouse_materialized_view` does not accept `clickhouse_settings`, because ClickHouse parses `SETTINGS` after `AS SELECT` as part of the stored SELECT definition rather than as one-shot DDL settings. Use `op.execute` for `SYSTEM ... VIEW` commands.
 
 ### Dictionaries
 
@@ -832,7 +891,7 @@ Catalog classification and server normalization
 must be available when comparison is enabled. Unavailable catalog access,
 expression resolution, or expected normalization output raises
 `IndexComparisonError` with structured definitions and a reason. Comparison uses
-the server's structural normal form. It does not prove arbitrary mathematical
+the server's structural normal form and preserves literal percents in expressions. It does not prove arbitrary mathematical
 equivalence. When normalization succeeds but the resulting forms differ,
 autogenerate generates replacement operations.
 
@@ -889,7 +948,7 @@ Comparison follows the server's projection grammar formatting and case-insensiti
 
 ### Classify generated operations before rendering
 
-All 21 ClickHouse migration operation classes are public from
+All 24 ClickHouse migration operation classes are public from
 `clickhouse_connect.cc_sqlalchemy.alembic` and its `operations` module. Use
 `isinstance` to inspect them in `process_revision_directives` or register them
 with Alembic's `Rewriter.rewrites`. The old underscore names remain aliases of
@@ -909,10 +968,17 @@ drops store `names` as a tuple. Inspect every member of a grouped operation.
 `ModifyClickHouseTableSettingsOp` exposes `settings` and optional
 `existing_settings`. `ResetClickHouseTableSettingsOp` exposes a tuple of `names`.
 These table settings differ from the query-level `clickhouse_settings` mapping.
-Create view and function operations expose `name`, `select` or `expression`,
-`if_not_exists`, and `or_replace`. Views also expose `schema`. Materialized-view
-creation exposes `name`, `schema`, `to_table`, `to_schema`, `select`, and
-`if_not_exists`. Dictionary creation exposes `name`, `schema`, a `columns` tuple,
+Ordinary view and function create operations expose `name`, `select` or `expression`,
+`if_not_exists`, and `or_replace`. Views also expose `schema`. Both view create
+operations expose `columns` as a tuple or `None`, `definer`, and `sql_security`.
+`ModifyClickHouseViewSQLSecurityOp` exposes `name`, `schema`, `definer`,
+`sql_security`, `existing_definer`, and `existing_sql_security`. Explicit modes
+are uppercase. If you supply only `definer`, the operation's `sql_security` field
+stays `None` and ClickHouse applies `DEFINER`. Materialized-view
+creation exposes `name`, `schema`, `to_table`, `to_schema`, `select`,
+`if_not_exists`, `engine`, `refresh`, `empty`, and `comment`. Refresh modification
+exposes `name`, `schema`, `refresh`, and optional `existing_refresh`. Query
+modification exposes `name`, `schema`, `select`, and optional `existing_select`. Dictionary creation exposes `name`, `schema`, a `columns` tuple,
 `primary_key`, `source`, `layout`, `lifetime`, `comment`, `if_not_exists`, and
 `clickhouse_settings`. View, function, materialized-view, and dictionary drops expose
 `name` and `if_exists`, plus `schema` and `clickhouse_settings` where accepted by
@@ -924,9 +990,12 @@ does not restore materialized data.
 This example is an application policy, not a driver safety guarantee. It permits
 only an explicitly chosen index shape or table setting, sends replacements and
 unknown operations for review, and rejects standalone index drops, standalone
-projection drops, and destructive built-in operations. Change these rules for your deployment. Even
+projection drops, materialized-view drops, and destructive built-in operations. Change these rules for your deployment. Even
 creation needs field inspection: `or_replace=True` on a view can discard a
 colliding table's data, and raw SQL bodies and dictionary sources need review.
+All materialized-view create forms use the same class. Inspect `engine` and
+`refresh` before approving a create. Treat materialized-view drops as possibly
+destructive because their fields do not identify inner-engine views.
 
 ```python
 import logging
@@ -966,6 +1035,15 @@ def classify_tree(tree, direction):
         verdict, reason = "review", "operation needs explicit review"
         if isinstance(operation, (ops.DropTableOp, ops.DropColumnOp, ops.ExecuteSQLOp)):
             verdict, reason = "rejected", "destructive change or opaque SQL"
+        elif isinstance(operation, ch_alembic.DropClickHouseMaterializedViewOp):
+            verdict, reason = "rejected", "materialized-view drop can discard inner-table data"
+        elif isinstance(operation, ch_alembic.CreateClickHouseMaterializedViewOp):
+            if operation.engine is not None:
+                reason = "inner-engine materialized view needs review"
+            elif operation.refresh is not None:
+                reason = "refreshable materialized view needs review"
+            else:
+                reason = "target-table materialized view needs review"
         elif object_key(operation) in replacements:
             reason = "replacement can discard existing materialization"
         elif isinstance(operation, (ch_alembic.DropClickHouseIndexOp,
