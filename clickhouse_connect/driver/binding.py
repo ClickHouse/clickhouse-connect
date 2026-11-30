@@ -3,7 +3,6 @@ import ipaddress
 import re
 import uuid
 import zoneinfo
-from bisect import bisect_right
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum
@@ -111,7 +110,7 @@ def _skip_ascii_bareword(query: str, index: int) -> int:
     return index
 
 
-# clickhouse_connect/driverc/sqlscan.pyx mirrors this lexer, _sql_opaque_regions without `unterminated`, and remove_sql_comments,
+# clickhouse_connect/driverc/sqlscan.pyx mirrors this lexer, _sql_opaque_regions, and remove_sql_comments,
 # _matches_outside_quotes and _SQL_COMMENT_MARKERS in query.py. Keep them in sync.
 def _next_sql_token(query: str, index: int, heredoc_ends: dict[str, int]) -> tuple[int, int]:
     """Return the next SQL token kind and its exclusive end offset."""
@@ -185,11 +184,10 @@ _sql_opaque_start_re = re.compile(r"""['"`\u2018\u201c{$]|--|//|/\*|#[ !]""")
 _sql_opaque_token_re = re.compile(r"""'[^'\\]*'(?!')|"[^"\\]*"(?!")|`[^`\\]*`(?!`)|""" + _sql_opaque_start_re.pattern)
 
 
-def _sql_opaque_regions(query: str, *, unterminated: bool = False) -> Iterator[tuple[int, int]]:
+def _sql_opaque_regions(query: str) -> Iterator[tuple[int, int]]:
     """Yield the (start, end) of each comment, quoted string, quoted identifier and heredoc, in order.
 
-    Stops at the first unterminated token, which it yields up to the end of the query when
-    `unterminated` is set. Jumps between possible starts, reading a "$" from its enclosing ASCII word
+    Stops at the first unterminated token. Jumps between possible starts, reading a "$" from its enclosing ASCII word
     boundary because it can continue a bareword or open a heredoc.
     """
     heredoc_ends: dict[str, int] = {}
@@ -216,8 +214,6 @@ def _sql_opaque_regions(query: str, *, unterminated: bool = False) -> Iterator[t
         while index < token_limit:
             token, token_end = _next_sql_token(query, index, heredoc_ends)
             if token == _SQL_TOKEN_INVALID:
-                if unterminated:
-                    yield index, end
                 return
             char = query[index]
             if token == _SQL_TOKEN_TRIVIA:
@@ -795,97 +791,81 @@ def _check_binary_bind_value(key: str, value: Any, open_tags: Collection[str] = 
                 )
 
 
-# Starts of the comments and quoted strings and identifiers that can hold a raw binary marker.
-_binary_marker_hiding_start_re = re.compile("[" + re.escape("".join(_quote_closers) + "".join(_curly_quote_closers)) + r"]|/\*|--|//|#[ !]")
-# The rest of a `%(name)s` placeholder after its closing parenthesis, as Python reads it.
-_pyformat_spec_re = re.compile(r"[#0+ -]*(?:\*|[0-9]+)?(?:\.(?:\*|[0-9]+))?[hlL]?.?", re.DOTALL)
-
-
-def _binary_marker_scan(scan_text: str, limit: int) -> tuple[list[tuple[int, int]], list[tuple[int, str]]]:
-    """Return the comments, quoted strings and identifiers, and heredocs that start before `limit`,
-    and the heredoc tags before `limit` that have no closing tag.
-
-    In `scan_text`, raw binary markers are blanked, because after substitution each one is a heredoc
-    of its own, and `%(name)s` placeholders are masked. After an unterminated token, the rest of the
-    query is one region. A tag that has no later copy counts as open also inside a bareword, because
-    the server would open a heredoc there if the token started at the tag.
-    """
-    regions = []
-    for start, stop in _sql_opaque_regions(scan_text, unterminated=True):
-        if start >= limit:
-            break
-        regions.append((start, stop))
-    region_starts = [start for start, _ in regions]
-    last_starts = {match.group(1): match.start() for match in _heredoc_start_re.finditer(scan_text)}
-    open_tags = []
-    for match in _heredoc_start_re.finditer(scan_text, 0, limit):
-        tag, start = match.group(1), match.start()
-        index = bisect_right(region_starts, start) - 1
-        if last_starts[tag] == start and (index < 0 or regions[index][1] <= start):
-            open_tags.append((start, tag))
-    return regions, open_tags
+# Starts of the comments and quoted strings and identifiers that can hide a raw binary marker.
+_binary_marker_hiding_start_re = re.compile(r"""['"`\u2018\u201c]|--|//|/\*|#[ !]""")
 
 
 def _splice_binary_binds(query: str, binary_binds: dict[str, Any], client_params: dict[str, Any] | None, server_tz: tzinfo | None) -> bytes:
-    # Markers are located in the query template, before client-side formatting, so a marker
-    # inside a bound value stays data. A marker inside a `%(name)s` key is part of that name.
-    values = {k: format_query_value(v, server_tz) for k, v in client_params.items()} if client_params else None
-    key_spans = list(_pyformat_key_spans(query)) if values else []
-    span_starts = [start for start, _ in key_spans]
+    # Markers are located after client-side formatting, by the token rules of the server, so a
+    # marker inside a bound value is inside its quoted string and stays data.
+    if client_params:
+        query = query % {k: format_query_value(v, server_tz) for k, v in client_params.items()}
+    keys = sorted(binary_binds, key=len, reverse=True)
     candidates: list[tuple[int, str]] = []
-    for key in binary_binds:
+    for key in keys:
         index = query.find(key)
         while index != -1:
-            end = index + len(key)
-            # Key spans are ordered and do not overlap, so only the last one that starts at or before the marker can hold it.
-            span = bisect_right(span_starts, index) - 1
-            if span < 0 or key_spans[span][1] < end:
-                candidates.append((index, key))
-            index = query.find(key, end)
+            candidates.append((index, key))
+            index = query.find(key, index + len(key))
     candidates.sort()
-    regions: list[tuple[int, int]] = []
     open_tags: list[tuple[int, str]] = []
-    # Without a quote, a comment start, or a `$` that is not part of a marker before the last marker,
-    # no marker is inside a region and no heredoc tag is open.
+    marker_ends = {index + len(key): key for index, key in candidates}
     if candidates and (
-        _binary_marker_hiding_start_re.search(query, 0, candidates[-1][0]) is not None
+        len(marker_ends) != len(candidates)
+        or any(index < previous + len(key) for (previous, key), (index, _) in zip(candidates, candidates[1:]))
+        or _binary_marker_hiding_start_re.search(query, 0, candidates[-1][0]) is not None
         or query.count("$", 0, candidates[-1][0]) != sum(key.count("$") for _, key in candidates[:-1])
+        or any(index and _is_ascii_bareword_char(query[index - 1]) for index, _ in candidates)
     ):
-        limit = candidates[-1][0] + 1
-        masks = [(index, index + len(key), " ") for index, key in candidates]
-        for start, stop in key_spans:
-            spec = _pyformat_spec_re.match(query, stop + 1)
-            masks.append((start - 2, spec.end() if spec else stop + 1, "_"))
-        masks.sort()
-        pieces = []
-        previous = 0
-        for start, stop, fill in masks:
-            # An invalid placeholder such as `%(a)$x$` can overlap a marker. `%` formatting rejects it later.
-            start = max(start, previous)
-            if stop > start:
-                pieces += [query[previous:start], fill * (stop - start)]
-                previous = stop
-        pieces.append(query[previous:])
-        regions, open_tags = _binary_marker_scan("".join(pieces), limit)
-    region_starts = [start for start, _ in regions]
-    marker_ends: dict[int, str] = {}
+        # Each binary marker becomes its own heredoc after substitution.
+        heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query) if match.group(1) not in binary_binds}
+        limit = max(marker_ends)
+        marker_ends = {}
+        index = 0
+        while index < limit:
+            match = _sql_opaque_token_re.search(query, index)
+            if match is None:
+                break
+            start = match.start()
+            if match.end() - start > 1 and query[start] in _quote_closers:
+                index = match.end()
+                continue
+            token_limit = match.end()
+            if query[start] == "$":
+                while start > index and _is_ascii_bareword_char(query[start - 1]):
+                    start -= 1
+            index = start
+            while index < token_limit:
+                token, token_end = _next_sql_token(query, index, heredoc_ends)
+                if token == _SQL_TOKEN_INVALID:
+                    index = limit
+                    break
+                if query[index] == "{":
+                    # The server has no placeholder token. It reads the text inside the braces as SQL.
+                    token_end = index + 1
+                is_marker = False
+                if query[index] == "$":
+                    for key in keys:
+                        if query.startswith(key, index):
+                            token_end = index + len(key)
+                            marker_ends[token_end] = key
+                            is_marker = True
+                            break
+                opener = _heredoc_re.match(query, index) if query[index] == "$" else None
+                if not is_marker and (
+                    token == _SQL_TOKEN_WORD
+                    or (query[index] == "$" and (opener is None or heredoc_ends.get(opener.group(), -1) < opener.end()))
+                ):
+                    tag_start = query.find("$", index, token_end)
+                    while tag_start != -1:
+                        opener = _heredoc_re.match(query, tag_start)
+                        if opener is not None and heredoc_ends.get(opener.group()) == tag_start:
+                            open_tags.append((tag_start, opener.group()))
+                        tag_start = query.find("$", tag_start + 1, token_end)
+                index = token_end
     last_markers: dict[str, int] = {}
-    previous_end = -1
-    for index, key in candidates:
-        region = bisect_right(region_starts, index) - 1
-        if region >= 0 and index < regions[region][1]:
-            # Inside a comment, a quoted string or identifier, or a heredoc, the marker is text.
-            continue
-        before = query[index - 1] if index else ""
-        if before and index != previous_end and (before == "." or _is_ascii_bareword_char(before)):
-            raise ProgrammingError(
-                f"Binary query parameter marker {key!r} follows {before!r} with no space between them, so ClickHouse "
-                "can read the marker and the value as part of the previous token, and the value as SQL. Put a "
-                "space or an operator before the marker."
-            )
-        marker_ends[index + len(key)] = key
-        last_markers[key] = index
-        previous_end = index + len(key)
+    for end, key in marker_ends.items():
+        last_markers[key] = end - len(key)
     for key, value in binary_binds.items():
         if key in last_markers:
             _check_binary_bind_value(key, value, [tag for start, tag in open_tags if start < last_markers[key]])
@@ -893,11 +873,9 @@ def _splice_binary_binds(query: str, binary_binds: dict[str, Any], client_params
     start = 0
     for end in sorted(marker_ends):
         key = marker_ends[end]
-        text = query[start:end]
-        parts += [(text % values if values else text).encode(), binary_binds[key], key.encode()]
+        parts += [query[start:end].encode(), binary_binds[key], key.encode()]
         start = end
-    text = query[start:]
-    parts.append((text % values if values else text).encode())
+    parts.append(query[start:].encode())
     return b"".join(parts)
 
 

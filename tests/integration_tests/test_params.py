@@ -276,6 +276,26 @@ def test_binary_marker_in_client_bound_value_is_data(param_client: Client, call)
 
 
 @pytest.mark.parametrize(
+    "query, parameters, expected",
+    [
+        (
+            "SELECT t.$x$ FROM (SELECT CAST(tuple(13), 'Tuple(user_1 Int32)') AS t)",
+            {"$x$": b"user_1"},
+            [(13,)],
+        ),
+        (
+            "SELECT {p:Enum8('$x$'=1)}",
+            {"p": "$x$", "$x$": b"'=1)}, 2 AS w --"},
+            [("$x$",)],
+        ),
+    ],
+    ids=["tuple_access", "placeholder_type"],
+)
+def test_binary_marker_uses_sql_token_boundaries(param_client: Client, call, query, parameters, expected):
+    assert call(param_client.query, query, parameters=parameters).result_rows == expected
+
+
+@pytest.mark.parametrize(
     "name, value",
     [
         ("$x$", b"user_1$x$user_2"),
@@ -305,7 +325,7 @@ def test_binary_bind_value_with_tag_like_text_is_kept(param_client: Client, call
         ("SELECT $$ $x$ $$ AS n, $x$ AS v", (" $x$ ",)),
         ("SELECT 13 AS $y$, $x$ AS v", (13,)),
     ],
-    ids=["line_comment", "block_comment", "string", "heredoc", "open_heredoc_tag"],
+    ids=["line_comment", "block_comment", "string", "heredoc", "after_open_heredoc_tag"],
 )
 def test_binary_marker_inside_other_token_is_text(param_client: Client, call, query, text):
     value = b"user_2's $$ */\n"
@@ -314,17 +334,17 @@ def test_binary_marker_inside_other_token_is_text(param_client: Client, call, qu
 
 
 @pytest.mark.parametrize(
-    "query, parameters, message",
+    "query, parameters, name, row",
     [
-        ("SELECT 13 AS $y$, $x$ AS v", {"$x$": b"user_2 $y$ user_1"}, "has no closing tag"),
-        ("SELECT 13 AS a$x$", {"$x$": b"user_2"}, "follows"),
-        ("SELECT %(a)sAS$x$", {"a": "user_1", "$x$": b"user_2"}, "follows"),
+        ("SELECT 13 AS a$x$", {"$x$": b"user_2"}, "a$x$", (13,)),
+        ("SELECT %(a)sAS$x$", {"a": "user_1", "$x$": b"user_2"}, "AS$x$", ("user_1",)),
     ],
-    ids=["open_heredoc_tag", "bareword", "word_after_placeholder"],
+    ids=["bareword", "word_after_placeholder"],
 )
-def test_binary_bind_value_that_server_could_read_as_sql_raises(param_client: Client, call, query, parameters, message):
-    with pytest.raises(ProgrammingError, match=message):
-        call(param_client.query, query, parameters=parameters)
+def test_binary_marker_inside_bareword_is_text(param_client: Client, call, query, parameters, name, row):
+    result = call(param_client.query, query, parameters=parameters)
+    assert result.column_names == (name,)
+    assert result.result_rows == [row]
 
 
 class ParamEnum(Enum):

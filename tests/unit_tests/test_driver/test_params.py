@@ -1058,6 +1058,28 @@ class TestBindQueryDollarInParamName:
         assert params == {"param_a": "$x$"}
 
     @pytest.mark.parametrize(
+        "query, parameters, expected, expected_params",
+        [
+            ("SELECT t.$x$", {"$x$": b"user_1"}, b"SELECT t.$x$user_1$x$", {}),
+            (
+                "SELECT {p:Enum8('$x$'=1)}",
+                {"p": "$x$", "$x$": b"'=1)}, 2 AS w --"},
+                b"SELECT {p:Enum8('$x$'=1)}",
+                {"param_p": "$x$"},
+            ),
+            ("SELECT 'user_1', {x:$x$}", {"$x$": b"user_1"}, b"SELECT 'user_1', {x:$x$user_1$x$}", {}),
+            ("SELECT $x$, $x$y$", {"$x$": b"user_1", "$x$y$": b"user_2"}, b"SELECT $x$user_1$x$, $x$y$user_2$x$y$", {}),
+            ("SELECT $x$, $x$y$", {"$x$y$": b"user_2", "$x$": b"user_1"}, b"SELECT $x$user_1$x$, $x$y$user_2$x$y$", {}),
+            ("SELECT $y$, $x$y$", {"$x$": b"user_1", "$x$y$": b"user_2"}, b"SELECT $y$, $x$y$", {}),
+        ],
+        ids=["tuple_access", "placeholder_type", "marker_in_placeholder", "prefix_key", "prefix_key_reversed", "prefix_key_in_heredoc"],
+    )
+    def test_binary_marker_uses_sql_token_boundaries(self, query, parameters, expected, expected_params):
+        q, params = bind_query(query, parameters)
+        assert q == expected
+        assert params == expected_params
+
+    @pytest.mark.parametrize(
         "name, value",
         [
             ("$x$", b"user_1$x$user_2"),
@@ -1138,36 +1160,42 @@ class TestBindQueryDollarInParamName:
         assert q == b"SELECT $x$user_1$x$$y$ $x$ $y$, $x$user_1$x$"
         assert params == {}
 
+    def test_adjacent_binary_markers_keep_other_tags_in_values(self):
+        q, params = bind_query("SELECT $x$$x$", {"$x$": b"user_1$$user_2"})
+        assert q == b"SELECT $x$user_1$$user_2$x$$x$user_1$$user_2$x$"
+        assert params == {}
+
     @pytest.mark.parametrize(
         "query, parameters, expected",
         [
-            ("SELECT 'user_1'$x$", {"$x$": b"user_1"}, b"SELECT 'user_1'$x$user_1$x$"),
-            ("SELECT $x$$x$", {"$x$": b"user_1"}, b"SELECT $x$user_1$x$$x$user_1$x$"),
-            ("SELECT -$x$", {"$x$": b"user_1"}, b"SELECT -$x$user_1$x$"),
+            ("SELECT a$x$", {"$x$": b"user_1"}, b"SELECT a$x$"),
+            ("SELECT 13$x$", {"$x$": b"user_1"}, b"SELECT 13$x$user_1$x$"),
+            ("SELECT 13, .5a$x$", {"$x$": b"user_1"}, b"SELECT 13, .5a$x$user_1$x$"),
+            ("SELECT $y$$x$", {"$x$": b"user_1"}, b"SELECT $y$$x$"),
+            ("SELECT %(a)sAS$x$", {"a": "user_1", "$x$": b"user_1"}, b"SELECT 'user_1'AS$x$"),
         ],
-        ids=["string", "marker", "operator"],
+        ids=["bareword", "number", "dot_number", "dollar", "word_after_placeholder"],
     )
-    def test_binary_marker_right_after_other_token_is_replaced(self, query, parameters, expected):
+    def test_binary_marker_touching_previous_token_uses_lexer(self, query, parameters, expected):
         q, params = bind_query(query, parameters)
         assert q == expected
         assert params == {}
 
     @pytest.mark.parametrize(
-        "query, parameters",
+        "query, a, expected",
         [
-            ("SELECT a$x$", {"$x$": b"user_1"}),
-            ("SELECT 13$x$", {"$x$": b"user_1"}),
-            ("SELECT 13, .5a$x$", {"$x$": b"user_1"}),
-            ("SELECT $y$$x$", {"$x$": b"user_1"}),
-            ("SELECT %(a)s$x$", {"a": None, "$x$": b"user_1"}),
-            ("SELECT %(a)sAS$x$", {"a": "user_1", "$x$": b"user_1"}),
+            ("SELECT %(a)s$x$", None, b"SELECT NULL$x$"),
+            ("SELECT %(a)s$$x$", True, b"SELECT True$$x$"),
+            ("SELECT %(a)s$h$, $x$ $h$, $x$", None, b"SELECT NULL$h$, $x$user_1$x$ $h$, $x$user_1$x$"),
+            ("SELECT user_%(a)s$x$", 13, b"SELECT user_13$x$"),
         ],
-        ids=["bareword", "number", "dot_number", "dollar", "placeholder", "word_after_placeholder"],
+        ids=["null", "bool_dollar", "null_heredoc_tag", "word_number"],
     )
-    def test_binary_marker_touching_previous_token_raises(self, query, parameters):
-        # The server can read the marker and the bytes as part of the previous token
-        with pytest.raises(ProgrammingError, match="follows"):
-            bind_query(query, parameters)
+    def test_binary_marker_after_client_value_uses_formatted_tokens(self, query, a, expected):
+        # The server can continue a bareword value such as NULL through the marker
+        q, params = bind_query(query, {"a": a, "$x$": b"user_1"})
+        assert q == expected
+        assert params == {}
 
     @pytest.mark.parametrize(
         "query, parameters",
@@ -1178,8 +1206,9 @@ class TestBindQueryDollarInParamName:
             ("SELECT $$, $x$", {"$x$": b"$user_1"}),
             ("SELECT $y$, $x$, $z$", {"$x$": b"user_1", "$z$": b"user_2$y$"}),
             ("SELECT a$y$, $x$", {"$x$": b"user_1$y$"}),
+            ("SELECT {$y$:String}, $x$", {"$y$": "user_2", "$x$": b"user_1$y$"}),
         ],
-        ids=["inside", "after_opening_marker", "before_closing_marker", "empty_tag", "second_key", "tag_in_bareword"],
+        ids=["inside", "after_opening_marker", "before_closing_marker", "empty_tag", "second_key", "tag_in_bareword", "tag_in_placeholder"],
     )
     def test_binary_bind_value_with_open_heredoc_tag_raises(self, query, parameters):
         # The server would end the earlier heredoc in the value and read the rest as SQL. A tag inside a
@@ -1210,8 +1239,18 @@ class TestBindQueryDollarInParamName:
             ("SELECT %(user_1's)s, $x$", {"user_1's": 13, "$x$": b"user_1"}, b"SELECT 13, $x$user_1$x$"),
             ("SELECT %(user_1--id)s, $x$", {"user_1--id": 13, "$x$": b"user_1"}, b"SELECT 13, $x$user_1$x$"),
             ("SELECT %(a)-- s, $x$", {"a": 13, "$x$": b"user_1"}, b"SELECT 13, $x$user_1$x$"),
+            ("SELECT %(user_1's)s$h$ $x$ $h$, $x$", {"user_1's": 13, "$x$": b"user_1"}, b"SELECT 13$h$ $x$ $h$, $x$user_1$x$"),
+            ("SELECT %(a).1s, $x$", {"a": "user_1", "$x$": b"user_2' AS v --"}, b"SELECT ', $x$"),
         ],
-        ids=["string", "string_with_percent", "quote_in_key", "comment_start_in_key", "comment_start_in_flags"],
+        ids=[
+            "string",
+            "string_with_percent",
+            "quote_in_key",
+            "comment_start_in_key",
+            "comment_start_in_flags",
+            "heredoc_after_placeholder",
+            "precision_cuts_string",
+        ],
     )
     def test_binary_marker_with_client_params(self, query, parameters, expected):
         q, params = bind_query(query, parameters)
