@@ -1355,6 +1355,43 @@ def _refresh_view(op, connection, schema, view, query, expected, timeout=60.0):
         time.sleep(0.2)
 
 
+@pytest.mark.local_only
+@pytest.mark.parametrize(
+    ("use_target", "refresh", "mode"),
+    [(True, False, "DEFINER"), (False, True, "NONE")],
+)
+def test_materialized_view_sql_security(reflection_connection, test_db, ch_name, use_target, refresh, mode):  # noqa: F811
+    sink = ch_name("security_target") if use_target else None
+    view = ch_name("secure_mv")
+
+    def workflow(connection):
+        op = Operations(MigrationContext.configure(connection))
+        if sink:
+            connection.exec_driver_sql(f"CREATE TABLE `{test_db}`.`{sink}` (id UInt32) ENGINE = Memory")
+        op.create_clickhouse_materialized_view(
+            view,
+            sink,
+            "SELECT 13 AS id",
+            schema=test_db,
+            to_schema=test_db if use_target else None,
+            engine=None if use_target else "Memory",
+            refresh=ClickHouseRefresh(after="1 DAY", append=True) if refresh else None,
+            empty=refresh,
+            columns=[Column("id", UInt32)],
+            sql_security=mode,
+            comment="security test",
+        )
+        catalog = text("SELECT create_table_query FROM system.tables WHERE database = :db AND name = :name")
+        params = {"db": test_db, "name": view}
+        stored = connection.execute(catalog, params).scalar_one()
+        assert "`id` UInt32" in stored and f"SQL SECURITY {mode}" in stored and "COMMENT 'security test'" in stored
+        changed = "DEFINER" if mode == "NONE" else "NONE"
+        op.modify_clickhouse_view_sql_security(view, changed, schema=test_db)
+        assert f"SQL SECURITY {changed}" in connection.execute(catalog, params).scalar_one()
+
+    reflection_connection(workflow)
+
+
 @pytest.mark.parametrize(
     ("use_target", "engine_kind", "refresh", "append"),
     [
