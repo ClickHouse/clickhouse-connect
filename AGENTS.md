@@ -66,6 +66,12 @@ This is a typed library. It ships PEP 561 type information: `clickhouse_connect/
 - Use `CHANGELOG.md` for the `clickhouse-connect` driver, including Python-side Rust codec integration and core dependency requirements. Use `rust/ch-core-py/CHANGELOG.md` for `clickhouse-connect-core` binding changes, bundled codec updates, and wheel fixes. If a change affects both packages, describe each package's changes in its own changelog and cross-link where helpful.
 - The packages release independently. Finalize only the changelog for the package being released, using that package's version. Core release dates are the first PyPI upload dates in UTC. Preserve existing released entries. GitHub Releases track `clickhouse-connect` only.
 
+## Issue Triage
+
+To classify an issue, or to set, check, or explain its Priority, follow [`.claude/skills/issue-classification/SKILL.md`](.claude/skills/issue-classification/SKILL.md) and [`.claude/skills/issue-priority/SKILL.md`](.claude/skills/issue-priority/SKILL.md). The priority skill is the single source of truth for the priority rules.
+
+A vulnerability that is not public yet goes into a private security report (**Security** -> **Report a vulnerability**), never into an issue or a pull request. The classification skill defines such a vulnerability, and the priority skill says how to handle the public issue.
+
 ## Server Behavior Is Authoritative
 
 When in doubt about how the ClickHouse server actually behaves, how a type is serialized, how a setting takes effect, how an error is produced, or what a protocol detail means, go read the server source. That is the source of truth. Do not guess, do not infer from this client's code alone, and do not assume documentation is current.
