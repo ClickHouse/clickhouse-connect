@@ -1197,7 +1197,7 @@ async def run_insert(transport, backend, path):
     else:
         call = backend.execute_data_insert
         context = SimpleNamespace(compression=None, transport_settings=None, insert_exception=None)
-        retry_body = AsyncMock(return_value=block) if transport == "async" else Mock(return_value=block)
+        retry_body = AsyncMock(return_value=block)
         args = (context, QueryRuntime(), block, retry_body)
     if transport == "async":
         return await call(*args)
@@ -1211,9 +1211,15 @@ async def close_live_backend(transport, backend):
         backend.http.clear()
 
 
-def assert_async_connections_released(backend):
+async def assert_async_connections_released(backend):
     assert backend.session_lease._inflight == 0
-    assert not backend.session.connector._acquired
+    # aiohttp 3.9 can release the connection in a writer task's done callback.
+    connector = backend.session.connector
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1
+    while connector._acquired and loop.time() < deadline:
+        await asyncio.sleep(0)
+    assert not connector._acquired
 
 
 @pytest.mark.asyncio
@@ -1262,7 +1268,7 @@ async def test_insert_disconnect_during_response_body_raises(transport, path):
         with pytest.raises(OperationalError):
             await run_insert(transport, backend, path)
         if transport == "async":
-            assert_async_connections_released(backend)
+            await assert_async_connections_released(backend)
     finally:
         await close_live_backend(transport, backend)
         await runner.cleanup()
@@ -1308,7 +1314,7 @@ async def test_async_ping_disconnect_during_response_body_returns_false():
     backend = make_live_backend("async", url)
     try:
         assert await backend.ping() is False
-        assert_async_connections_released(backend)
+        await assert_async_connections_released(backend)
     finally:
         await close_live_backend("async", backend)
         await runner.cleanup()
@@ -1348,7 +1354,7 @@ async def test_async_insert_cancelled_during_body_read_releases_connection(monke
         insert.cancel()
         with pytest.raises(asyncio.CancelledError):
             await insert
-        assert_async_connections_released(backend)
+        await assert_async_connections_released(backend)
     finally:
         finish_body.set()
         insert.cancel()
