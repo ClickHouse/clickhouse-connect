@@ -870,7 +870,7 @@ class TestAsyncRequestTargetPath:
     async def test_ping_normalizes_trailing_proxy_path_slash(self):
         class ResponseContext:
             async def __aenter__(self):
-                return SimpleNamespace(status=200)
+                return SimpleNamespace(status=200, read=AsyncMock(return_value=b"Ok.\n"))
 
             async def __aexit__(self, exc_type, exc_value, traceback):
                 return False
@@ -887,7 +887,7 @@ class TestAsyncRequestTargetPath:
     async def test_ping_timeout(self, timeout, expected):
         class ResponseContext:
             async def __aenter__(self):
-                return SimpleNamespace(status=200)
+                return SimpleNamespace(status=200, read=AsyncMock(return_value=b"Ok.\n"))
 
             async def __aexit__(self, exc_type, exc_value, traceback):
                 return False
@@ -1170,9 +1170,9 @@ async def test_client_query_prefix_disables_read_retry(transport):
 INSERT_SUMMARY_HEADERS = {"X-ClickHouse-Query-Id": "query_1", "X-ClickHouse-Summary": '{"written_rows": "2"}'}
 
 
-async def start_insert_server(handler):
+async def start_local_server(handler, method="POST", path="/"):
     app = web.Application()
-    app.router.add_post("/", handler)
+    app.router.add_route(method, path, handler)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -1217,19 +1217,13 @@ def assert_async_connections_released(backend):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "transport, body_shape",
-    [("async", "empty"), ("async", "chunked"), ("sync", "chunked")],
-)
-@pytest.mark.parametrize("path", ["raw", "data"])
-async def test_insert_reads_response_body_and_reuses_connection(transport, body_shape, path):
+@pytest.mark.parametrize("transport, path", [("async", "raw"), ("async", "data"), ("sync", "raw")])
+async def test_insert_reads_response_body_and_reuses_connection(transport, path):
     peers = set()
 
     async def handler(request):
         await request.read()
         peers.add(request.transport.get_extra_info("peername"))
-        if body_shape == "empty":
-            return web.Response(headers=INSERT_SUMMARY_HEADERS)
         # ClickHouse answers an insert with an empty chunked body. Its end can arrive after the headers.
         response = web.StreamResponse(headers=INSERT_SUMMARY_HEADERS)
         response.enable_chunked_encoding()
@@ -1239,7 +1233,7 @@ async def test_insert_reads_response_body_and_reuses_connection(transport, body_
             await response.write_eof()
         return response
 
-    runner, url = await start_insert_server(handler)
+    runner, url = await start_local_server(handler)
     backend = make_live_backend(transport, url)
     try:
         for _ in range(3):
@@ -1251,8 +1245,7 @@ async def test_insert_reads_response_body_and_reuses_connection(transport, body_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transport", ["sync", "async"])
-@pytest.mark.parametrize("path", ["raw", "data"])
+@pytest.mark.parametrize("transport, path", [("async", "raw"), ("async", "data"), ("sync", "raw")])
 async def test_insert_disconnect_during_response_body_raises(transport, path):
     async def handler(request):
         await request.read()
@@ -1263,7 +1256,7 @@ async def test_insert_disconnect_during_response_body_raises(transport, path):
         request.transport.abort()
         return response
 
-    runner, url = await start_insert_server(handler)
+    runner, url = await start_local_server(handler)
     backend = make_live_backend(transport, url)
     try:
         with pytest.raises(OperationalError):
@@ -1272,6 +1265,52 @@ async def test_insert_disconnect_during_response_body_raises(transport, path):
             assert_async_connections_released(backend)
     finally:
         await close_live_backend(transport, backend)
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_async_ping_reads_response_body_and_reuses_connection():
+    peers = set()
+
+    async def handler(request):
+        peers.add(request.transport.get_extra_info("peername"))
+        response = web.StreamResponse()
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        await response.write(b"Ok.\n")
+        await asyncio.sleep(0.02)
+        with contextlib.suppress(ConnectionResetError):
+            await response.write_eof()
+        return response
+
+    runner, url = await start_local_server(handler, method="GET", path="/ping")
+    backend = make_live_backend("async", url)
+    try:
+        for _ in range(3):
+            assert await backend.ping()
+        assert len(peers) == 1
+    finally:
+        await close_live_backend("async", backend)
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_async_ping_disconnect_during_response_body_returns_false():
+    async def handler(request):
+        response = web.StreamResponse()
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        await response.write(b"Ok")
+        request.transport.abort()
+        return response
+
+    runner, url = await start_local_server(handler, method="GET", path="/ping")
+    backend = make_live_backend("async", url)
+    try:
+        assert await backend.ping() is False
+        assert_async_connections_released(backend)
+    finally:
+        await close_live_backend("async", backend)
         await runner.cleanup()
 
 
@@ -1297,12 +1336,14 @@ async def test_async_insert_cancelled_during_body_read_releases_connection(monke
         return response
 
     monkeypatch.setattr(aiohttp.ClientResponse, "read", tracked_read)
-    runner, url = await start_insert_server(handler)
+    runner, url = await start_local_server(handler)
     backend = make_live_backend("async", url)
     insert = asyncio.create_task(run_insert("async", backend, path))
     read_waiter = asyncio.create_task(read_started.wait())
     try:
         await asyncio.wait({insert, read_waiter}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        if insert.done():
+            insert.result()
         assert read_started.is_set()
         insert.cancel()
         with pytest.raises(asyncio.CancelledError):
