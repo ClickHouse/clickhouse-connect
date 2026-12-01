@@ -25,6 +25,7 @@ from aiohttp.helpers import ceil_timeout
 
 from clickhouse_connect import common
 from clickhouse_connect.driver._backend.httpcommon import (
+    _classify_request_read_only,
     _read_request_retryable,
     _request_is_read_only,
     auth_failed_ex_code,
@@ -264,6 +265,7 @@ class HttpAsyncBackend:
         self.proxy_url = proxy_url
         self.server_host_name = server_host_name
         self.token_provider = token_provider
+        self._token_lock = threading.Lock()
         self.autogenerate_query_id = autogenerate_query_id
         self.read_format = read_format
         self.form_encode_query_params = form_encode_query_params
@@ -382,13 +384,16 @@ class HttpAsyncBackend:
             result = await result
         return result
 
-    def set_access_token(self, access_token: str) -> None:
-        auth_header = self.headers.get("Authorization")
-        if auth_header and not auth_header.startswith("Bearer"):
-            raise ProgrammingError("Cannot set access token when a different auth type is used")
-        self.headers["Authorization"] = f"Bearer {access_token}"
-        if self.session:
-            self.session.headers["Authorization"] = f"Bearer {access_token}"
+    def set_access_token(self, access_token: str, *, replacing: str | None = None) -> None:
+        with self._token_lock:
+            auth_header = self.headers.get("Authorization", "")
+            if replacing is not None and auth_header != replacing:
+                return
+            if auth_header and not auth_header.startswith("Bearer"):
+                raise ProgrammingError("Cannot set access token when a different auth type is used")
+            self.headers["Authorization"] = f"Bearer {access_token}"
+            if self.session:
+                self.session.headers["Authorization"] = f"Bearer {access_token}"
 
     async def error_handler(self, response: aiohttp.ClientResponse, retried: bool = False):
         """
@@ -752,8 +757,10 @@ class HttpAsyncBackend:
                     lease_released = True
                     return response
 
+                refresh_write_token = False
                 if error_code == auth_failed_ex_code:
-                    retryable = retryable and not is_insert and replayable_form and _request_is_read_only(data, final_params, files)
+                    read_only = False if is_insert else _classify_request_read_only(data, final_params, files)
+                    retryable = retryable and replayable_form and read_only is True
                 if response.status in retryable_http_statuses:
                     if retryable and attempts <= retries:
                         logger.debug("Retrying request with status code %s (attempt %s/%s)", response.status, attempts, retries + 1)
@@ -762,19 +769,28 @@ class HttpAsyncBackend:
                         continue
                     await self.error_handler(response, retried=True)
                 elif (
-                    retryable
-                    and self.token_provider
+                    self.token_provider
                     and error_code == auth_failed_ex_code
                     and query_id_header not in response.headers
                     and not auth_retried
                 ):
-                    response.close()
-                    self.set_access_token(await self.resolve_token())
-                    req_headers["Authorization"] = self.headers["Authorization"]
-                    auth_retried = True
-                    logger.debug("Retrying read with refreshed token")
-                else:
+                    if retryable:
+                        response.close()
+                        self.set_access_token(await self.resolve_token())
+                        req_headers["Authorization"] = self.headers["Authorization"]
+                        auth_retried = True
+                        logger.debug("Retrying read with refreshed token")
+                        continue
+                    refresh_write_token = read_only is False and req_headers.get("Authorization") == self.headers.get("Authorization")
+                try:
                     await self.error_handler(response)
+                except Exception:
+                    if refresh_write_token:
+                        try:
+                            self.set_access_token(await self.resolve_token(), replacing=req_headers.get("Authorization", ""))
+                        except Exception:
+                            logger.warning("Token refresh failed after a write returned 516")
+                    raise
 
             except aiohttp.ClientConnectionError as e:
                 msg = str(e)

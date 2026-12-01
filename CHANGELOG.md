@@ -7,7 +7,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
-- Both HTTP clients now return ClickHouse error 516 on writes without sending the write again. Previously, a materialized view could raise 516 after an insert stored rows, and a `token_provider` retry could duplicate them. Closes [#1239](https://github.com/ClickHouse/clickhouse-connect/issues/1239).
+- In earlier 1.x releases, an HTTP client with `token_provider` could retry a write automatically after ClickHouse error 516. Both HTTP clients now raise the original write error. If the response omits `X-ClickHouse-Query-Id`, the client refreshes the token for the next request. Check the outcome before retrying the write yourself. A materialized view can raise 516 after an insert has stored rows. Closes [#1239](https://github.com/ClickHouse/clickhouse-connect/issues/1239).
 
 ## 1.14.0, 2026-12-01
 

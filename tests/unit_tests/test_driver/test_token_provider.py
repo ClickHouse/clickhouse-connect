@@ -377,17 +377,40 @@ class TestAsyncAuthRetry:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["sync", "async"])
+async def test_write_refresh_preserves_newer_cached_token(transport):
+    provider = Mock(return_value="initial")
+    if transport == "sync":
+        client = _build_sync_client(provider)
+        _wire_sync(client, [_fake_response(403, auth_failed_ex_code)])
+    else:
+        client, _ = _build_async_client(provider, [_fake_async_response(403, auth_failed_ex_code)])
+
+    def refresh():
+        client.set_access_token("newer")
+        return "superseded"
+
+    provider.side_effect = refresh
+    with pytest.raises(DatabaseError) as error:
+        response = client._raw_request(b"INSERT INTO target VALUES (13)", {})
+        if transport == "async":
+            await response
+    assert error.value.code == 516
+    assert client._backend.headers["Authorization"] == "Bearer newer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
 @pytest.mark.parametrize(
-    ("status", "body", "params", "expected_error"),
+    ("status", "body", "params", "expected_error", "provider_calls"),
     [
-        (403, b"SELECT 13", {"query": "INSERT INTO target"}, DatabaseError),
-        (403, b"WITH 13 AS select INSERT INTO target SELECT select", {}, DatabaseError),
-        (503, b"SELECT 13 PARALLEL WITH INSERT INTO target SELECT 79", {}, OperationalError),
-        (503, b"SELECT 13", {}, None),
+        (403, b"SELECT 13", {"query": "INSERT INTO target"}, DatabaseError, 2),
+        (403, b"WITH 13 AS select INSERT INTO target SELECT select", {}, DatabaseError, 2),
+        (503, b"SELECT 13 PARALLEL WITH INSERT INTO target SELECT 79", {}, OperationalError, 1),
+        (503, b"SELECT 13", {}, None, 1),
     ],
     ids=["query_prefix", "with_insert", "parallel_write", "status_retry"],
 )
-async def test_516_with_retry_budget(transport, status, body, params, expected_error, monkeypatch):
+async def test_516_with_retry_budget(transport, status, body, params, expected_error, provider_calls, monkeypatch):
     provider = _TokenSequence("init", "refreshed")
     if transport == "sync":
         monkeypatch.setattr("clickhouse_connect.driver._backend.http_sync.time.sleep", Mock())
@@ -413,4 +436,4 @@ async def test_516_with_retry_budget(transport, status, body, params, expected_e
         if transport == "async":
             response._lease_release()
         assert sent_auth == ["Bearer init", "Bearer init"]
-    assert provider.calls == 1
+    assert provider.calls == provider_calls

@@ -201,28 +201,28 @@ def test_token_late_516_does_not_replay_write(token_proxy, param_client, call, t
             assert error.value.code == 516
             assert call(client.command, "SELECT count() FROM token_late_src") == 1
             assert proxy.tokens == ["token_1", "token_1"]
-            provider.assert_called_once_with()
+            assert provider.call_count == (2 if query_id == "stripped" else 1)
         finally:
             call(param_client.command, "DROP VIEW IF EXISTS token_late_mv")
 
 
 @pytest.mark.local_only
 @pytest.mark.parametrize("method", ["insert", "raw_insert"])
-def test_token_rejected_write_recovers_through_read(token_proxy, param_client, call, table_context, method, monkeypatch):
-    proxy, client, _ = token_proxy
+def test_token_rejected_write_refreshes_for_next_write(token_proxy, param_client, call, table_context, method, monkeypatch):
+    proxy, client, provider = token_proxy
     proxy.stale_token = "token_1"
+    settings = _dedup_settings(client, False)
     with table_context("token_expired_write", ["x UInt32"]):
         # Insert APIs know the request is a write even if its payload looks like a read.
         with monkeypatch.context() as patch, pytest.raises(DatabaseError) as error:
-            patch.setattr(sys.modules[type(client._backend).__module__], "_request_is_read_only", lambda *args: True)
-            _write(call, client, method, "token_expired_write", _dedup_settings(client, False))
+            patch.setattr("clickhouse_connect.driver._backend.httpcommon._query_is_read_only", lambda *args: True)
+            _write(call, client, method, "token_expired_write", settings)
         assert error.value.code == 516
         assert proxy.tokens == ["token_1"]
-        assert call(client.query, "WITH count() AS rows SELECT rows FROM token_expired_write").first_row == (0,)
-        assert proxy.tokens == ["token_1", "token_1", "token_2"]
+        assert provider.call_count == 2
 
-        _write(call, client, method, "token_expired_write", _dedup_settings(client, False))
-        assert proxy.tokens == ["token_1", "token_1", "token_2", "token_2"]
+        _write(call, client, method, "token_expired_write", settings)
+        assert proxy.tokens == ["token_1", "token_2"]
         assert call(param_client.command, "SELECT count() FROM token_expired_write") == 1
 
 
