@@ -6,8 +6,9 @@ retry loop is driven against a fake transport on a client built via __new__.
 """
 
 import asyncio
+import io
 from inspect import signature
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -17,7 +18,7 @@ from clickhouse_connect.driver import create_async_client, create_client
 from clickhouse_connect.driver._backend.http_async import HttpAsyncBackend
 from clickhouse_connect.driver._backend.http_sync import HttpSyncBackend
 from clickhouse_connect.driver.asyncclient import AsyncClient
-from clickhouse_connect.driver.exceptions import DatabaseError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.httpclient import HttpClient, auth_failed_ex_code
 
 
@@ -152,12 +153,14 @@ class TestTokenProviderConstruction:
         assert "token_provider" in signature(HttpClient).parameters
 
 
-def _fake_response(status, ex_code=None):
+def _fake_response(status, ex_code=None, query_id=None):
     r = MagicMock()
     r.status = status
     r.headers = {"Content-Length": "0"}
     if ex_code is not None:
         r.headers["X-ClickHouse-Exception-Code"] = ex_code
+    if query_id is not None:
+        r.headers["X-ClickHouse-Query-Id"] = query_id
     r.data = b""
     r.close = MagicMock()
     return r
@@ -222,15 +225,16 @@ class TestSyncAuthRetry:
         assert provider.calls == 1  # never refreshed
         assert next(gen) == b"row"  # body untouched, not consumed by a retry
 
-    def test_recognized_read_with_retry_body_refreshes(self):
+    @pytest.mark.parametrize("query_id", ["", "query_13"])
+    def test_516_with_query_id_does_not_refresh_read(self, query_id):
         provider = _TokenSequence("init", "refreshed")
         client = _build_sync_client(provider)
-        _wire_sync(client, [_fake_response(500, auth_failed_ex_code), _fake_response(200)])
-        retry_body = MagicMock(return_value=b"SELECT 1")
-        resp = client._raw_request(b"SELECT 1", {}, retry_body=retry_body)
-        assert resp.status == 200
-        assert provider.calls == 2
-        retry_body.assert_called_once_with()
+        sent_auth = _wire_sync(client, [_fake_response(403, auth_failed_ex_code, query_id=query_id), _fake_response(200)])
+        with pytest.raises(DatabaseError) as exc_info:
+            client._raw_request(b"SELECT 13", {})
+        assert exc_info.value.code == 516
+        assert provider.calls == 1
+        assert sent_auth == ["Bearer init"]
 
     def test_no_provider_surfaces_immediately(self):
         client = _build_sync_client(_TokenSequence("init"))
@@ -240,10 +244,14 @@ class TestSyncAuthRetry:
             client._raw_request(b"SELECT 1", {})
 
 
-def _fake_async_response(status, ex_code=None):
+def _fake_async_response(status, ex_code=None, query_id=None):
     r = MagicMock()
     r.status = status
-    r.headers = {} if ex_code is None else {"X-ClickHouse-Exception-Code": ex_code}
+    r.headers = {}
+    if ex_code is not None:
+        r.headers["X-ClickHouse-Exception-Code"] = ex_code
+    if query_id is not None:
+        r.headers["X-ClickHouse-Query-Id"] = query_id
 
     async def _read():
         return b""
@@ -320,3 +328,89 @@ class TestAsyncAuthRetry:
         assert provider.calls == 1
         assert next(gen) == b"row"
         assert client._backend.session_lease.inflight == 0  # lease released even on the surfaced error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("query_id", ["", "query_13"])
+    async def test_516_with_query_id_does_not_refresh_read(self, query_id):
+        provider = _TokenSequence("init", "refreshed")
+        client, session = _build_async_client(
+            provider, [_fake_async_response(403, auth_failed_ex_code, query_id), _fake_async_response(200)]
+        )
+        with pytest.raises(DatabaseError) as exc_info:
+            await client._raw_request(b"SELECT 13", {})
+        assert exc_info.value.code == 516
+        assert provider.calls == 1
+        assert session.sent_auth == ["Bearer init"]
+        assert client._backend.session_lease.inflight == 0
+
+    # Public callers pass bytes here. The guard covers direct _raw_request(files=...) callers.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("field", "replayed"),
+        [
+            (lambda: ("data.csv", io.BytesIO(b"13\n79\n"), "text/csv"), False),
+            (lambda: ("data.csv", b"13\n79\n", "text/csv"), True),
+            (lambda: io.BytesIO(b"13\n79\n"), False),
+        ],
+        ids=["file_stream", "file_bytes", "plain_stream"],
+    )
+    async def test_multipart_replay_requires_bytes(self, field, replayed):
+        provider = _TokenSequence("init", "refreshed")
+        responses = [_fake_async_response(403, auth_failed_ex_code)]
+        if replayed:
+            responses.append(_fake_async_response(200))
+        client, session = _build_async_client(provider, responses)
+        files = {"data": field()}
+        if replayed:
+            resp = await client._raw_request(None, {"query": "SELECT 13"}, files=files)
+            assert resp.status == 200
+            assert session.sent_auth == ["Bearer init", "Bearer refreshed"]
+            resp._lease_release()
+        else:
+            with pytest.raises(DatabaseError) as exc_info:
+                await client._raw_request(None, {"query": "SELECT 13"}, files=files)
+            assert exc_info.value.code == 516
+            assert session.sent_auth == ["Bearer init"]
+        assert provider.calls == (2 if replayed else 1)
+        assert client._backend.session_lease.inflight == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("status", "body", "params", "expected_error"),
+    [
+        (403, b"SELECT 13", {"query": "INSERT INTO target"}, DatabaseError),
+        (403, b"WITH 13 AS select INSERT INTO target SELECT select", {}, DatabaseError),
+        (503, b"SELECT 13 PARALLEL WITH INSERT INTO target SELECT 79", {}, OperationalError),
+        (503, b"SELECT 13", {}, None),
+    ],
+    ids=["query_prefix", "with_insert", "parallel_write", "status_retry"],
+)
+async def test_516_with_retry_budget(transport, status, body, params, expected_error, monkeypatch):
+    provider = _TokenSequence("init", "refreshed")
+    if transport == "sync":
+        monkeypatch.setattr("clickhouse_connect.driver._backend.http_sync.time.sleep", Mock())
+        client = _build_sync_client(provider)
+        sent_auth = _wire_sync(client, [_fake_response(status, auth_failed_ex_code), _fake_response(200)])
+    else:
+        monkeypatch.setattr("clickhouse_connect.driver._backend.http_async.asyncio.sleep", AsyncMock())
+        client, session = _build_async_client(provider, [_fake_async_response(status, auth_failed_ex_code), _fake_async_response(200)])
+        sent_auth = session.sent_auth
+
+    async def request():
+        result = client._backend.request(body, params, retryable=True, retries=1)
+        return result if transport == "sync" else await result
+
+    if expected_error:
+        with pytest.raises(expected_error) as error:
+            await request()
+        assert error.value.code == 516
+        assert sent_auth == ["Bearer init"]
+    else:
+        response = await request()
+        assert response.status == 200
+        if transport == "async":
+            response._lease_release()
+        assert sent_auth == ["Bearer init", "Bearer init"]
+    assert provider.calls == 1

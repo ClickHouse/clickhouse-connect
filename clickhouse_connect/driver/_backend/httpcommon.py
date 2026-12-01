@@ -44,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 ex_header = "X-ClickHouse-Exception-Code"
 ex_tag_header = "X-ClickHouse-Exception-Tag"
+query_id_header = "X-ClickHouse-Query-Id"
 auth_failed_ex_code = "516"  # ClickHouse AUTHENTICATION_FAILED
 retryable_http_statuses = (429, 503, 504)
 
@@ -113,7 +114,7 @@ def summary_from_headers(headers: Mapping[str, str]) -> dict[str, Any]:
             summary = json.loads(headers["X-ClickHouse-Summary"])
         except json.JSONDecodeError:
             pass
-    summary["query_id"] = headers.get("X-ClickHouse-Query-Id", "")
+    summary["query_id"] = headers.get(query_id_header, "")
     return summary
 
 

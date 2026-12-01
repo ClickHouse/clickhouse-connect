@@ -34,6 +34,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     plan_query_request,
     plan_raw_insert_request,
     plan_raw_query_request,
+    query_id_header,
     retryable_http_statuses,
     summary_from_headers,
 )
@@ -101,7 +102,6 @@ class HttpSyncBackend:
         self.timeout = timeout
         self.server_host_name = server_host_name
         self.token_provider = token_provider
-        self._token_refresh_pending = False
         self.autogenerate_query_id = autogenerate_query_id
         self.http_retries = http_retries
         self.read_format = read_format
@@ -118,7 +118,6 @@ class HttpSyncBackend:
         if auth_header and not auth_header.startswith("Bearer"):
             raise ProgrammingError("Cannot set access token when a different auth type is used")
         self.headers["Authorization"] = f"Bearer {access_token}"
-        self._token_refresh_pending = False
 
     def error_handler(self, response: HTTPResponse, retried: bool = False) -> None:
         """
@@ -174,6 +173,7 @@ class HttpSyncBackend:
             retryable=_read_request_retryable(runtime.retryable, plan.body, plan.params, self.params, fields),
             fields=fields,
             server_wait=not context.streaming,
+            is_insert=context.is_insert,
         )
         return QueryExecution(
             source=ResponseSource(response, exception_tag=response.headers.get(ex_tag_header)),
@@ -207,6 +207,7 @@ class HttpSyncBackend:
             server_wait=False,
             retry_body=retry_body,
             retryable=runtime.retryable,
+            is_insert=True,
         )
         logger.debug("Context insert response code: %d, content: %s", response.status, response.data)
         return summary_from_headers(response.headers)
@@ -223,7 +224,7 @@ class HttpSyncBackend:
     ) -> dict[str, Any]:
         """Send a raw insert payload, returning the response summary."""
         plan = plan_raw_insert_request(table, column_names, insert_block, fmt, compression, runtime, transport_settings)
-        response = self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable)
+        response = self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable, is_insert=True)
         logger.debug("Raw insert response code: %d, content: %s", response.status, response.data)
         return summary_from_headers(response.headers)
 
@@ -309,11 +310,10 @@ class HttpSyncBackend:
         error_handler: Callable | None = None,
         retry_body: Callable[[], Any] | None = None,
         retryable: bool | None = None,
+        is_insert: bool = False,
     ) -> HTTPResponse:
         if isinstance(data, str):
             data = data.encode()
-        if self.token_provider and self._token_refresh_pending:
-            self.set_access_token(self.token_provider())
         headers = dict_copy(self.headers, headers)
         attempts = 0
         auth_retried = False
@@ -401,26 +401,28 @@ class HttpSyncBackend:
                     self._active_session = None  # Make sure we always clear this
             if 200 <= response.status < 300 and not error_code:
                 return response
-            if response.status in retryable_http_statuses and error_code != auth_failed_ex_code:
-                if not retryable or attempts > retries:
-                    self.error_handler(response, True)
-                logger.debug("Retrying requests with status code %d", response.status)
-                time.sleep(0.1 * attempts)
-                response.close()
-                continue
-            if self.token_provider and not auth_retried and error_code == auth_failed_ex_code:
-                if retryable and _request_is_read_only(data, final_params, fields):
-                    auth_retried = True
-                    self.set_access_token(self.token_provider())
-                    headers["Authorization"] = self.headers["Authorization"]
-                    if retry_body is not None:
-                        kwargs["body"] = retry_body()
+            if error_code == auth_failed_ex_code:
+                retryable = retryable and not is_insert and _request_is_read_only(data, final_params, fields)
+            if response.status in retryable_http_statuses:
+                if retryable and attempts <= retries:
+                    logger.debug("Retrying requests with status code %d", response.status)
+                    time.sleep(0.1 * attempts)
                     response.close()
-                    logger.debug("Retrying read with refreshed token")
                     continue
-                # A 516 can arrive after execution. Refresh on the next request instead.
-                self._token_refresh_pending = True
-            if error_handler is not None:
+                self.error_handler(response, True)
+            elif (
+                retryable
+                and self.token_provider
+                and error_code == auth_failed_ex_code
+                and query_id_header not in response.headers
+                and not auth_retried
+            ):
+                response.close()
+                self.set_access_token(self.token_provider())
+                headers["Authorization"] = self.headers["Authorization"]
+                auth_retried = True
+                logger.debug("Retrying read with refreshed token")
+            elif error_handler is not None:
                 error_handler(response)
             else:
                 self.error_handler(response)

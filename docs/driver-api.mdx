@@ -27,7 +27,7 @@ Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install
 | `username` | str or None | `"default"` | ClickHouse user name. The aliases `user` and `user_name` are also accepted. |
 | `password` | str | `""` | Password for `username`. Do not combine user/password authentication with token authentication. |
 | `access_token` | str or None | `None` | ClickHouse Cloud JWT access token. Mutually exclusive with `token_provider` and user/password authentication. |
-| `token_provider` | callable or None | `None` | Supplies JWTs. On 516, replayable reads retry. Other requests refresh on the next SQL call. Async providers supported. |
+| `token_provider` | callable or None | `None` | Supplies the initial JWT and refreshes it for eligible read retries. `get_async_client` also accepts async providers. See [HTTP retries](#http-retries). |
 | `database` | str or None | User default | Default database. Passing `None` requests the server default for the user. |
 | `secure` | bool or str | `False` | Enable HTTPS/TLS. `interface="https"` also selects HTTPS, as does port 443 or 8443 when `interface` is not set. |
 | `dsn` | str or None | `None` | Connection URL. Explicit keyword arguments take precedence over values parsed from the DSN. Percent-encode reserved characters in credentials and database names. |
@@ -161,6 +161,8 @@ A connection that closes after the HTTP status line or progress headers, before 
 The client recognizes read statements such as `SELECT`, `SHOW`, `DESCRIBE`, and `EXISTS`, including supported `WITH` and `EXPLAIN` forms. SQL that it cannot recognize as a read is not retried after these failures. Statements with `PARALLEL WITH`, `INTO OUTFILE`, or multiple statements are also excluded.
 
 SQL writes, DDL, and mutations sent through `command`, `query`, `raw_query`, or `raw_stream` are not replayed after these failures. This also applies when DB-API or SQLAlchemy executes SQL through those methods. A connection error does not tell you whether a write committed. Check the outcome before retrying it in your application.
+
+With `token_provider`, an eligible read can refresh the token and retry once if a 516 response omits `X-ClickHouse-Query-Id`. For writes, the client returns 516 without refreshing the token or retrying. If the token has expired, a known safe read such as `SELECT 1` can trigger a refresh, or you can set a fresh token with `client.set_access_token(token)`. The original write may already have taken effect. Check its outcome before deciding whether to send it again.
 
 Insert APIs retain connection-close retries when the request body can be replayed. These retries can duplicate rows. See [Insert retries and deduplication](/integrations/language-clients/python/advanced-inserting#insert-retries-and-deduplication).
 

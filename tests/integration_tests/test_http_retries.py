@@ -1,18 +1,17 @@
+import base64
 import socket
 import sys
 import time
-from collections.abc import Callable
 from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import RawIOBase
 from threading import Thread
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from clickhouse_connect.dbapi.cursor import Cursor
 from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
-from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.options import pd
 
 _HOP_HEADERS = {"connection", "content-length", "expect", "host", "keep-alive", "trailer", "transfer-encoding"}
@@ -30,7 +29,7 @@ def _dedup_settings(client, enabled: bool) -> dict[str, int | str]:
 class _RetryHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def read_body(self):
+    def do_POST(self):  # noqa: N802
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             chunks = []
             while True:
@@ -41,14 +40,27 @@ class _RetryHandler(BaseHTTPRequestHandler):
                     break
                 chunks.append(self.rfile.read(size))
                 assert self.rfile.read(2) == b"\r\n"
-            return b"".join(chunks)
-        return self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = b"".join(chunks)
+        else:
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
 
-    def do_POST(self):  # noqa: N802
-        body = self.read_body()
         upstream = self.server.upstream
         connection_cls = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
         headers = {name: value for name, value in self.headers.items() if name.lower() not in _HOP_HEADERS}
+        if self.server.upstream_auth is not None:
+            token = headers.pop("Authorization").removeprefix("Bearer ")
+            self.server.tokens.append(token)
+            if token == self.server.stale_token:
+                response_body = b"Code: 516. DB::Exception: Token expired. (AUTHENTICATION_FAILED)"
+                self.send_response(403)
+                self.send_header("X-ClickHouse-Exception-Code", "516")
+                self.send_header("Content-Length", str(len(response_body)))
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                self.wfile.write(response_body)
+                return
+            headers["Authorization"] = self.server.upstream_auth
         connection = connection_cls(upstream.hostname, upstream.port, timeout=15)
         try:
             connection.request("POST", self.path, body=body, headers=headers)
@@ -81,6 +93,8 @@ class _RetryHandler(BaseHTTPRequestHandler):
         else:
             self.send_response(response.status)
             for name, value in response_headers:
+                if self.server.strip_query_id and name.lower() == "x-clickhouse-query-id":
+                    continue
                 if name.lower() not in _HOP_HEADERS:
                     self.send_header(name, value)
         self.send_header("Content-Length", str(len(response_body)))
@@ -101,6 +115,10 @@ class _RetryProxy(ThreadingHTTPServer):
         self.fault = None
         self.statuses = []
         self.errors = []
+        self.upstream_auth = None
+        self.stale_token = None
+        self.strip_query_id = False
+        self.tokens = []
 
     def wait_for_query(self, request_path):
         query_id = parse_qs(urlsplit(request_path).query)["query_id"][0]
@@ -139,184 +157,73 @@ def retry_proxy(param_client, client_factory, test_create_client):
         assert not proxy.errors, proxy.errors
 
 
-class _TokenReplyHandler(_RetryHandler):
-    def do_POST(self):  # noqa: N802
-        body = self.read_body()
-        server = self.server
-        if server.reply is None:
-            query = parse_qs(urlsplit(self.path).query).get("query", [""])[0].encode() or body
-            for prefix, startup_reply in server.bootstrap.items():
-                if query.startswith(prefix):
-                    response = startup_reply
-                    break
-            else:
-                raise AssertionError(f"Unexpected startup request: {query!r}")
-        else:
-            server.tokens.append(self.headers.get("Authorization"))
-            server.bodies.append(body)
-            response = server.reply(len(server.tokens))
-
-        self.send_response(server.auth_error_status if response is None else 200)
-        if response is None:
-            self.send_header("X-ClickHouse-Exception-Code", "516")
-            response = b"Code: 516. DB::Exception: Injected late response. (AUTHENTICATION_FAILED)"
-        self.send_header("Content-Length", str(len(response)))
-        self.send_header("Connection", "close")
-        self.close_connection = True
-        self.end_headers()
-        self.wfile.write(response)
-
-
-class _TokenReplyServer(ThreadingHTTPServer):
-    def __init__(self, observer):
-        super().__init__(("127.0.0.1", 0), _TokenReplyHandler)
-        self.bootstrap = {
-            b"SELECT version(), timezone()": observer.raw_query("SELECT version(), timezone()", fmt="TabSeparated"),
-            b"SELECT name, value, readonly FROM system.settings": observer.raw_query(
-                "SELECT name, value, readonly FROM system.settings LIMIT 0", fmt="Native"
-            ),
-            b"SELECT 1 AS check": b"",
-        }
-        self.reply: Callable[[int], bytes | None] | None = None
-        self.tokens: list[str | None] = []
-        self.bodies: list[bytes] = []
-        self.auth_error_status = 403
-        self.errors = []
-
-    def arm(self, reply, status=403):
-        self.tokens.clear()
-        self.bodies.clear()
-        self.auth_error_status = status
-        self.reply = reply
-
-    def handle_error(self, request, client_address):
-        self.errors.append(sys.exc_info()[1])
-        super().handle_error(request, client_address)
-
-
 @pytest.fixture
-def token_reply_server(client_factory, test_client):
-    server = _TokenReplyServer(test_client)
-    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-    thread.start()
+def token_proxy(retry_proxy, client_factory, test_config):
+    proxy, _ = retry_proxy
+    proxy.upstream_auth = "Basic " + base64.b64encode(f"{test_config.username}:{test_config.password}".encode()).decode()
+    provider = Mock(side_effect=["token_1", "token_2"])
+    client = client_factory(host="127.0.0.1", port=proxy.server_port, secure=False, username=None, password=None, token_provider=provider)
+    proxy.tokens.clear()
+    proxy.statuses.clear()
+    return proxy, client, provider
 
-    def connect(provider):
-        return client_factory(
-            host="127.0.0.1",
-            port=server.server_port,
-            secure=False,
-            compress=False,
-            username=None,
-            password=None,
-            token_provider=provider,
-            apply_test_settings=False,
+
+def _write(call, client, method, table, settings):
+    if method == "command":
+        call(client.command, f"INSERT INTO {table} VALUES (13)", settings=settings)
+    elif method == "raw_insert":
+        call(client.raw_insert, table, ["x"], b"13\n", fmt="CSV", settings=settings)
+    else:
+        call(client.insert, table, [[13]], column_names=["x"], column_type_names=["UInt32"], settings=settings)
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("method", ["command", "insert"])
+@pytest.mark.parametrize("query_id", ["preserved", "empty", "stripped"])
+def test_token_late_516_does_not_replay_write(token_proxy, param_client, call, table_context, test_config, method, query_id):
+    proxy, client, provider = token_proxy
+    provider.side_effect = RuntimeError("Token provider offline")
+    proxy.strip_query_id = query_id == "stripped"
+    settings = _dedup_settings(client, False)
+    if query_id == "empty":
+        settings["http_response_headers"] = "{'X-ClickHouse-Query-Id': ''}"
+    with table_context("token_late_src", ["x UInt32"]):
+        # remote() must reject the wrong password for the test user.
+        call(
+            param_client.command,
+            "CREATE MATERIALIZED VIEW token_late_mv ENGINE = Null AS SELECT x FROM token_late_src WHERE x NOT IN "
+            f"(SELECT dummy FROM remote('127.0.0.1:9000', system.one, '{test_config.username}', 'wrong-password') "
+            "SETTINGS prefer_localhost_replica = 0)",
         )
-
-    try:
-        yield server, connect
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-        assert not server.errors, server.errors
+        try:
+            with pytest.raises(DatabaseError) as error:
+                _write(call, client, method, "token_late_src", settings)
+            assert error.value.code == 516
+            assert call(client.command, "SELECT count() FROM token_late_src") == 1
+            assert proxy.tokens == ["token_1", "token_1"]
+            provider.assert_called_once_with()
+        finally:
+            call(param_client.command, "DROP VIEW IF EXISTS token_late_mv")
 
 
 @pytest.mark.local_only
-@pytest.mark.parametrize(("method", "status"), [("command", 403), ("insert", 403), ("raw_insert", 403), ("backend", 503)])
-def test_token_failure_after_write_does_not_replay(token_reply_server, test_client, call, table_context, method, status):
-    server, connect = token_reply_server
-    first_refresh_fails = method == "command"
-    tokens = iter(("fixture-initial", None, "fixture-refreshed") if first_refresh_fails else ("fixture-initial", "fixture-refreshed"))
-
-    def provider():
-        token = next(tokens)
-        if token is None:
-            raise RuntimeError("Fixture token unavailable")
-        return token
-
-    with table_context("token_write_retry", ["key Int32"]):
-        client = connect(provider)
-        settings = _dedup_settings(test_client, False)
-
-        def late_error(_):
-            # Observe one committed row for each request received by the fixture.
-            test_client.command("INSERT INTO token_write_retry VALUES (13)", settings=settings)
-            return None
-
-        server.arm(late_error, status)
-        with pytest.raises(DatabaseError) as error:
-            if method == "command":
-                call(client.command, "INSERT INTO token_write_retry VALUES (13)")
-            elif method == "insert":
-                call(client.insert, "token_write_retry", [[13]], column_names=["key"], column_type_names=["Int32"])
-            elif method == "raw_insert":
-                call(client.raw_insert, "token_write_retry", ["key"], b"13\n", fmt="CSV")
-            else:
-                call(client._backend.request, "INSERT INTO token_write_retry VALUES (13)", {}, retryable=True, retries=1)
-        assert test_client.query("SELECT key FROM token_write_retry").result_rows == [(13,)]
-        assert server.tokens == ["Bearer fixture-initial"]
-        assert type(error.value) is DatabaseError
+@pytest.mark.parametrize("method", ["insert", "raw_insert"])
+def test_token_rejected_write_recovers_through_read(token_proxy, param_client, call, table_context, method, monkeypatch):
+    proxy, client, _ = token_proxy
+    proxy.stale_token = "token_1"
+    with table_context("token_expired_write", ["x UInt32"]):
+        # Insert APIs know the request is a write even if its payload looks like a read.
+        with monkeypatch.context() as patch, pytest.raises(DatabaseError) as error:
+            patch.setattr(sys.modules[type(client._backend).__module__], "_request_is_read_only", lambda *args: True)
+            _write(call, client, method, "token_expired_write", _dedup_settings(client, False))
         assert error.value.code == 516
+        assert proxy.tokens == ["token_1"]
+        assert call(client.query, "WITH count() AS rows SELECT rows FROM token_expired_write").first_row == (0,)
+        assert proxy.tokens == ["token_1", "token_1", "token_2"]
 
-        def next_write(_):
-            test_client.command("INSERT INTO token_write_retry VALUES (79)", settings=settings)
-            return b""
-
-        server.arm(next_write)
-        if first_refresh_fails:
-            with pytest.raises(RuntimeError, match="Fixture token unavailable"):
-                call(client.command, "INSERT INTO token_write_retry VALUES (79)")
-            assert server.tokens == []
-        call(client.command, "INSERT INTO token_write_retry VALUES (79)")
-        assert server.tokens == ["Bearer fixture-refreshed"]
-        assert test_client.query("SELECT key FROM token_write_retry ORDER BY key").result_rows == [(13,), (79,)]
-
-
-@pytest.mark.local_only
-def test_token_failure_on_with_select_refreshes_and_retries(token_reply_server, test_client, call):
-    server, connect = token_reply_server
-    tokens = iter(("fixture-initial", "fixture-refreshed"))
-    client = connect(lambda: next(tokens))
-    result = test_client.raw_query("SELECT toInt32(13) AS value", fmt="Native")
-    server.arm(lambda attempt: None if attempt == 1 else result)
-
-    assert call(client.query, "WITH toInt32(13) AS value SELECT value").result_rows == [(13,)]
-    assert server.tokens == ["Bearer fixture-initial", "Bearer fixture-refreshed"]
-
-
-@pytest.mark.local_only
-@pytest.mark.parametrize("client_mode", ["async"], indirect=True)
-def test_token_failure_does_not_replay_async_multipart_stream(token_reply_server, test_client, call):
-    class OneShotFile(RawIOBase):
-        def __init__(self, data):
-            self.data = data
-
-        def readable(self):
-            return True
-
-        def read(self, size=-1):
-            data, self.data = self.data, b""
-            return data
-
-    server, connect = token_reply_server
-    tokens = iter(("fixture-initial", "fixture-refreshed", "fixture-latest"))
-    client = connect(lambda: next(tokens))
-    query = "SELECT toInt32(13)"
-    data = b"fixture-data\n"
-    server.arm(lambda _: None)
-    with pytest.raises(DatabaseError) as error, OneShotFile(data) as stream:
-        call(client._raw_request, None, {"query": query}, files={"fixture": ("fixture.csv", stream, "text/csv")})
-    assert error.value.code == 516
-    assert server.tokens == ["Bearer fixture-initial"]
-    assert [data in body for body in server.bodies] == [True]
-
-    result = test_client.raw_query(query, fmt="Native")
-    server.arm(lambda attempt: None if attempt == 1 else result)
-    external = ExternalData(file_name="fixture.csv", data=data, fmt="CSV", structure="value String")
-    assert call(client.raw_query, query, fmt="Native", external_data=external) == result
-    assert server.tokens == ["Bearer fixture-refreshed", "Bearer fixture-latest"]
-    assert [data in body for body in server.bodies] == [True, True]
+        _write(call, client, method, "token_expired_write", _dedup_settings(client, False))
+        assert proxy.tokens == ["token_1", "token_1", "token_2", "token_2"]
+        assert call(param_client.command, "SELECT count() FROM token_expired_write") == 1
 
 
 @pytest.mark.local_only
