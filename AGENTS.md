@@ -68,9 +68,9 @@ This is a typed library. It ships PEP 561 type information: `clickhouse_connect/
 
 ## Issue Triage
 
-To classify an issue, or to set, check, or explain its Priority, follow [`.claude/skills/issue-classification/SKILL.md`](.claude/skills/issue-classification/SKILL.md) and [`.claude/skills/issue-priority/SKILL.md`](.claude/skills/issue-priority/SKILL.md). The priority skill is the single source of truth for the priority rules.
+For issues and PRs, use the [classification rules](.claude/skills/issue-classification/SKILL.md) and [priority rules](.claude/skills/issue-priority/SKILL.md). Rate the problem the PR addresses. Review the proposed fix separately.
 
-A vulnerability that is not public yet goes into a private security report (**Security** -> **Report a vulnerability**), never into an issue or a pull request. The classification skill defines such a vulnerability, and the priority skill says how to handle the public issue.
+Handle suspected unpublished vulnerabilities privately as described in the priority rules.
 
 ## Server Behavior Is Authoritative
 

@@ -231,86 +231,25 @@ Examples: `impact: Data integrity · area: Data types & formats (Map)`,
 
 ## This repository
 
-In this repository, "the client" is the `clickhouse-connect` package: the sync client
-(`get_client`), the async client (`get_async_client`), the experimental chDB backend
-(`interface="chdb"`, `chdb://`), the DB-API layer (`clickhouse_connect.dbapi`), the SQLAlchemy
-dialect and its Alembic support (`clickhouse_connect.cc_sqlalchemy`), and the
-`clickhouse-connect-core` package (`rust/ch-core-py`, the Rust codec). The standard interfaces
-of the area API & diagnostics are DB-API (PEP 249), SQLAlchemy, and Alembic.
-[`.agents/architecture.md`](../../../.agents/architecture.md) maps the modules. Use it to find
-the code, not the area: the area comes from the observed effect (rule 3 of "Rules").
+Use these repository-specific boundaries when applying the shared rules to Python issues and PRs:
 
-Boundaries for this repository:
-
-- **Sync, async, and chDB.** These clients share the contexts, the binding, the codecs, and
-  the data types. A defect that only one of them has gets the area of the behavior that
-  fails, as in the other clients. Example: a connection limit of the async client
-  (`connector_limit`) that has no effect is Connectivity. A failure with one `aiohttp` or
-  `chdb` version only is Environment.
-- **pandas, NumPy, Arrow, and Polars.** A wrong conversion of values to or from a DataFrame
-  or an array (`query_df`, `query_np`, `query_arrow`, `query_df_arrow`, `insert_df`,
-  `insert_arrow`, their stream variants) has the area Data types & formats: a wrong dtype, a
-  wrong null value (`None`, `NaN`, `pd.NA`, `pd.NaT`), a lost precision or time zone. Name the
-  ClickHouse type and the library in the subject, for example `(DateTime64, pandas)`. A
-  failure with one version of the library only is Environment.
-- **Parameters.** A parameter value that the client converts wrongly (its type, precision, or
-  time zone) has the area Data types & formats: client-side binding (`%(name)s` and `%s`,
-  `driver/binding.py`) and server-side binding (`{name:Type}`). Quoting and escaping, and how
-  the client puts the parameters into the statement (also the raw binary parameters
-  `$name$`), have the area Queries.
-- **DB-API.** A wrong or missing result of a PEP 249 attribute or method (`Cursor.description`,
-  `rowcount`, the `fetch*` methods, `executemany`, `paramstyle`, the exception classes) has the
-  area API & diagnostics. A value that a cursor returns wrong has the area Data types &
-  formats.
-- **SQLAlchemy and Alembic.** The SQL that the dialect compiles (queries, the ClickHouse
-  clauses, and DDL for tables, engines, indexes, projections, and dictionaries) and the SQL
-  of an Alembic operation or of an autogenerate comparison have the area Queries, also when
-  the quoting, escaping, or percent signs are wrong. A wrong or missing result of reflection
-  (the inspector, `get_columns`, `get_table_names`, `get_indexes`, dictionary reflection) has
-  the area API & diagnostics, also a wrong SQLAlchemy type for a ClickHouse type. A value that
-  a SQLAlchemy type converts wrongly in a bind or a result has the area Data types & formats.
-  A dialect feature that SQLAlchemy or Alembic defines and that does not work or is missing,
-  or a difference between SQLAlchemy 1.4 and 2.x, has the area API & diagnostics. The label
-  `sqlalchemy` shows a problem in the dialect (`cc_sqlalchemy/` outside `alembic/`), and the
-  label `alembic` a problem in the Alembic support (`cc_sqlalchemy/alembic/`). A problem of the
-  core client that a SQLAlchemy or Alembic user sees gets neither label.
-- **Stability in Python.** A normal exception is not a crash. These are Stability: a
-  segmentation fault or an abort in the compiled code (`driverc/`, or `_ch_core` of
-  `rust/ch-core-py`), a Rust panic that reaches Python as `pyo3_runtime.PanicException`
-  (`except Exception` does not catch it), a `RecursionError`, and a `MemoryError`. Rule out
-  memory corruption before you classify a crash in compiled code as Stability ("Hostile server
-  or network" in the boundaries of the impact classes).
-
-**Native code.** The client speaks HTTP only. It has no code for the native TCP protocol, so it
-gets the class protocol only for a request to add it. Format: by default the client reads and
-writes `FORMAT Native` (`query`, `query_np`, `query_df`, their stream variants, `insert`,
-`insert_df`, and the bulk inserts of DB-API `executemany` and of the sync SQLAlchemy
-dialect). Its Native code is:
-
-- the Python codec (`native_codec="python"`, the default): the blocks
-  (`NativeTransform` in `driver/transform.py`), the column codecs of the types in
-  `datatypes/` (`read_column_prefix`, `read_column_data`, `_read_column_binary`,
-  `write_column_prefix`, `write_column_data`, `_write_column_binary`, and the null maps and
-  LowCardinality dictionaries in `datatypes/base.py`), the single values in JSON shared data
-  and in the shared variant of `Dynamic` (`datatypes/binary_value.py`), the byte readers
-  (`driver/buffer.py`, `driver/bytesource.py`, `driver/dataconv.py`, `driver/npconv.py`), and
-  their Cython versions in `driverc/` (`buffer.pyx`, `dataconv.pyx`, `npconv.pyx`);
-- the Rust codec (`native_codec="rust"` or `"rust_strict"`): the Native decode and encode of
-  `ClickHouse/ch-core-rs` (`native::decode`, `native::encode`), which `rust/ch-core-py` calls
-  (`decoder.rs`, `batch.rs`, `encode_native_block` in `insert/mod.rs`). A defect in
-  ch-core-rs is fixed there. It reaches this client with a new ch-core-rs tag in
-  `rust/ch-core-py/Cargo.toml` and a release of `clickhouse-connect-core`.
-
-The type-name parser (`driver/parser.py`, `datatypes/registry.py`) reads the type names of the
-Native blocks, and also the type names that the caller gives (`column_types`,
-`column_type_names`, `get_from_name`, SQLAlchemy types). A defect there gets the class format
-only when it also occurs on the Native path (rule 3 of "Native classes"). Not native code:
-the conversion between column values and Python, NumPy, or pandas values (`_finalize_column`
-and `_active_null` in `datatypes/`, the read and write formats of `datatypes/format.py`,
-`driver/tzutil.py`, `driver/npquery.py`, `driver/rustnumpy.py`, and `src/pyval/`,
-`src/insert/` except `encode_native_block`, and `src/buffers.rs` of `rust/ch-core-py`), the
-routing between the two codecs (`driver/rustcodec.py`), the detection of a server error in the
-middle of a response (the exception tag), the Arrow methods (`FORMAT Arrow` and
-`ArrowStream`), the raw and file methods (`raw_query`, `raw_stream`, `raw_insert`,
-`insert_file`), parameter values as text (`driver/binding.py`, `driverc/sqlscan.pyx`), the
-HTTP compression of `compress` (`Content-Encoding`), the connection pool, and TLS.
+- **Data integrity.** Check both the returned result and the stored rows. A rejected write that
+  changes nothing has no integrity impact. An incorrect persisted side effect counts even when the
+  call raises. For example, an authentication error can hide a duplicate write after a retry.
+- **Stability.** A segfault, abort, deadlock or exhausted resource qualifies. For `PanicException`,
+  `MemoryError` and `RecursionError`, check whether the call failed, the process stopped, or a
+  resource was exhausted. A caller-thread race can be a serious stability defect. A crash alone does
+  not establish a vulnerability. Refer suspected memory corruption for private assessment under the
+  security rules above.
+- **Integrations.** Use Data types & formats for incorrect pandas, NumPy, Arrow, Polars or
+  bind-value conversions. Use Queries for parameter quoting, compiled SQL and Alembic DDL. Use API &
+  diagnostics for DB-API metadata or SQLAlchemy reflection. If Superset or dbt exposes a driver bug,
+  use the area of the failing driver behavior. Reserve Environment for failures specific to a
+  dependency version, tool or platform. Apply `alembic` or `sqlalchemy` when the defect is in that
+  layer.
+- **Native classes.** The HTTP clients have no native TCP implementation. Use `protocol` only for a
+  request to add one. Use `format` for a defect in Native block or column encoding or decoding in
+  Python, `driverc/` or `ch-core-rs`. Include a shared type parser only if a Native block can
+  trigger the defect. Python value conversion after decoding, HTTP compression, Arrow and codec
+  selection fall outside `format`. Check the same boundary for sync, async and chDB. See the
+  [architecture map](../../../.agents/architecture.md).
