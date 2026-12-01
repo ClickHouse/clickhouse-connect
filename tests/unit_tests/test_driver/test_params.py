@@ -8,6 +8,7 @@ from array import array
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from datetime import time as dt_time
 from enum import Enum
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import Mock
 
 import numpy as np
@@ -163,6 +164,39 @@ def test_format_query_value_bytes(value, expected):
 def test_finalize_bytes():
     query = finalize_query("INSERT INTO t (id) VALUES (%(id)s)", {"id": b"j!lUA\xf8\x93q;ky\x00"})
     assert query == r"INSERT INTO t (id) VALUES ('\x6a\x21\x6c\x55\x41\xf8\x93\x71\x3b\x6b\x79\x00')"
+
+
+PATH_CASES = [
+    (PurePosixPath("/tmp/user_1's dir"), r"/tmp/user_1\'s dir"),
+    (PureWindowsPath("C:\\tmp\\a b"), r"C:\\tmp\\a b"),
+    (Path("version()"), "version()"),
+]
+
+
+@pytest.mark.parametrize("value, expected", PATH_CASES)
+def test_finalize_path(value, expected):
+    assert finalize_query("SELECT %s", [value]) == f"SELECT '{expected}'"
+    assert finalize_query("SELECT %(v)s", {"v": value}) == f"SELECT '{expected}'"
+
+
+@pytest.mark.parametrize("value, expected", PATH_CASES)
+def test_path_value_nesting(value, expected):
+    original = common.get_setting("dict_parameter_format")
+    common.set_setting("dict_parameter_format", "map")
+    try:
+        for fmt in (format_query_value, format_bind_value):
+            assert fmt([value]) == f"['{expected}']"
+            assert fmt((value, "user_1")) == f"('{expected}', 'user_1')"
+            assert fmt({"user_1": value}) == f"{{'user_1':'{expected}'}}"
+    finally:
+        common.set_setting("dict_parameter_format", original)
+
+
+@pytest.mark.parametrize("value, expected", PATH_CASES)
+def test_format_bind_value_path(value, expected):
+    assert format_bind_value(value) == expected
+    assert format_bind_value(value, top_level=False) == f"'{expected}'"
+    assert bind_query("SELECT {v:String}", {"v": value})[1] == {"param_v": expected}
 
 
 TIME_OF_DAY_CASES = [
