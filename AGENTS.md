@@ -66,6 +66,12 @@ This is a typed library. It ships PEP 561 type information: `clickhouse_connect/
 - Use `CHANGELOG.md` for the `clickhouse-connect` driver, including Python-side Rust codec integration and core dependency requirements. Use `rust/ch-core-py/CHANGELOG.md` for `clickhouse-connect-core` binding changes, bundled codec updates, and wheel fixes. If a change affects both packages, describe each package's changes in its own changelog and cross-link where helpful.
 - The packages release independently. Finalize only the changelog for the package being released, using that package's version. Core release dates are the first PyPI upload dates in UTC. Preserve existing released entries. GitHub Releases track `clickhouse-connect` only.
 
+## Issue Triage
+
+For issues and PRs, use the [classification rules](.claude/skills/issue-classification/SKILL.md) and [priority rules](.claude/skills/issue-priority/SKILL.md). Rate the problem the PR addresses. Review the proposed fix separately.
+
+Handle suspected unpublished vulnerabilities privately as described in the priority rules.
+
 ## Server Behavior Is Authoritative
 
 When in doubt about how the ClickHouse server actually behaves, how a type is serialized, how a setting takes effect, how an error is produced, or what a protocol detail means, go read the server source. That is the source of truth. Do not guess, do not infer from this client's code alone, and do not assume documentation is current.
