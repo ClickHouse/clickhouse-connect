@@ -6,7 +6,7 @@ import weakref
 import zlib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from typing import Any, cast
+from typing import cast
 
 from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue
 from clickhouse_connect.driver.asyncqueue import Full as AsyncQueueFull
@@ -32,40 +32,24 @@ else:
     brotli = None
 
 
-def _drain_buffered_chunks(response: Any) -> list[bytes]:
-    """Drain already-buffered aiohttp StreamReader chunks before propagating a read error.
-
-    aiohttp.StreamReader checks _exception before reading from _buffer, which discards
-    buffered tail chunks containing rows and ClickHouse in-band __exception__ blocks.
-    Draining one buffered HTTP chunk per item preserves chunk boundaries for downstream
-    exception scanning while avoiding private timer assertions or infinite loops.
-    """
+def _drain_buffered_chunks(response: object) -> list[bytes]:
+    """Return chunks still buffered in an aiohttp StreamReader after a read error, one per buffered item."""
     content = getattr(response, "content", None)
-    if content is None:
-        return []
     buf = getattr(content, "_buffer", None)
     read_chunk = getattr(content, "_read_nowait_chunk", None)
-    if isinstance(buf, deque) and callable(read_chunk):
-        chunks: list[bytes] = []
-        remaining = len(buf)
-        while buf and remaining > 0:
-            remaining -= 1
-            try:
-                chunk = read_chunk(-1)
-            except Exception:
-                break
-            if isinstance(chunk, (bytes, bytearray, memoryview)) and chunk:
-                chunks.append(bytes(chunk))
-        return chunks
-    read_nowait = getattr(content, "_read_nowait", None)
-    if callable(read_nowait):
+    if not isinstance(buf, deque) or not callable(read_chunk):
+        return []
+    chunks: list[bytes] = []
+    remaining = len(buf)
+    while buf and remaining > 0:
+        remaining -= 1
         try:
-            tail = read_nowait(-1)
+            chunk = read_chunk(-1)
         except Exception:
-            return []
-        if isinstance(tail, (bytes, bytearray, memoryview)) and tail:
-            return [bytes(tail)]
-    return []
+            break
+        if chunk:
+            chunks.append(bytes(chunk))
+    return chunks
 
 
 class StreamingResponseSource(Closable):

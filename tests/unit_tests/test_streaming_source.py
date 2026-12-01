@@ -1654,9 +1654,9 @@ async def test_payload_error_drains_buffered_chunks_in_order():
     response.headers = {}
     response.closed = False
 
-    # Consume one chunk so the remaining chunks sit buffered when ClientPayloadError arrives.
-    first_chunk = await reader.read(len(b"chunk_1"))
-    assert first_chunk == b"chunk_1"
+    first_read = await reader.read(len(b"chunk_1") + 3)
+    assert first_read == b"chunk_1chu"
+    assert reader._buffer_offset == 3
     reader.set_exception(aiohttp.ClientPayloadError("Response payload is not completed"))
 
     source = StreamingResponseSource(response, encoding=None)
@@ -1675,18 +1675,40 @@ async def test_payload_error_drains_buffered_chunks_in_order():
     caught = await loop.run_in_executor(None, consume)
 
     assert isinstance(caught, aiohttp.ClientPayloadError)
-    assert collected == [b"chunk_2", b"chunk_3"]
+    assert collected == [b"nk_2", b"chunk_3"]
+
+
+def _lz4_frame_per_chunk(chunks: list[bytes]) -> list[bytes]:
+    compressor = _lz4_frame.LZ4FrameCompressor(auto_flush=True)
+    header = compressor.begin()
+    parts = [compressor.compress(chunk) for chunk in chunks]
+    parts[0] = header + parts[0]
+    parts[-1] += compressor.flush()
+    return parts
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("buffer_cls", [PyResponseBuffer, CResponseBuffer])
-async def test_payload_error_preserves_preceding_blocks_and_tagged_exception(buffer_cls):
+@pytest.mark.parametrize(
+    "buffer_cls, encoding",
+    [
+        pytest.param(PyResponseBuffer, None, id="py"),
+        pytest.param(CResponseBuffer, None, id="c"),
+        pytest.param(
+            PyResponseBuffer,
+            "lz4",
+            id="py-lz4",
+            marks=pytest.mark.skipif(_lz4_frame is None, reason="lz4 is not installed"),
+        ),
+    ],
+)
+async def test_payload_error_preserves_preceding_blocks_and_tagged_exception(buffer_cls, encoding):
     loop = asyncio.get_running_loop()
-    block_1 = _make_native_int32_block([13, 79])
-    block_2 = _make_native_int32_block([130, 790])
+    chunks = [_make_native_int32_block([13, 79]), _make_native_int32_block([130, 790]), TAGGED_EXCEPTION_BODY]
+    if encoding == "lz4":
+        chunks = _lz4_frame_per_chunk(chunks)
     reader = _make_aiohttp_reader(
         loop,
-        [block_1, block_2, TAGGED_EXCEPTION_BODY],
+        chunks,
         error=aiohttp.ClientPayloadError("Response payload is not completed"),
     )
     response = Mock()
@@ -1694,7 +1716,7 @@ async def test_payload_error_preserves_preceding_blocks_and_tagged_exception(buf
     response.headers = {}
     response.closed = False
 
-    source = StreamingResponseSource(response, encoding=None, exception_tag=TAGGED_EXCEPTION_TAG)
+    source = StreamingResponseSource(response, encoding=encoding, exception_tag=TAGGED_EXCEPTION_TAG)
     await source.start_producer(loop)
 
     rows: list[tuple[int, ...]] = []
@@ -1713,73 +1735,6 @@ async def test_payload_error_preserves_preceding_blocks_and_tagged_exception(buf
     assert str(exc_info.value) == "Big bam occurred right while reading the data"
 
 
-@pytest.mark.skipif(_lz4_frame is None, reason="lz4 is not installed")
-@pytest.mark.asyncio
-async def test_payload_error_drains_lz4_compressed_tagged_exception():
-    loop = asyncio.get_running_loop()
-    compressed_tail = _lz4_frame.compress(TAGGED_EXCEPTION_BODY)
-    reader = _make_aiohttp_reader(
-        loop,
-        [compressed_tail],
-        error=aiohttp.ClientPayloadError("Response payload is not completed"),
-    )
-    response = Mock()
-    response.content = reader
-    response.headers = {}
-    response.closed = False
-
-    source = StreamingResponseSource(response, encoding="lz4", exception_tag=TAGGED_EXCEPTION_TAG)
-    await source.start_producer(loop)
-
-    def consume() -> None:
-        NativeTransform.parse_response(PyResponseBuffer(source), QueryContext())
-
-    with pytest.raises(StreamFailureError) as exc_info:
-        await loop.run_in_executor(None, consume)
-
-    assert str(exc_info.value) == "Big bam occurred right while reading the data"
-
-
-@pytest.mark.asyncio
-async def test_payload_error_fallback_read_nowait_and_mock_safety():
-    loop = asyncio.get_running_loop()
-
-    class LegacyReaderContent:
-        @staticmethod
-        async def read(n=-1):
-            raise aiohttp.ClientPayloadError("Response payload is not completed")
-
-        @staticmethod
-        def _read_nowait(n=-1):
-            assert n == -1
-            return TAGGED_EXCEPTION_BODY
-
-    fallback_resp = Mock()
-    fallback_resp.content = LegacyReaderContent()
-    fallback_resp.headers = {}
-    fallback_resp.closed = False
-
-    fallback_source = StreamingResponseSource(fallback_resp, encoding=None, exception_tag=TAGGED_EXCEPTION_TAG)
-    await fallback_source.start_producer(loop)
-
-    with pytest.raises(StreamFailureError) as exc_info:
-        await loop.run_in_executor(None, NativeTransform.parse_response, PyResponseBuffer(fallback_source), QueryContext())
-    assert str(exc_info.value) == "Big bam occurred right while reading the data"
-
-    mock_content = Mock()
-    mock_content.read = AsyncMock(side_effect=ValueError("Producer error!"))
-    mock_resp = Mock()
-    mock_resp.content = mock_content
-    mock_resp.headers = {}
-    mock_resp.closed = False
-
-    mock_source = StreamingResponseSource(mock_resp, encoding=None)
-    await mock_source.start_producer(loop)
-
-    with pytest.raises(OperationalError, match="Failed to read response data from server"):
-        await loop.run_in_executor(None, lambda: list(mock_source.gen))
-
-
 @pytest.mark.asyncio
 async def test_async_client_raw_stream_drains_buffered_chunks_on_payload_error():
     loop = asyncio.get_running_loop()
@@ -1790,7 +1745,7 @@ async def test_async_client_raw_stream_drains_buffered_chunks_on_payload_error()
     )
     response = Mock(content=reader, headers={}, closed=False, close=Mock(), _lease_release=Mock())
 
-    client = AsyncClient("http", "localhost", 8123)
+    client = AsyncClient("http", "unit.invalid", 8123)
     client._backend.execute_raw_stream = AsyncMock(return_value=response)
 
     chunks: list[bytes] = []

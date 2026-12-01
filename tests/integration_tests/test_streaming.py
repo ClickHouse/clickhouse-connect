@@ -274,10 +274,12 @@ async def test_stream_failure_async(test_native_async_client):
 
     stream = await test_native_async_client.query_row_block_stream(query)
 
-    with pytest.raises(StreamFailureError):
+    with pytest.raises(StreamFailureError) as excinfo:
         async with stream:
             async for _ in stream:
                 pass
+
+    assert "division by zero" in str(excinfo.value).lower()
 
 
 def test_raw_stream(param_client, call, consume_stream):
