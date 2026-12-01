@@ -195,7 +195,7 @@ jobs:
       - name: Run rust codec integration tests
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
-        run: pytest tests/integration_tests/test_rust_codec.py tests/integration_tests/test_rust_codec_contract.py -n 4
+        run: pytest tests/integration_tests/test_rust_codec*.py -n 4
       - name: Stop ClickHouse
         if: ${{ always() && hashFiles('docker-compose.yml') != '' }}
         env:
