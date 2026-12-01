@@ -7,11 +7,13 @@ from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy.exc import DatabaseError, NoResultFound, NoSuchTableError
 
+from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import UInt32
 from clickhouse_connect.datatypes.format import clear_read_format, set_read_format
 from clickhouse_connect.driver.binding import quote_identifier
 
 # ruff: noqa: F811
 from tests.integration_tests.conftest import TEST_DATABASE_PREFIX
+from tests.integration_tests.test_sqlalchemy.test_alembic import ch_name  # noqa: F401
 from tests.integration_tests.test_sqlalchemy.test_skip_indexes import run_sqlalchemy  # noqa: F401
 
 
@@ -79,6 +81,58 @@ def test_view_name_collision_has_server_semantics(run_sqlalchemy):
             migration.drop_clickhouse_view("collision", schema=database)
         finally:
             connection.exec_driver_sql(f"DROP DATABASE {quoted_database}")
+
+    run_sqlalchemy(workflow)
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("mode", ["INVOKER", "NONE"])
+def test_view_sql_security(run_sqlalchemy, ch_name, test_db, mode):
+    name = ch_name("secure_view")
+
+    def workflow(connection):
+        migration = Operations(MigrationContext.configure(connection))
+        catalog = sa.text("SELECT create_table_query FROM system.tables WHERE database = :db AND name = :name")
+        params = {"db": test_db, "name": name}
+        migration.create_clickhouse_view(name, "SELECT 13 AS id", schema=test_db, columns=[sa.Column("id", UInt32)], sql_security=mode)
+        stored = connection.execute(catalog, params).scalar_one()
+        assert "`id` UInt32" in stored and f"SQL SECURITY {mode}" in stored
+        migration.modify_clickhouse_view_sql_security(name, definer="CURRENT_USER", schema=test_db)
+        user = connection.exec_driver_sql("SELECT currentUser()").scalar_one()
+        stored = connection.execute(catalog, params).scalar_one()
+        assert any(f"DEFINER = {spelling} SQL SECURITY DEFINER" in stored for spelling in (user, quote_identifier(user)))
+
+    run_sqlalchemy(workflow)
+
+
+@pytest.mark.local_only
+def test_named_view_definer(run_sqlalchemy, ch_name, test_db):
+    name = ch_name("view_with_owner")
+    user = f"view owner {uuid.uuid4().hex}"
+    quoted = quote_identifier(user)
+
+    def workflow(connection):
+        try:
+            connection.exec_driver_sql(f"CREATE USER {quoted} HOST NONE")
+        except DatabaseError as exc:
+            if exc.orig.name in {"ACCESS_DENIED", "ACCESS_STORAGE_READONLY", "ACCESS_STORAGE_FOR_INSERTION_NOT_FOUND"}:
+                pytest.skip("Cannot create a temporary ClickHouse user")
+            raise
+        try:
+            op = Operations(MigrationContext.configure(connection))
+            op.create_clickhouse_view(name, "SELECT 13 AS id", schema=test_db, definer=user)
+            catalog = sa.text("SELECT create_table_query FROM system.tables WHERE database = :db AND name = :name")
+            params = {"db": test_db, "name": name}
+            assert f"DEFINER = {quoted} SQL SECURITY DEFINER" in connection.execute(catalog, params).scalar_one()
+            op.modify_clickhouse_view_sql_security(name, "INVOKER", schema=test_db)
+            assert "SQL SECURITY INVOKER" in connection.execute(catalog, params).scalar_one()
+            op.modify_clickhouse_view_sql_security(name, "DEFINER", definer=user, schema=test_db)
+            assert f"DEFINER = {quoted} SQL SECURITY DEFINER" in connection.execute(catalog, params).scalar_one()
+        finally:
+            try:
+                connection.exec_driver_sql(f"DROP VIEW IF EXISTS `{test_db}`.`{name}` SYNC")
+            finally:
+                connection.exec_driver_sql(f"DROP USER {quoted}")
 
     run_sqlalchemy(workflow)
 

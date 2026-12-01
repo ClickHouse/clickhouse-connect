@@ -3,7 +3,6 @@ import ipaddress
 import re
 import uuid
 import zoneinfo
-from bisect import bisect_right
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum
@@ -188,8 +187,8 @@ _sql_opaque_token_re = re.compile(r"""'[^'\\]*'(?!')|"[^"\\]*"(?!")|`[^`\\]*`(?!
 def _sql_opaque_regions(query: str) -> Iterator[tuple[int, int]]:
     """Yield the (start, end) of each comment, quoted string, quoted identifier and heredoc, in order.
 
-    Stops at the first unterminated token. Jumps between possible starts, reading a "$" from its
-    enclosing ASCII word boundary because it can continue a bareword or open a heredoc.
+    Stops at the first unterminated token. Jumps between possible starts, reading a "$" from its enclosing ASCII word
+    boundary because it can continue a bareword or open a heredoc.
     """
     heredoc_ends: dict[str, int] = {}
     heredocs_scanned = False
@@ -768,7 +767,7 @@ def _binding_has_binary_values(parameters: Sequence | dict[str, Any] | None) -> 
     return isinstance(parameters, dict) and bool(_binary_bind_values(parameters))
 
 
-def _check_binary_bind_value(key: str, value: Any) -> None:
+def _check_binary_bind_value(key: str, value: Any, open_tags: Collection[str] = ()) -> None:
     # The server ends a heredoc at the first `$tag$` after the opening one. That text can also
     # start in the last bytes of the value and end in the closing marker.
     marker = key.encode()
@@ -779,37 +778,104 @@ def _check_binary_bind_value(key: str, value: Any) -> None:
             "That ends the heredoc string that carries the value, and ClickHouse reads the text after it "
             "as SQL. Use a parameter name that does not occur in the value."
         )
+    if open_tags:
+        # A heredoc tag with no closing tag in the query text ends at its first copy after it, also
+        # one in this value or across the markers of the value.
+        heredoc = marker + data + marker
+        for tag in open_tags:
+            if tag.encode() in heredoc:
+                raise ProgrammingError(
+                    f"The value of binary query parameter {key!r} contains {tag!r}, and {tag!r} opens a heredoc "
+                    "string earlier in the query that has no closing tag. ClickHouse would end that heredoc string "
+                    "in the value and read the text after it as SQL. Close that heredoc string or change its tag."
+                )
+
+
+# Starts of the comments and quoted strings and identifiers that can hide a raw binary marker.
+_binary_marker_hiding_start_re = re.compile(r"""['"`\u2018\u201c]|--|//|/\*|#[ !]""")
 
 
 def _splice_binary_binds(query: str, binary_binds: dict[str, Any], client_params: dict[str, Any] | None, server_tz: tzinfo | None) -> bytes:
-    # Markers are located in the query template, before client-side formatting, so a marker
-    # inside a bound value stays data. A marker inside a `%(name)s` key is part of that name.
-    values = {k: format_query_value(v, server_tz) for k, v in client_params.items()} if client_params else None
-    key_spans = list(_pyformat_key_spans(query)) if values else []
-    span_starts = [start for start, _ in key_spans]
-    marker_ends: dict[int, str] = {}
-    for key, value in binary_binds.items():
-        found = False
+    # Markers are located after client-side formatting, by the token rules of the server, so a
+    # marker inside a bound value is inside its quoted string and stays data.
+    if client_params:
+        query = query % {k: format_query_value(v, server_tz) for k, v in client_params.items()}
+    keys = sorted(binary_binds, key=len, reverse=True)
+    candidates: list[tuple[int, str]] = []
+    for key in keys:
         index = query.find(key)
         while index != -1:
-            end = index + len(key)
-            # Key spans are ordered and do not overlap, so only the last one that starts at or before the marker can hold it.
-            span = bisect_right(span_starts, index) - 1
-            if span < 0 or key_spans[span][1] < end:
-                marker_ends[end] = key
-                found = True
-            index = query.find(key, end)
-        if found:
-            _check_binary_bind_value(key, value)
+            candidates.append((index, key))
+            index = query.find(key, index + len(key))
+    candidates.sort()
+    open_tags: list[tuple[int, str]] = []
+    marker_ends = {index + len(key): key for index, key in candidates}
+    if candidates and (
+        len(marker_ends) != len(candidates)
+        or any(index < previous + len(key) for (previous, key), (index, _) in zip(candidates, candidates[1:]))
+        or _binary_marker_hiding_start_re.search(query, 0, candidates[-1][0]) is not None
+        or query.count("$", 0, candidates[-1][0]) != sum(key.count("$") for _, key in candidates[:-1])
+        or any(index and _is_ascii_bareword_char(query[index - 1]) for index, _ in candidates)
+    ):
+        # Each binary marker becomes its own heredoc after substitution.
+        heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query) if match.group(1) not in binary_binds}
+        limit = max(marker_ends)
+        marker_ends = {}
+        index = 0
+        while index < limit:
+            match = _sql_opaque_token_re.search(query, index)
+            if match is None:
+                break
+            start = match.start()
+            if match.end() - start > 1 and query[start] in _quote_closers:
+                index = match.end()
+                continue
+            token_limit = match.end()
+            if query[start] == "$":
+                while start > index and _is_ascii_bareword_char(query[start - 1]):
+                    start -= 1
+            index = start
+            while index < token_limit:
+                token, token_end = _next_sql_token(query, index, heredoc_ends)
+                if token == _SQL_TOKEN_INVALID:
+                    index = limit
+                    break
+                if query[index] == "{":
+                    # The server has no placeholder token. It reads the text inside the braces as SQL.
+                    token_end = index + 1
+                is_marker = False
+                if query[index] == "$":
+                    for key in keys:
+                        if query.startswith(key, index):
+                            token_end = index + len(key)
+                            marker_ends[token_end] = key
+                            is_marker = True
+                            break
+                opener = _heredoc_re.match(query, index) if query[index] == "$" else None
+                if not is_marker and (
+                    token == _SQL_TOKEN_WORD
+                    or (query[index] == "$" and (opener is None or heredoc_ends.get(opener.group(), -1) < opener.end()))
+                ):
+                    tag_start = query.find("$", index, token_end)
+                    while tag_start != -1:
+                        opener = _heredoc_re.match(query, tag_start)
+                        if opener is not None and heredoc_ends.get(opener.group()) == tag_start:
+                            open_tags.append((tag_start, opener.group()))
+                        tag_start = query.find("$", tag_start + 1, token_end)
+                index = token_end
+    last_markers: dict[str, int] = {}
+    for end, key in marker_ends.items():
+        last_markers[key] = end - len(key)
+    for key, value in binary_binds.items():
+        if key in last_markers:
+            _check_binary_bind_value(key, value, [tag for start, tag in open_tags if start < last_markers[key]])
     parts: list[Any] = []
     start = 0
     for end in sorted(marker_ends):
         key = marker_ends[end]
-        text = query[start:end]
-        parts += [(text % values if values else text).encode(), binary_binds[key], key.encode()]
+        parts += [query[start:end].encode(), binary_binds[key], key.encode()]
         start = end
-    text = query[start:]
-    parts.append((text % values if values else text).encode())
+    parts.append(query[start:].encode())
     return b"".join(parts)
 
 
