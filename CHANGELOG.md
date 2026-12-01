@@ -5,6 +5,8 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ## UNRELEASED
 
+## 1.14.0, 2026-12-01
+
 ### Bug Fixes
 
 - Client-side and server-side query parameters now bind `pathlib` paths as escaped strings. Previously, client-side binding inserted the path text directly into SQL. If a query uses `'%s'` for a path, remove the quotes and use `%s`. Closes [#1185](https://github.com/ClickHouse/clickhouse-connect/issues/1185).

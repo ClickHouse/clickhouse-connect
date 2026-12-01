@@ -200,19 +200,23 @@ def _make_numeric_buffer_convert(ch_type: ClickHouseType, nullable_alias: bool =
     return convert
 
 
-def _make_numeric_dictionary_convert(ch_type: ClickHouseType) -> BlockConverter:
-    """Preserve NumPy output for numeric aliases that hide dictionary storage."""
+def _make_numeric_dictionary_convert(ch_type: ClickHouseType, context: QueryContext | None = None) -> BlockConverter:
+    """Preserve NumPy output for numeric dictionary storage."""
     while isinstance(ch_type, SimpleAggregateFunction):
         ch_type = ch_type.element_type
     binary = isinstance(ch_type, BFloat16)
     unit = _INTERVAL_ARROW_UNITS.get(ch_type.base_type or "") if isinstance(ch_type, Interval) else None
     dtype = options.np.dtype(object if binary else f"timedelta64[{unit}]" if unit else ch_type.np_type).newbyteorder("=")
+    nullable = context is not None and ch_type.nullable
+    extended_int = nullable and context is not None and context.as_pandas and context.use_extended_dtypes and dtype.kind in ("i", "u")
 
     def convert(_arrow_table: Any, col_batch: Any, index: int) -> Any:
         columns = col_batch.column_buffers(index)
         if columns is None:
             raise NotImplementedError(f"Unsupported column buffers for {ch_type.name}")
         chunks = []
+        masks = []
+        nullable_values: list[Any] = []
         null_count = 0
         for column in columns:
             index_dtype = options.np.dtype("int32")
@@ -225,6 +229,17 @@ def _make_numeric_dictionary_convert(ch_type: ClickHouseType) -> BlockConverter:
                 dictionary = _buffer_values(column.child).astype("int64" if unit else dtype, copy=False)
                 if unit:
                     dictionary = dictionary.view(dtype)
+            if nullable:
+                assert context is not None
+                if extended_int:
+                    chunks.append(dictionary[indices])
+                    masks.append(_buffer_null_mask(column))
+                    continue
+                entries = dictionary.tolist() if dtype.kind == "b" else list(dictionary)
+                if column.null_count:
+                    entries[0] = ch_type._active_null(context)
+                nullable_values.extend(options.np.array(entries, dtype=object)[indices].tolist())
+                continue
             if column.null_count:
                 null_count += column.null_count
                 if dtype.kind in ("i", "u"):
@@ -235,6 +250,11 @@ def _make_numeric_dictionary_convert(ch_type: ClickHouseType) -> BlockConverter:
                     dictionary = dictionary.copy()
                 dictionary[0] = None if dtype.kind in ("b", "O") else options.np.timedelta64("NaT", unit) if unit else options.np.nan
             chunks.append(dictionary[indices])
+        if extended_int:
+            return options.pd.arrays.IntegerArray(_join_chunks(chunks, dtype), _join_chunks(masks, "bool"), copy=False)
+        if nullable:
+            assert context is not None
+            return ch_type._finalize_column(nullable_values, context)
         values = _join_chunks(chunks, dtype)
         if not null_count and dtype.kind not in ("b", "O"):
             values.flags.writeable = False
@@ -950,9 +970,12 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     if isinstance(ch_type, BFloat16) and not ch_type.low_card:
         extended = ch_type.nullable and context.as_pandas and context.use_extended_dtypes
         return _Converter(False, _make_bfloat16_convert(extended))
-    # LowCardinality(T) routes through the object exit regardless of inner type. Its values are correct there,
-    # and the Python codec's own LowCardinality numpy handling is inconsistent per inner type (and truncates
-    # LowCardinality(numeric)), so there is no clean parity target for an Arrow dictionary fast path.
+    if (
+        ch_type.low_card
+        and (ch_type.base_type in _NUMERIC_BUFFER_TYPES or ch_type.base_type in ("Bool", "Boolean"))
+        and ch_type.read_format(context) == "native"
+    ):
+        return _Converter(False, _make_numeric_dictionary_convert(ch_type, context))
     if isinstance(ch_type, (Time, Time64)) and not ch_type.low_card:
         return _Converter(False, _make_time_convert(ch_type, context.as_pandas, context.use_extended_dtypes))
     if isinstance(ch_type, Time) and ch_type.low_card:
