@@ -7,6 +7,8 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ## UNRELEASED
 
+## 0.2.4, 2026-12-01
+
 ### Bug Fixes
 
 - DateTime and DateTime64 inserts now accept NumPy datetime64 scalars, including nested and nullable values. Conversion uses exact UTC epoch ticks. NaT is NULL in a Nullable column and an error otherwise.
