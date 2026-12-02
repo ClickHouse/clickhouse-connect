@@ -5,6 +5,10 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ## UNRELEASED
 
+### Bug Fixes
+
+- With `compress="lz4"`, server error messages were cut short on the sync and async clients, so the exception `name` could be `None` and the end of the message was lost. Async `raw_query` and `command` with `transport_settings={"Accept-Encoding": "lz4"}` also returned a truncated body with no error. Both now return the full body. Closes [#1251](https://github.com/ClickHouse/clickhouse-connect/issues/1251).
+
 ## 1.14.0, 2026-12-01
 
 ### Bug Fixes
