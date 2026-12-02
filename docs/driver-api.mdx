@@ -311,6 +311,8 @@ Several client methods use one or both of the common `parameters` and `settings`
 
 ClickHouse Connect Client `query*` and `command` methods accept an optional `parameters` keyword argument used for binding Python expressions to a ClickHouse value expression. Two sorts of binding are available.
 
+Both binding modes treat `pathlib.PurePath` instances, including `pathlib.Path`, as strings.
+
 #### Server-side binding {#server-side-binding}
 
 ClickHouse supports [server-side binding](/concepts/features/interfaces/client#cli-queries-with-parameters) for query values. The bound value is sent separately from the query as an HTTP parameter. ClickHouse Connect uses this mode when it detects an expression of the form `{<name>:<datatype>}` outside strings, quoted identifiers, comments, and heredocs. Pass the values as a Python dictionary.
