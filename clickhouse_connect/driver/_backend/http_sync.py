@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -22,6 +23,7 @@ from urllib3.poolmanager import PoolManager
 from urllib3.response import HTTPResponse
 
 from clickhouse_connect.driver._backend.httpcommon import (
+    _classify_request_read_only,
     _read_request_retryable,
     _request_is_read_only,
     auth_failed_ex_code,
@@ -34,6 +36,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     plan_query_request,
     plan_raw_insert_request,
     plan_raw_query_request,
+    query_id_header,
     retryable_http_statuses,
     summary_from_headers,
 )
@@ -101,6 +104,7 @@ class HttpSyncBackend:
         self.timeout = timeout
         self.server_host_name = server_host_name
         self.token_provider = token_provider
+        self._token_lock = threading.Lock()
         self.autogenerate_query_id = autogenerate_query_id
         self.http_retries = http_retries
         self.read_format = read_format
@@ -112,11 +116,14 @@ class HttpSyncBackend:
         self.progress_interval: str | None = None
         self._active_session: str | None = None
 
-    def set_access_token(self, access_token: str) -> None:
-        auth_header = self.headers.get("Authorization")
-        if auth_header and not auth_header.startswith("Bearer"):
-            raise ProgrammingError("Cannot set access token when a different auth type is used")
-        self.headers["Authorization"] = f"Bearer {access_token}"
+    def set_access_token(self, access_token: str, *, replacing: str | None = None) -> None:
+        with self._token_lock:
+            auth_header = self.headers.get("Authorization", "")
+            if replacing is not None and auth_header != replacing:
+                return
+            if auth_header and not auth_header.startswith("Bearer"):
+                raise ProgrammingError("Cannot set access token when a different auth type is used")
+            self.headers["Authorization"] = f"Bearer {access_token}"
 
     def error_handler(self, response: HTTPResponse, retried: bool = False) -> None:
         """
@@ -172,6 +179,7 @@ class HttpSyncBackend:
             retryable=_read_request_retryable(runtime.retryable, plan.body, plan.params, self.params, fields),
             fields=fields,
             server_wait=not context.streaming,
+            is_insert=context.is_insert,
         )
         return QueryExecution(
             source=ResponseSource(response, exception_tag=response.headers.get(ex_tag_header)),
@@ -205,6 +213,7 @@ class HttpSyncBackend:
             server_wait=False,
             retry_body=retry_body,
             retryable=runtime.retryable,
+            is_insert=True,
         )
         logger.debug("Context insert response code: %d, content: %s", response.status, response.data)
         return summary_from_headers(response.headers)
@@ -221,7 +230,7 @@ class HttpSyncBackend:
     ) -> dict[str, Any]:
         """Send a raw insert payload, returning the response summary."""
         plan = plan_raw_insert_request(table, column_names, insert_block, fmt, compression, runtime, transport_settings)
-        response = self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable)
+        response = self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable, is_insert=True)
         logger.debug("Raw insert response code: %d, content: %s", response.status, response.data)
         return summary_from_headers(response.headers)
 
@@ -307,6 +316,7 @@ class HttpSyncBackend:
         error_handler: Callable | None = None,
         retry_body: Callable[[], Any] | None = None,
         retryable: bool | None = None,
+        is_insert: bool = False,
     ) -> HTTPResponse:
         if isinstance(data, str):
             data = data.encode()
@@ -355,11 +365,12 @@ class HttpSyncBackend:
                 self._active_session = query_session
             try:
                 response: HTTPResponse = cast(HTTPResponse, cast(PoolManager, self.http).request(method, url, **kwargs))
+                error_code = response.headers.get(ex_header)
                 # http.client accepts EOF as the end of headers. ClickHouse sends only progress
                 # headers until it finalizes the response headers.
                 if (
                     200 <= response.status < 300
-                    and not response.headers.get(ex_header)
+                    and not error_code
                     and method.upper() != "HEAD"
                     and all(name.lower() == "x-clickhouse-progress" for name in response.headers)
                 ):
@@ -394,29 +405,42 @@ class HttpSyncBackend:
             finally:
                 if query_session:
                     self._active_session = None  # Make sure we always clear this
-            if 200 <= response.status < 300 and not response.headers.get(ex_header):
+            if 200 <= response.status < 300 and not error_code:
                 return response
+            refresh_write_token = None
+            if error_code == auth_failed_ex_code:
+                read_only = False if is_insert else _classify_request_read_only(data, final_params, fields)
+                retryable = retryable and read_only is True
             if response.status in retryable_http_statuses:
-                if not retryable or attempts > retries:
-                    self.error_handler(response, True)
-                logger.debug("Retrying requests with status code %d", response.status)
-                time.sleep(0.1 * attempts)
-                response.close()
-            elif self.token_provider and not auth_retried and response.headers.get(ex_header) == auth_failed_ex_code:
-                body = kwargs.get("body")
-                if retry_body is None and not (body is None or isinstance(body, (bytes, bytearray, str))):
-                    self.error_handler(response)  # non-replayable body, surface the auth error instead of retrying
-                auth_retried = True
-                self.set_access_token(self.token_provider())
-                headers["Authorization"] = self.headers["Authorization"]
-                if retry_body is not None:
-                    kwargs["body"] = retry_body()
-                response.close()
-                logger.debug("Refreshing access token after authentication failure")
-            elif error_handler is not None:
-                error_handler(response)
-            else:
-                self.error_handler(response)
+                if retryable and attempts <= retries:
+                    logger.debug("Retrying requests with status code %d", response.status)
+                    time.sleep(0.1 * attempts)
+                    response.close()
+                    continue
+                self.error_handler(response, True)
+            elif self.token_provider and error_code == auth_failed_ex_code and query_id_header not in response.headers and not auth_retried:
+                if retryable:
+                    response.close()
+                    self.set_access_token(self.token_provider())
+                    headers["Authorization"] = self.headers["Authorization"]
+                    auth_retried = True
+                    logger.debug("Retrying read with refreshed token")
+                    continue
+                # A write refreshes the token for the next call but never replays the write, so a committed row is not duplicated.
+                if read_only is False and headers.get("Authorization") == self.headers.get("Authorization"):
+                    refresh_write_token = self.token_provider
+            try:
+                if error_handler is not None:
+                    error_handler(response)
+                else:
+                    self.error_handler(response)
+            except Exception:
+                if refresh_write_token:
+                    try:
+                        self.set_access_token(refresh_write_token(), replacing=headers.get("Authorization", ""))
+                    except Exception:
+                        logger.warning("Token refresh failed after a write returned 516")
+                raise
 
     def ping(self, timeout: float | None = None) -> bool:
         if timeout is not None and not timeout > 0:
