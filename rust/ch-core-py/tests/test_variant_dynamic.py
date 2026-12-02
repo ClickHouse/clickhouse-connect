@@ -355,6 +355,11 @@ _DYNAMIC_TIME = bytes.fromhex(
     000000000000000d00000000000000
     """
 )
+# JSON binary descriptor after the 0x30 tag: version 0, max_dynamic_paths
+# 1024, max_dynamic_types 32, no typed paths, skip paths, or skip regexps.
+_JSON_DESCRIPTOR_TAIL = b"\x00\x80\x08\x20\x00\x00\x00"
+# One JSON value with a single Int64 path: {"value": 79}.
+_JSON_VALUE_79 = b"\x01\x05value\x0a" + struct.pack("<q", 79)
 
 
 class TestDynamic:
@@ -441,6 +446,35 @@ class TestDynamic:
         cells = [agg_cell, json_cell, variant_cell, bad_tz_cell, unknown_tag_cell, empty_cell]
         batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block(cells))
         assert list(batch.column_data(0)) == cells
+
+    @pytest.mark.parametrize(
+        "cell",
+        [
+            pytest.param(b"\x30" + _JSON_DESCRIPTOR_TAIL + _JSON_VALUE_79, id="JSON"),
+            pytest.param(b"\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01" + _JSON_VALUE_79, id="Array(JSON)"),
+            pytest.param(
+                b"\x1e\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x01" + _JSON_VALUE_79,
+                id="Array(Array(JSON))",
+            ),
+            pytest.param(
+                b"\x1e\x23\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x00" + _JSON_VALUE_79,
+                id="Array(Nullable(JSON))",
+            ),
+            pytest.param(
+                b"\x1f\x02\x0a\x30" + _JSON_DESCRIPTOR_TAIL + struct.pack("<q", 13) + _JSON_VALUE_79,
+                id="Tuple(Int64, JSON)",
+            ),
+            pytest.param(
+                b"\x27\x15\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x01k" + _JSON_VALUE_79,
+                id="Map(String, JSON)",
+            ),
+        ],
+    )
+    def test_shared_json_cells_stay_bytes(self, cell):
+        # Server-written cells for {"value": 79}. The driver decodes JSON
+        # shared cells itself, so the binding passes them through.
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell]))
+        assert list(batch.column_data(0)) == [cell]
 
     @pytest.mark.parametrize(
         "cell",
