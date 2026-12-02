@@ -8,6 +8,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 ### Bug Fixes
 
 - `AsyncClient` streaming queries and `raw_stream` now read the data that `aiohttp` already buffered before they raise a mid-stream read error. Before, the last rows and the server exception at the end of the body could be lost, and the query raised `Stream failed during read (connection closed by server)` instead of the real ClickHouse error. Closes [#1249](https://github.com/ClickHouse/clickhouse-connect/issues/1249).
+- With `compress="lz4"`, server error messages were cut short on the sync and async clients, so the exception `name` could be `None` and the end of the message was lost. Async `raw_query` and `command` with `transport_settings={"Accept-Encoding": "lz4"}` also returned a truncated body with no error. Both now return the full body. Closes [#1251](https://github.com/ClickHouse/clickhouse-connect/issues/1251).
 
 ## 1.14.0, 2026-12-01
 
