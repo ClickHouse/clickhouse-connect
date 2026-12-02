@@ -191,6 +191,7 @@ class StreamingResponseSource(Closable):
                 logger.error("Failed to create decompressor for %s: %s", self.encoding, e)
                 raise
 
+        compressed_data_seen = False
         while True:
             chunk = self.queue.sync_q.get()
 
@@ -204,12 +205,17 @@ class StreamingResponseSource(Closable):
                     except Exception as e:
                         logger.error("Error flushing decompressor: %s", e, exc_info=True)
                         raise
+                    # A clean HTTP end inside a compressed frame means that the response was cut, for example by a proxy.
+                    # Without this check the decompressed data can end at a Native block boundary and read as a full result.
+                    if self.encoding in ("lz4", "zstd") and compressed_data_seen and not self._decompressor.eof:
+                        raise OperationalError(f"Response ended before the end of its {self.encoding} frame")
                 break
 
             if isinstance(chunk, Exception):
                 raise chunk
 
             if self._decompressor:
+                compressed_data_seen = True
                 try:
                     if hasattr(self._decompressor, "decompress"):
                         decompressed = self._decompressor.decompress(chunk)

@@ -244,8 +244,10 @@ class ResponseSource:
         close_requested = threading.Event()
         compression = response.headers.get("content-encoding")
         decompress: Callable | None = None
+        frame_decom = None
         if compression == "zstd":
             zstd_decom = _zstd_decompressor()
+            frame_decom = zstd_decom
 
             def zstd_decompress(c: deque) -> tuple[bytes, int]:
                 chunk = c.popleft()
@@ -254,6 +256,7 @@ class ResponseSource:
             decompress = zstd_decompress
         elif compression == "lz4":
             lz4_decom = _lz4_decompressor()
+            frame_decom = lz4_decom
 
             def lz_decompress(c: deque) -> tuple[bytes | None, int]:
                 read_amt = 0
@@ -303,6 +306,7 @@ class ResponseSource:
             done = False
             current_size = 0
             read_error = None
+            compressed_data_seen = False
             while True:
                 while not done:
                     chunk = None
@@ -330,8 +334,13 @@ class ResponseSource:
                 if len(chunks) == 0:
                     if read_error:
                         raise OperationalError("Failed to read response data from server") from read_error
+                    # A clean HTTP end inside a compressed frame means that the response was cut, for example by a proxy.
+                    # Without this check the decompressed data can end at a Native block boundary and read as a full result.
+                    if frame_decom and compressed_data_seen and not close_requested.is_set() and not frame_decom.eof:
+                        raise OperationalError(f"Response ended before the end of its {compression} frame")
                     return
                 if decompress:
+                    compressed_data_seen = True
                     chunk, used = decompress(chunks)
                     current_size -= used
                 else:

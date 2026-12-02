@@ -20,7 +20,7 @@ from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver._backend.http_async import SessionLease, _one_shot
 from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
-from clickhouse_connect.driver.compression import _lz4_frame, _zstd_compress
+from clickhouse_connect.driver.compression import _lz4_frame, _zstd, _zstd_compress
 from clickhouse_connect.driver.exceptions import NotSupportedError, OperationalError, StreamFailureError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
@@ -1733,6 +1733,74 @@ async def test_payload_error_preserves_preceding_blocks_and_tagged_exception(buf
 
     assert rows == [(13,), (79,), (130,), (790,)]
     assert str(exc_info.value) == "Big bam occurred right while reading the data"
+
+
+def _zstd_frame_per_chunk(chunks: list[bytes]) -> list[bytes]:
+    compressor = _zstd.ZstdCompressor()
+    parts = [compressor.compress(chunk, mode=compressor.FLUSH_BLOCK) for chunk in chunks]
+    parts[-1] += compressor.flush()
+    return parts
+
+
+_FRAME_PER_CHUNK = [
+    pytest.param("lz4", _lz4_frame_per_chunk, marks=pytest.mark.skipif(_lz4_frame is None, reason="lz4 is not installed")),
+    pytest.param("zstd", _zstd_frame_per_chunk),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding, frame_per_chunk", _FRAME_PER_CHUNK)
+async def test_response_cut_inside_compressed_frame_raises_after_the_decoded_data(encoding, frame_per_chunk):
+    """A clean HTTP end before the end of an lz4 or zstd frame is not a complete response."""
+    loop = asyncio.get_running_loop()
+    original = bytes(range(256)) * 3
+    frame = b"".join(frame_per_chunk([original[:300], original[300:]]))
+
+    async def read(body: bytes) -> bytes:
+        source = StreamingResponseSource(MockResponse([body] if body else [], encoding), encoding=encoding)
+        await source.start_producer(loop)
+        received = bytearray()
+
+        def consume():
+            for chunk in source.gen:
+                received.extend(chunk)
+
+        try:
+            await loop.run_in_executor(None, consume)
+        finally:
+            assert original.startswith(received)
+        return bytes(received)
+
+    assert await read(frame) == original
+    assert await read(b"") == b""
+    for cut in range(1, len(frame)):
+        with pytest.raises(OperationalError, match=f"Response ended before the end of its {encoding} frame"):
+            await read(frame[:cut])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffer_cls", [pytest.param(PyResponseBuffer, id="py"), pytest.param(CResponseBuffer, id="c")])
+@pytest.mark.parametrize("encoding, frame_per_chunk", _FRAME_PER_CHUNK)
+async def test_response_cut_at_compressed_block_boundary_is_not_a_complete_result(buffer_cls, encoding, frame_per_chunk):
+    """The decoded data ends at a Native block boundary, so only the frame state shows that rows are missing."""
+    loop = asyncio.get_running_loop()
+    parts = frame_per_chunk([_make_native_int32_block([13, 79]), _make_native_int32_block([130, 790])])
+    source = StreamingResponseSource(MockResponse(parts[:1], encoding), encoding=encoding)
+    await source.start_producer(loop)
+
+    rows: list[tuple[int, ...]] = []
+
+    def consume():
+        res = NativeTransform.parse_response(buffer_cls(source), QueryContext())
+        with res.row_block_stream as stream:
+            for block in stream:
+                rows.extend(block)
+
+    with pytest.raises(StreamFailureError, match="Stream failed during read") as exc_info:
+        await loop.run_in_executor(None, consume)
+
+    assert rows == [(13,), (79,)]
+    assert f"Response ended before the end of its {encoding} frame" in str(exc_info.value.__cause__)
 
 
 @pytest.mark.asyncio
