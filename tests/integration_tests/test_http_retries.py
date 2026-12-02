@@ -180,10 +180,13 @@ def _write(call, client, method, table, settings):
 
 @pytest.mark.local_only
 @pytest.mark.parametrize("method", ["command", "insert"])
-@pytest.mark.parametrize("query_id", ["preserved", "empty", "stripped"])
-def test_token_late_516_does_not_replay_write(token_proxy, param_client, call, table_context, test_config, method, query_id):
+@pytest.mark.parametrize("query_id,refresh_succeeds", [("preserved", False), ("empty", False), ("stripped", False), ("stripped", True)])
+def test_token_late_516_does_not_replay_write(
+    token_proxy, param_client, call, table_context, test_config, method, query_id, refresh_succeeds
+):
     proxy, client, provider = token_proxy
-    provider.side_effect = RuntimeError("Token provider offline")
+    if not refresh_succeeds:
+        provider.side_effect = RuntimeError("Token provider offline")
     proxy.strip_query_id = query_id == "stripped"
     settings = _dedup_settings(client, False)
     if query_id == "empty":
@@ -200,8 +203,9 @@ def test_token_late_516_does_not_replay_write(token_proxy, param_client, call, t
             with pytest.raises(DatabaseError) as error:
                 _write(call, client, method, "token_late_src", settings)
             assert error.value.code == 516
+            assert proxy.tokens == ["token_1"]
             assert call(client.command, "SELECT count() FROM token_late_src") == 1
-            assert proxy.tokens == ["token_1", "token_1"]
+            assert proxy.tokens == ["token_1", "token_2" if refresh_succeeds else "token_1"]
             assert provider.call_count == (2 if query_id == "stripped" else 1)
         finally:
             call(param_client.command, "DROP VIEW IF EXISTS token_late_mv")
