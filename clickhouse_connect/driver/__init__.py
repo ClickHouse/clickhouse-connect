@@ -264,7 +264,8 @@ def create_client(
     :param access_token: JWT access token (ClickHouse Cloud feature).
       Should not be set if `username`/`password` are used.
     :param token_provider: A callable returning a JWT access token (ClickHouse Cloud feature). Called for the initial token and
-      again to refresh it whenever the server rejects the current one.
+      after a write or eligible read receives a 516 response without a query ID header.
+      The client retries an eligible read once. A write raises the original error.
       Should not be set if `access_token` or `username`/`password` are used.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
@@ -438,8 +439,9 @@ async def create_async_client(
     :param password: The password for username.
     :param access_token: JWT access token.
     :param token_provider: A callable returning a JWT access token. Called for the initial token and
-      again to refresh it whenever the server rejects the current one. Because multiple in-flight requests
-      may each trigger a refresh concurrently, the callable must be safe to invoke in parallel.
+      after a write or eligible read receives a 516 response without a query ID header.
+      The client retries an eligible read once. A write raises the original error.
+      Multiple requests may refresh concurrently, so the callable must be safe to invoke in parallel.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
     :param interface: Must be http or https.  Defaults to http, or to https if port is set to 8443 or 443
