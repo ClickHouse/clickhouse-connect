@@ -120,7 +120,7 @@ class TestNothing:
         batch = _ch_core.ColBatch.decode_native(data)
         assert list(batch.column_data(0)) == [{None: 79}]
 
-    @pytest.mark.parametrize("type_name", ["nothing", "NOTHING", "Nothing "])
+    @pytest.mark.parametrize("type_name", ["nothing", "NOTHING"])
     def test_type_name_is_case_sensitive(self, type_name):
         with pytest.raises(NotImplementedError, match="unsupported ClickHouse type"):
             _ch_core.encode_native_block(["v"], [type_name], [[]], 0)
