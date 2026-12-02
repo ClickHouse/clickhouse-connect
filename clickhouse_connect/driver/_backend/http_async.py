@@ -518,7 +518,9 @@ class HttpAsyncBackend:
             retryable=runtime.retryable,
         )
         try:
-            logger.debug("Context insert response code: %d", response.status)
+            # close() drops the connection of an unfinished response.
+            content = await self._read_body(response)
+            logger.debug("Context insert response code: %d, content: %s", response.status, content)
             return summary_from_headers(response.headers)
         finally:
             response.close()
@@ -538,7 +540,9 @@ class HttpAsyncBackend:
         plan = plan_raw_insert_request(table, column_names, insert_block, fmt, compression, runtime, transport_settings)
         response = await self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable)
         try:
-            logger.debug("Raw insert response code: %d", response.status)
+            # close() drops the connection of an unfinished response.
+            content = await self._read_body(response)
+            logger.debug("Raw insert response code: %d, content: %s", response.status, content)
             return summary_from_headers(response.headers)
         finally:
             response.close()
@@ -841,6 +845,7 @@ class HttpAsyncBackend:
                     get_kwargs["ssl"] = self.ssl_context
                     get_kwargs["server_hostname"] = self.server_host_name
             async with session.get(url, **get_kwargs) as response:
+                await response.read()
                 return 200 <= response.status < 300
         except (aiohttp.ClientError, asyncio.TimeoutError):
             logger.debug("ping failed", exc_info=True)
