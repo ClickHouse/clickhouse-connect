@@ -44,12 +44,17 @@ logger = logging.getLogger(__name__)
 
 ex_header = "X-ClickHouse-Exception-Code"
 ex_tag_header = "X-ClickHouse-Exception-Tag"
+query_id_header = "X-ClickHouse-Query-Id"
 auth_failed_ex_code = "516"  # ClickHouse AUTHENTICATION_FAILED
 retryable_http_statuses = (429, 503, 504)
 
 
 def _request_is_read_only(data: Any, params: Mapping[str, Any], fields: Mapping[str, Any] | None = None) -> bool:
-    """Classify SQL for callers of the legacy raw-request interface."""
+    return _classify_request_read_only(data, params, fields) is True
+
+
+def _classify_request_read_only(data: Any, params: Mapping[str, Any], fields: Mapping[str, Any] | None) -> bool | None:
+    """Return None for opaque bodies whose SQL cannot be inspected."""
     query = params.get("query", "")
     if fields:
         form_query = fields.get("query", "")
@@ -61,11 +66,11 @@ def _request_is_read_only(data: Any, params: Mapping[str, Any], fields: Mapping[
             query = form_query
     elif data is not None and not (isinstance(data, dict) and not data):
         if not isinstance(data, (str, bytes, bytearray)):
-            return False
+            return None
         if isinstance(data, (bytes, bytearray)):
             data = data.decode("utf-8", errors="surrogateescape")
         query = f"{query}\n{data}" if query else data
-    return isinstance(query, (str, bytes)) and _query_is_read_only(query)
+    return _query_is_read_only(query) if isinstance(query, (str, bytes)) and query else None
 
 
 def _read_request_retryable(
@@ -113,7 +118,7 @@ def summary_from_headers(headers: Mapping[str, str]) -> dict[str, Any]:
             summary = json.loads(headers["X-ClickHouse-Summary"])
         except json.JSONDecodeError:
             pass
-    summary["query_id"] = headers.get("X-ClickHouse-Query-Id", "")
+    summary["query_id"] = headers.get(query_id_header, "")
     return summary
 
 

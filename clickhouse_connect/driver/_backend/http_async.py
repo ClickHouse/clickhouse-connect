@@ -25,6 +25,7 @@ from aiohttp.helpers import ceil_timeout
 
 from clickhouse_connect import common
 from clickhouse_connect.driver._backend.httpcommon import (
+    _classify_request_read_only,
     _read_request_retryable,
     _request_is_read_only,
     auth_failed_ex_code,
@@ -38,6 +39,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     plan_query_request,
     plan_raw_insert_request,
     plan_raw_query_request,
+    query_id_header,
     retryable_http_statuses,
     summary_from_headers,
 )
@@ -263,6 +265,7 @@ class HttpAsyncBackend:
         self.proxy_url = proxy_url
         self.server_host_name = server_host_name
         self.token_provider = token_provider
+        self._token_lock = threading.Lock()
         self.autogenerate_query_id = autogenerate_query_id
         self.read_format = read_format
         self.form_encode_query_params = form_encode_query_params
@@ -381,13 +384,16 @@ class HttpAsyncBackend:
             result = await result
         return result
 
-    def set_access_token(self, access_token: str) -> None:
-        auth_header = self.headers.get("Authorization")
-        if auth_header and not auth_header.startswith("Bearer"):
-            raise ProgrammingError("Cannot set access token when a different auth type is used")
-        self.headers["Authorization"] = f"Bearer {access_token}"
-        if self.session:
-            self.session.headers["Authorization"] = f"Bearer {access_token}"
+    def set_access_token(self, access_token: str, *, replacing: str | None = None) -> None:
+        with self._token_lock:
+            auth_header = self.headers.get("Authorization", "")
+            if replacing is not None and auth_header != replacing:
+                return
+            if auth_header and not auth_header.startswith("Bearer"):
+                raise ProgrammingError("Cannot set access token when a different auth type is used")
+            self.headers["Authorization"] = f"Bearer {access_token}"
+            if self.session:
+                self.session.headers["Authorization"] = f"Bearer {access_token}"
 
     async def error_handler(self, response: aiohttp.ClientResponse, retried: bool = False):
         """
@@ -479,6 +485,7 @@ class HttpAsyncBackend:
             stream=True,
             retries=runtime.retries,
             retryable=_read_request_retryable(runtime.retryable, plan.body, plan.params, self.client_settings, files),
+            is_insert=context.is_insert,
         )
         try:
             source = await start_streaming_response(
@@ -516,6 +523,7 @@ class HttpAsyncBackend:
             server_wait=False,
             retry_body=retry_body,
             retryable=runtime.retryable,
+            is_insert=True,
         )
         try:
             # close() drops the connection of an unfinished response.
@@ -538,7 +546,7 @@ class HttpAsyncBackend:
     ) -> dict[str, Any]:
         """Send a raw insert payload, returning the response summary."""
         plan = plan_raw_insert_request(table, column_names, insert_block, fmt, compression, runtime, transport_settings)
-        response = await self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable)
+        response = await self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable, is_insert=True)
         try:
             # close() drops the connection of an unfinished response.
             content = await self._read_body(response)
@@ -643,6 +651,7 @@ class HttpAsyncBackend:
         retries: int = 0,
         retry_body: Callable[[], Awaitable[Any]] | None = None,
         retryable: bool | None = None,
+        is_insert: bool = False,
     ) -> aiohttp.ClientResponse:
         lease = self.session_lease
         if lease is None or lease.session.closed:
@@ -716,6 +725,7 @@ class HttpAsyncBackend:
                     request_kwargs["server_hostname"] = self.server_host_name
                 if self.proxy_url:
                     request_kwargs["proxy"] = self.proxy_url
+                replayable_form = True
                 if files:
                     # IMPORTANT: Must set content_type on text fields to force multipart/form-data encoding
                     # Without content_type, aiohttp uses application/x-www-form-urlencoded
@@ -727,11 +737,13 @@ class HttpAsyncBackend:
                             else:
                                 filename = field_value[0]
                                 file_data = field_value[1]
+                                replayable_form = replayable_form and isinstance(file_data, (str, bytes, bytearray, memoryview))
                                 if isinstance(file_data, (bytes, bytearray, memoryview)):
                                     file_data = io.BytesIO(file_data)
                                 content_type = field_value[2] if len(field_value) > 2 else None
                                 form.add_field(field_name, file_data, filename=filename, content_type=content_type)
                         else:
+                            replayable_form = replayable_form and isinstance(field_value, (str, bytes, bytearray, memoryview))
                             form.add_field(field_name, field_value, content_type="text/plain")
                     request_kwargs["data"] = form
                 elif isinstance(data, (bytes, bytearray, memoryview)):
@@ -742,32 +754,47 @@ class HttpAsyncBackend:
                     request_kwargs["data"] = data
 
                 response = await session.request(**request_kwargs)
-                if 200 <= response.status < 300 and not response.headers.get(ex_header):
+                error_code = response.headers.get(ex_header)
+                if 200 <= response.status < 300 and not error_code:
                     # Caller releases lease after consuming the body.
                     response._lease_release = _one_shot(lease.release)  # type: ignore[attr-defined]
                     lease_released = True
                     return response
 
+                refresh_write_token = False
+                if error_code == auth_failed_ex_code:
+                    read_only = False if is_insert else _classify_request_read_only(data, final_params, files)
+                    retryable = retryable and replayable_form and read_only is True
                 if response.status in retryable_http_statuses:
-                    if not retryable or attempts > retries:
-                        await self.error_handler(response, retried=True)
-                    else:
+                    if retryable and attempts <= retries:
                         logger.debug("Retrying request with status code %s (attempt %s/%s)", response.status, attempts, retries + 1)
                         await asyncio.sleep(0.1 * attempts)
                         response.close()
                         continue
-                if self.token_provider and not auth_retried and response.headers.get(ex_header) == auth_failed_ex_code:
-                    if retry_body is None and not (data is None or isinstance(data, (bytes, bytearray, str, dict))):
-                        await self.error_handler(response)  # non-replayable body, surface the auth error instead of retrying
-                    auth_retried = True
-                    self.set_access_token(await self.resolve_token())
-                    req_headers["Authorization"] = self.headers["Authorization"]
-                    if retry_body is not None:
-                        data = await retry_body()
-                    logger.debug("Refreshing access token after authentication failure")
-                    response.close()
-                    continue
-                await self.error_handler(response)
+                    await self.error_handler(response, retried=True)
+                elif (
+                    self.token_provider
+                    and error_code == auth_failed_ex_code
+                    and query_id_header not in response.headers
+                    and not auth_retried
+                ):
+                    if retryable:
+                        response.close()
+                        self.set_access_token(await self.resolve_token())
+                        req_headers["Authorization"] = self.headers["Authorization"]
+                        auth_retried = True
+                        logger.debug("Retrying read with refreshed token")
+                        continue
+                    refresh_write_token = read_only is False and req_headers.get("Authorization") == self.headers.get("Authorization")
+                try:
+                    await self.error_handler(response)
+                except Exception:
+                    if refresh_write_token:
+                        try:
+                            self.set_access_token(await self.resolve_token(), replacing=req_headers.get("Authorization", ""))
+                        except Exception:
+                            logger.warning("Token refresh failed after a write returned 516")
+                    raise
 
             except aiohttp.ClientConnectionError as e:
                 msg = str(e)
