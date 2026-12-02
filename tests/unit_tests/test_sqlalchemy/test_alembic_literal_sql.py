@@ -26,6 +26,7 @@ def _literal_operations(token):
     index = ch.ClickHouseIndex(name, f"value LIKE {format_str(token)}", "set(13)")
     projection = ch.ClickHouseProjection(name, select)
     refresh = ch.ClickHouseRefresh(every="1 DAY", depends_on=((name, name),), settings={"custom_setting": token})
+    columns = [Column(name, String, server_default=token)]
     return [
         ch.AddClickHouseIndexOp(name, name, index.expression, index.type_, after_index=name, schema=name),
         ch.AddClickHouseIndexesOp(name, [index], schema=name, clickhouse_settings=settings),
@@ -40,10 +41,15 @@ def _literal_operations(token):
         ch.ModifyClickHouseTableSettingsOp(name, settings, schema=name),
         ch.ResetClickHouseTableSettingsOp(name, ["custom_setting"], schema=name, clickhouse_settings=settings),
         ch.CreateClickHouseViewOp(name, select, schema=name),
+        ch.CreateClickHouseViewOp(name, select, schema=name, columns=columns, definer=name, sql_security="DEFINER"),
+        ch.ModifyClickHouseViewSQLSecurityOp(name, "DEFINER", definer=name, schema=name),
         ch.DropClickHouseViewOp(name, schema=name),
         ch.CreateClickHouseFunctionOp(name, f"value -> concat(value, {format_str(token)})"),
         ch.DropClickHouseFunctionOp(name),
         ch.CreateClickHouseMaterializedViewOp(name, name, select, schema=name, to_schema=name, comment=token),
+        ch.CreateClickHouseMaterializedViewOp(
+            name, name, select, schema=name, to_schema=name, columns=columns, definer=name, sql_security="DEFINER"
+        ),
         ch.CreateClickHouseMaterializedViewOp(name, name, select, refresh=refresh, schema=name, to_schema=name, comment=token),
         ch.CreateClickHouseMaterializedViewOp(name, None, select, engine=f"MergeTree ORDER BY {format_str(token)}", comment=token),
         ch.CreateClickHouseMaterializedViewOp(name, None, select, engine=MergeTree(order_by=format_str(token)), refresh=refresh),
@@ -70,6 +76,40 @@ def _literal_operations(token):
     ]
 
 
+def _rendered_revision_sql(operation, dialect):
+    code = render_python_code(ops.UpgradeOps([operation]), migration_context=MigrationContext.configure(dialect=dialect))
+    buffer = StringIO()
+    context = MigrationContext.configure(dialect=dialect, opts={"as_sql": True, "output_buffer": buffer})
+    exec(
+        "\n".join(line[4:] for line in code.splitlines() if line.startswith("    ")),
+        {
+            "op": Operations(context),
+            "sa": sa,
+            "MergeTree": MergeTree,
+            "UInt64": UInt64,
+            "String": String,
+            **{name: getattr(ch, name) for name in ch.__all__},
+        },
+    )
+    return buffer.getvalue()
+
+
+def test_create_table_revision_preserves_modulo_expressions():
+    remainder = Column("remainder", UInt64, server_default=sa.literal(79) % 13)
+    table = sa.Table(
+        "events",
+        sa.MetaData(),
+        remainder,
+        Column("bucket", UInt64, clickhousedb_alias=remainder % 13),
+        MergeTree(order_by="remainder"),
+    )
+    sql = _rendered_revision_sql(ops.CreateTableOp.from_table(table), ClickHouseDialect(paramstyle="pyformat"))
+    assert sql.strip() == (
+        "CREATE TABLE `events` (`remainder` UInt64 DEFAULT 79 % 13, `bucket` UInt64 ALIAS `remainder` % 13) "
+        "Engine MergeTree ORDER BY remainder;"
+    )
+
+
 @pytest.mark.parametrize("paramstyle", ["named", "pyformat"])
 @pytest.mark.parametrize("token", ["%", "%%", "%s", "%(name)s"])
 @pytest.mark.parametrize("case", [pytest.param(i, id=type(op).__name__ + str(i)) for i, op in enumerate(_literal_operations("%%"))])
@@ -88,21 +128,7 @@ def test_literal_sql_matches_offline_and_rendered_revision(token, case, paramsty
     assert offline == expected_buffer.getvalue().strip()
 
     if token == "%%":
-        code = render_python_code(ops.UpgradeOps([operation]), migration_context=MigrationContext.configure(dialect=dialect))
-        rendered = StringIO()
-        rendered_context = MigrationContext.configure(dialect=dialect, opts={"as_sql": True, "output_buffer": rendered})
-        exec(
-            "\n".join(line[4:] for line in code.splitlines() if line.startswith("    ")),
-            {
-                "op": Operations(rendered_context),
-                "sa": sa,
-                "MergeTree": MergeTree,
-                "UInt64": UInt64,
-                "String": String,
-                **{name: getattr(ch, name) for name in ch.__all__},
-            },
-        )
-        assert rendered.getvalue() == buffer.getvalue()
+        assert _rendered_revision_sql(operation, dialect) == buffer.getvalue()
     connection = Mock(dialect=ClickHouseDialect(paramstyle=paramstyle))
     Operations(MigrationContext.configure(connection)).invoke(operation)
     connection.exec_driver_sql.assert_called_once_with(offline[:-1].replace("%", "%%"))

@@ -681,7 +681,14 @@ op.reset_clickhouse_table_settings(
 Ordinary view helpers take a raw SQL SELECT body. SQL function helpers take a raw SQL lambda:
 
 ```python
-op.create_clickhouse_view("events_view", "SELECT id FROM alembic_demo.events", schema="alembic_demo")
+from sqlalchemy import Column
+from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import UInt32
+
+op.create_clickhouse_view(
+    "events_view", "SELECT id FROM alembic_demo.events", schema="alembic_demo",
+    columns=[Column("id", UInt32)], definer="CURRENT_USER", sql_security="DEFINER",
+)
+op.modify_clickhouse_view_sql_security("events_view", "INVOKER", schema="alembic_demo")
 op.create_clickhouse_view("events_view", "SELECT id FROM alembic_demo.events WHERE id > 13", schema="alembic_demo", or_replace=True)
 op.drop_clickhouse_view("events_view", schema="alembic_demo", if_exists=True)
 
@@ -691,6 +698,8 @@ op.drop_clickhouse_function("demo_increment_v1", if_exists=True)
 ```
 
 Create helpers accept `if_not_exists` or `or_replace`, never both. Both default to `False`. Names are quoted; function names are single identifiers and have no database qualifier or `schema` argument. SQL UDFs are server-global, so give them unique or versioned names and coordinate changes across databases. Replacement requires both create and drop function privileges.
+
+For ordinary and materialized views, pass a sequence of `Column` objects to declare output columns. A definer alone selects `SQL SECURITY DEFINER`. `"CURRENT_USER"` resolves when the migration runs. To restore a named definer, pass the original username to `op.modify_clickhouse_view_sql_security` in the downgrade.
 
 `CREATE OR REPLACE VIEW` can replace a table or materialized view with the same name and discard its data. `DROP VIEW` also accepts materialized views. Review collisions before opting into replacement. `IF NOT EXISTS` preserves an existing definition without validating it. Guarded creates and replacements refuse automatic reversal because the old state is unknown. Write explicit downgrade operations with the old definitions for replacements and drops. They cannot recover discarded data.
 
@@ -757,13 +766,15 @@ op.modify_clickhouse_materialized_view_query(
 
 Exactly one of `to_table` and `engine` is required. An engine can be a `TableEngine` object or a SQL string containing the text after `ENGINE =`, such as `"MergeTree ORDER BY id"`. A refresh can be used with either form. `empty=True` requires a refresh and skips the initial refresh. Comments belong to the view. The helper does not support `POPULATE`.
 
+All forms accept `columns`, `definer`, and `sql_security`. Materialized views support `DEFINER` and `NONE`. Use `op.modify_clickhouse_view_sql_security` to change either the mode or the definer after creation.
+
 `ClickHouseRefresh` requires exactly one of `every` and `after`. Intervals are raw SQL text. `offset` is valid only with `every`. Other fields are `randomize_for`, `depends_on`, refresh `settings`, and `append`. Refresh settings such as `refresh_retries` differ from SELECT settings. Dependency names can be strings such as `"analytics.source_mv"` or tuples such as `("analytics", "source.with.dot")`. Strings split on the first dot. Unqualified names resolve against the session database, even when the operation has a different `schema`. The server decides whether a dependency is valid with `after`.
 
 For non-APPEND refreshable views, target replication must match the database. A `Replicated` database requires a `Replicated*` or `Shared*` target engine. A non-Replicated database rejects those target engines for this form. This rule applies to both an inner engine and a TO target.
 
 `MODIFY REFRESH` replaces the full schedule, offset, randomization, dependencies, and refresh settings. Pass the full desired `ClickHouseRefresh`. It cannot change `append` or the `all_replicas` setting, or add or remove refresh behavior. Those changes require drop and create. `MODIFY QUERY` does not backfill data. For a TO-form view, the server can accept a query whose columns no longer match the target and use target defaults on the next insert. Check target columns before applying it. Inner-engine views reject unknown output columns. Query modification also works on refreshable views.
 
-Dropping an inner-engine view removes its inner table and all its data. Dropping a TO-form view preserves the target table. Automatic reversal of create uses a guarded drop. For an inner-engine view this also discards data, as reversing `create_table` does. Inner-engine or refreshable creates with `if_not_exists=True` refuse automatic reversal because the prior state is unknown. The plain TO form retains its guarded-drop reversal. Modify operations need the prior definition for automatic reversal. Hand-written revisions should provide explicit downgrade operations with the previous refresh or SELECT.
+Dropping an inner-engine view removes its inner table and all its data. Dropping a TO-form view preserves the target table. Automatic reversal of create uses a guarded drop. For an inner-engine view this also discards data, as reversing `create_table` does. Inner-engine or refreshable creates with `if_not_exists=True` refuse automatic reversal because the prior state is unknown. The plain TO form retains its guarded-drop reversal. Modify operations need the prior definition for automatic reversal. Hand-written downgrades should supply the previous SELECT, refresh schedule, or security definition. To reverse to `DEFINER`, include the previous definer.
 
 These operations work online, offline, and through async `run_sync`. They do not add autogenerate comparison or dependency ordering. `create_clickhouse_materialized_view` does not accept `clickhouse_settings`, because ClickHouse parses `SETTINGS` after `AS SELECT` as part of the stored SELECT definition rather than as one-shot DDL settings. Use `op.execute` for `SYSTEM ... VIEW` commands.
 
@@ -937,7 +948,7 @@ Comparison follows the server's projection grammar formatting and case-insensiti
 
 ### Classify generated operations before rendering
 
-All 23 ClickHouse migration operation classes are public from
+All 24 ClickHouse migration operation classes are public from
 `clickhouse_connect.cc_sqlalchemy.alembic` and its `operations` module. Use
 `isinstance` to inspect them in `process_revision_directives` or register them
 with Alembic's `Rewriter.rewrites`. The old underscore names remain aliases of
@@ -957,8 +968,13 @@ drops store `names` as a tuple. Inspect every member of a grouped operation.
 `ModifyClickHouseTableSettingsOp` exposes `settings` and optional
 `existing_settings`. `ResetClickHouseTableSettingsOp` exposes a tuple of `names`.
 These table settings differ from the query-level `clickhouse_settings` mapping.
-Create view and function operations expose `name`, `select` or `expression`,
-`if_not_exists`, and `or_replace`. Views also expose `schema`. Materialized-view
+Ordinary view and function create operations expose `name`, `select` or `expression`,
+`if_not_exists`, and `or_replace`. Views also expose `schema`. Both view create
+operations expose `columns` as a tuple or `None`, `definer`, and `sql_security`.
+`ModifyClickHouseViewSQLSecurityOp` exposes `name`, `schema`, `definer`,
+`sql_security`, `existing_definer`, and `existing_sql_security`. Explicit modes
+are uppercase. If you supply only `definer`, the operation's `sql_security` field
+stays `None` and ClickHouse applies `DEFINER`. Materialized-view
 creation exposes `name`, `schema`, `to_table`, `to_schema`, `select`,
 `if_not_exists`, `engine`, `refresh`, `empty`, and `comment`. Refresh modification
 exposes `name`, `schema`, `refresh`, and optional `existing_refresh`. Query

@@ -1435,6 +1435,51 @@ _DICTIONARY_ALIAS_CASES = [(name, dtype, values[:2]) for name, dtype, values in 
 ]
 
 
+@pytest.mark.parametrize("type_name", ["Int32", "Float32", "Bool"])
+@pytest.mark.parametrize("as_pandas,extended", [(False, False), (True, False), (True, True)])
+def test_low_cardinality_nullable_numeric_empty_chunks(core, type_name, as_pandas, extended):
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    declared = f"LowCardinality(Nullable({type_name}))"
+    context = QueryContext(use_numpy=True, as_pandas=as_pandas, use_extended_dtypes=extended)
+    converter = rustnumpy._build_converter(get_from_name(declared), context)
+    values = [True, None, False] if type_name == "Bool" else [13, None, 79]
+    decoder = core.StreamDecoder()
+    batches = []
+    for chunk in ([], values[:1], [], values[1:], []):
+        batches.extend(decoder.feed(core.encode_native_block(["c0"], [declared], [chunk], len(chunk), None)))
+    for empty in (_batch(core, [declared], [[]]), batches[0], batches[2], batches[4]):
+        actual = converter(None, empty, 0)
+        assert len(actual) == 0
+        if type_name == "Int32" and extended:
+            assert isinstance(actual, pd.arrays.IntegerArray)
+            assert actual.dtype == pd.Int32Dtype()
+        elif type_name == "Bool":
+            assert isinstance(actual, np.ndarray)
+            assert actual.dtype == np.dtype("float64")
+        else:
+            assert isinstance(actual, list)
+    actual = converter(None, core.ColBatch.from_batches(batches), 0)
+    if type_name == "Int32" and extended:
+        assert isinstance(actual, pd.arrays.IntegerArray)
+        assert actual.dtype == pd.Int32Dtype()
+        assert actual[1] is pd.NA
+    elif type_name == "Bool":
+        assert isinstance(actual, np.ndarray)
+        assert actual.dtype == np.dtype(object)
+        assert actual[1] is None
+    else:
+        assert isinstance(actual, list)
+        if type_name == "Float32" and extended:
+            assert np.isnan(actual[1])
+        else:
+            assert actual[1] is None
+    scalar_type = {"Int32": np.int32, "Float32": np.float32, "Bool": bool}[type_name]
+    for index in (0, 2):
+        assert type(actual[index]) is scalar_type
+        assert actual[index] == values[index]
+
+
 @pytest.mark.parametrize("type_name,dtype,values", _DICTIONARY_ALIAS_CASES)
 @pytest.mark.parametrize("nulls", ["none", "some", "all"])
 def test_nested_dictionary_numeric_aliases_without_arrow(core, monkeypatch, type_name, dtype, values, nulls):
