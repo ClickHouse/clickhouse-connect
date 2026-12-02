@@ -47,8 +47,8 @@ Judge reach for the **specific failure**. A common method or type alone says lit
 SQLAlchemy, proxies, token auth, custom pools, ORM and Alembic can all be routine for their users.
 For an unlisted API, apply the same test. Count a required option once. An opt-in Rust codec on
 free-threaded Python can still crash a real process. Give more weight to persistent damage, a
-demonstrated regression, or a blocked customer when it changes the action. A Linear link alone adds
-no weight. Silent failures may have no customer reports.
+demonstrated regression, or a blocked customer when it changes the action.
+Silent failures may have no customer reports.
 
 At comparable reach, give wrong results or incorrect writes priority over slower correct results.
 A measured 5% slowdown with little workload impact rates Low. If a supported workload can no
