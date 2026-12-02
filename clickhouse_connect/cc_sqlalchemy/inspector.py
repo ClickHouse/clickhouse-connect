@@ -53,6 +53,11 @@ def with_internal_query_formats(clause: TextClause) -> TextClause:
     )
 
 
+def _literal_text(sql: str) -> TextClause:
+    """Build a text clause for SQL with no bind parameters, so a ':' in a quoted name is not read as a bind."""
+    return text(sql.replace(":", "\\:"))
+
+
 def _database_name(connection, schema: str | None) -> str:
     if schema:
         return schema
@@ -188,7 +193,9 @@ def get_view_definition(connection, view_name: str, schema: str | None = None) -
 
 
 def get_dictionary_create_sql(connection, table_name: str, schema: str | None = None) -> str:
-    create_sql = connection.execute(with_internal_query_formats(text(f"SHOW CREATE DICTIONARY {full_table(table_name, schema)}"))).scalar()
+    create_sql = connection.execute(
+        with_internal_query_formats(_literal_text(f"SHOW CREATE DICTIONARY {full_table(table_name, schema)}"))
+    ).scalar()
     return create_sql or ""
 
 
@@ -274,7 +281,7 @@ def get_columns(connection, table_name: str, schema: str | None = None) -> list[
     if table_metadata.engine == "Dictionary":
         return get_dictionary_columns(connection, table_name, schema)
     table_id = full_table(table_name, schema)
-    result_set = connection.execute(with_internal_query_formats(text(f"DESCRIBE TABLE {table_id}")))
+    result_set = connection.execute(with_internal_query_formats(_literal_text(f"DESCRIBE TABLE {table_id}")))
     if not result_set:
         raise NoResultFound(f"Table {table_id} does not exist")
     columns = []
