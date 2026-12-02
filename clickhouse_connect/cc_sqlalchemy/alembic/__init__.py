@@ -32,6 +32,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     ModifyClickHouseMaterializedViewQueryOp,
     ModifyClickHouseMaterializedViewRefreshOp,
     ModifyClickHouseTableSettingsOp,
+    ModifyClickHouseViewSQLSecurityOp,
     ReloadClickHouseDictionaryOp,
     ResetClickHouseTableSettingsOp,
 )
@@ -59,6 +60,7 @@ __all__ = [
     "ResetClickHouseTableSettingsOp",
     "CreateClickHouseViewOp",
     "DropClickHouseViewOp",
+    "ModifyClickHouseViewSQLSecurityOp",
     "CreateClickHouseFunctionOp",
     "DropClickHouseFunctionOp",
     "CreateClickHouseMaterializedViewOp",

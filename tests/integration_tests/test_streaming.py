@@ -269,15 +269,22 @@ def test_stream_failure_sync(test_client):
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_async(test_native_async_client):
-    query = "SELECT toString(cityHash64(number)) FROM numbers(10000000)" + " where intDiv(1,number-300000)>-100000000"
-
-    stream = await test_native_async_client.query_row_block_stream(query)
-
-    with pytest.raises(StreamFailureError):
+async def test_stream_failure_async_slow_consumer(test_native_async_client, monkeypatch):
+    # Small reads leave the end of the response in aiohttp's buffer.
+    monkeypatch.setattr(StreamingResponseSource, "READ_BUFFER_SIZE", 4096)
+    query = """
+        SELECT number, randomPrintableASCII(200) FROM numbers(1000000)
+        WHERE throwIf(number = 20000, 'slow consumer stream error') = 0
+    """
+    stream = await test_native_async_client.query_row_block_stream(query, settings={"max_block_size": 1000, "max_threads": 1})
+    rows = 0
+    with pytest.raises(StreamFailureError, match="slow consumer stream error"):
         async with stream:
-            async for _ in stream:
-                pass
+            async for block in stream:
+                rows += len(block)
+                await asyncio.sleep(0.001)
+
+    assert rows > 0
 
 
 def test_raw_stream(param_client, call, consume_stream):

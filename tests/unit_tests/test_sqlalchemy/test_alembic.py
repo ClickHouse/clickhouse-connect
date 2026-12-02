@@ -1195,6 +1195,7 @@ def test_alembic_public_exports():
         "DropClickHouseMaterializedViewOp",
         "ModifyClickHouseMaterializedViewRefreshOp",
         "ModifyClickHouseMaterializedViewQueryOp",
+        "ModifyClickHouseViewSQLSecurityOp",
         "CreateClickHouseDictionaryOp",
         "DropClickHouseDictionaryOp",
         "ReloadClickHouseDictionaryOp",
@@ -1216,7 +1217,7 @@ def test_alembic_public_exports():
         "TableOptionDrift",
         "UnsupportedTableChangeError",
     }
-    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 23
+    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 24
     assert cc_sqlalchemy.ClickHouseRefresh is ch_alembic.ClickHouseRefresh
 
 
@@ -2205,6 +2206,24 @@ def test_refresh_settings_copy_equality_hash_and_defaults():
             "REFRESH EVERY 1 DAY ENGINE = Memory EMPTY COMMENT 'owner\\'s\\\\view%'",
         ),
         ("sink", {"comment": ""}, "TO `sink` COMMENT ''"),
+        (
+            "(sink)",
+            {"columns": [Column("id`%", types.UInt32)], "sql_security": "none", "to_schema": "reporting"},
+            "TO `reporting`.`(sink)` (`id\\`%` UInt32) SQL SECURITY NONE",
+        ),
+        (
+            None,
+            {
+                "refresh": ClickHouseRefresh(after="1 DAY"),
+                "columns": [Column("id", types.UInt32, clickhousedb_codec="LZ4")],
+                "engine": "Memory",
+                "empty": True,
+                "definer": "CURRENT_USER",
+                "sql_security": "definer",
+                "comment": "hourly",
+            },
+            "REFRESH AFTER 1 DAY (`id` UInt32 CODEC(LZ4)) ENGINE = Memory EMPTY DEFINER = CURRENT_USER SQL SECURITY DEFINER COMMENT 'hourly'",
+        ),
     ],
 )
 def test_materialized_view_forms_offline(to_table, kwargs, clause):
@@ -2225,6 +2244,8 @@ def test_materialized_view_forms_offline(to_table, kwargs, clause):
         (None, {"engine": ""}, "engine must be"),
         (None, {"engine": " "}, "engine must be"),
         (None, {"engine": 13}, "engine must be"),
+        ("sink", {"sql_security": "invoker"}, "INVOKER"),
+        (None, {"engine": "Memory", "sql_security": "wrong"}, "sql_security must be"),
     ],
 )
 def test_materialized_view_validation(to_table, kwargs, match):
@@ -2232,6 +2253,24 @@ def test_materialized_view_validation(to_table, kwargs, match):
     with pytest.raises(ValueError, match=match):
         op.create_clickhouse_materialized_view("mv", to_table, "SELECT 13", **kwargs)
     assert buffer.getvalue() == ""
+
+
+def test_materialized_view_revision_with_quoted_engine_column():
+    column = Column("unit cost", types.UInt32)
+    operation = _CreateClickHouseMaterializedViewOp(
+        "(mv)", None, "SELECT 13 AS `unit cost`", schema="olap", columns=[column], engine=MergeTree(order_by=column)
+    )
+    code = render_python_code(ops.UpgradeOps([operation]), migration_context=MigrationContext.configure(dialect=ClickHouseDialect()))
+    op, buffer = _offline_op()
+    exec(
+        "\n".join(line[4:] for line in code.splitlines() if line.startswith("    ")),
+        {"op": op, "sa": sa, "UInt32": types.UInt32, "MergeTree": MergeTree},
+    )
+    op.invoke(operation.reverse())
+    assert buffer.getvalue().splitlines()[::2] == [
+        "CREATE MATERIALIZED VIEW `olap`.`(mv)` (`unit cost` UInt32) Engine MergeTree ORDER BY `unit cost` AS SELECT 13 AS `unit cost`;",
+        "DROP VIEW IF EXISTS `olap`.`(mv)`;",
+    ]
 
 
 @pytest.mark.parametrize("if_not_exists", [False, True])
@@ -2357,10 +2396,10 @@ def test_materialized_view_modify_refresh_validation(refresh, existing_refresh, 
 )
 def test_materialized_view_modify_sql_and_literal_percent(method, value, clause):
     op, buffer = _offline_op()
-    getattr(op, method)("mv%%", value, schema="olap")
-    expected = f"ALTER TABLE `olap`.`mv%%` MODIFY {clause}"
+    getattr(op, method)("(mv%%)", value, schema="olap")
+    expected = f"ALTER TABLE `olap`.`(mv%%)` MODIFY {clause}"
     assert buffer.getvalue() == expected + ";\n\n"
     connection = Mock(dialect=ClickHouseDialect())
     context = MigrationContext.configure(connection=connection)
-    getattr(Operations(context), method)("mv%%", value, schema="olap")
+    getattr(Operations(context), method)("(mv%%)", value, schema="olap")
     connection.exec_driver_sql.assert_called_once_with(expected.replace("%", "%%"))
