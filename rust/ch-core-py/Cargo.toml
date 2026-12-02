@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ch-core-rs = { git = "https://github.com/ClickHouse/ch-core-rs", tag = "v0.3.0" }
+ch-tcp-proto = { git = "https://github.com/ClickHouse/ch-core-rs", tag = "v0.3.0" }
 # generate-import-lib synthesizes the CPython import library when
 # cross-compiling to Windows targets with no local interpreter
 # Maturin configures extension builds. Keep this dependency linkable to

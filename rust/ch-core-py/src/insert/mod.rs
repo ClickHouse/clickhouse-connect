@@ -192,7 +192,7 @@ impl Drop for RawBuffer<'_> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (column_names, column_type_names, column_data, row_count, prefix=None))]
+#[pyo3(signature = (column_names, column_type_names, column_data, row_count, prefix=None, protocol_revision=0))]
 pub(crate) fn encode_native_block(
     py: Python<'_>,
     column_names: Vec<String>,
@@ -200,12 +200,19 @@ pub(crate) fn encode_native_block(
     column_data: &Bound<'_, PyAny>,
     row_count: usize,
     prefix: Option<&Bound<'_, PyAny>>,
+    protocol_revision: u64,
 ) -> PyResult<Vec<u8>> {
+    let prefix = prefix.filter(|obj| !obj.is_none());
+    if protocol_revision != 0 && prefix.is_some() {
+        return Err(PyValueError::new_err(
+            "prefix cannot be supplied with a nonzero protocol_revision",
+        ));
+    }
     let prefix = match prefix {
-        Some(obj) if !obj.is_none() => buffer_to_vec(obj).map_err(|_| {
+        Some(obj) => buffer_to_vec(obj).map_err(|_| {
             PyValueError::new_err("prefix must be a bytes-like object when supplied")
         })?,
-        _ => Vec::new(),
+        None => Vec::new(),
     };
 
     if column_names.len() != column_type_names.len() {
@@ -246,9 +253,9 @@ pub(crate) fn encode_native_block(
     }
 
     let batch = RustColBatch::new(Schema::new(fields), columns, row_count);
-    // Defaults: protocol_revision 0 (HTTP INSERT body) and flattened_dynamic
-    // false (V1/V2 Dynamic layout: pre-25.6 servers reject FLATTENED).
-    let options = EncodeOptions::default();
+    // Keep flattened_dynamic false (V1/V2 Dynamic layout: pre-25.6 servers reject FLATTENED).
+    let mut options = EncodeOptions::default();
+    options.protocol_revision = protocol_revision;
     let mut encoded = py
         .detach(|| encode_block(&batch, &options))
         .map_err(encode_err)?;
@@ -268,6 +275,7 @@ fn encode_err(err: EncodeError) -> PyErr {
             format!("unsupported ClickHouse type {ch_type} for column {column:?}"),
         ),
         EncodeError::InconsistentBatch { detail } => PyValueError::new_err(detail),
+        EncodeError::UnsupportedProtocolRevision { .. } => PyValueError::new_err(err.to_string()),
         _ => PyRuntimeError::new_err(format!("Encode error: {err}")),
     }
 }
