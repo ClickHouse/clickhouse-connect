@@ -4,6 +4,7 @@ import queue
 import threading
 import weakref
 import zlib
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from typing import cast
 
@@ -29,6 +30,26 @@ if "br" in available_compression:
     import brotli
 else:
     brotli = None
+
+
+def _drain_buffered_chunks(response: object) -> list[bytes]:
+    """Return chunks still buffered in an aiohttp StreamReader after a read error, one per buffered item."""
+    content = getattr(response, "content", None)
+    buf = getattr(content, "_buffer", None)
+    read_chunk = getattr(content, "_read_nowait_chunk", None)
+    if not isinstance(buf, deque) or not callable(read_chunk):
+        return []
+    chunks: list[bytes] = []
+    remaining = len(buf)
+    while buf and remaining > 0:
+        remaining -= 1
+        try:
+            chunk = read_chunk(-1)
+        except Exception:
+            break
+        if chunk:
+            chunks.append(bytes(chunk))
+    return chunks
 
 
 class StreamingResponseSource(Closable):
@@ -120,11 +141,16 @@ class StreamingResponseSource(Closable):
                 raise
             except Exception as e:
                 logger.error("Producer error while streaming response: %s", e, exc_info=True)
+                tail_chunks = _drain_buffered_chunks(self.response)
+                if tail_chunks:
+                    data_sent = True
                 if not data_sent:
                     e = OperationalError("Failed to read response data from server")
                 self._producer_error = e
 
                 try:
+                    for tail_chunk in tail_chunks:
+                        await self.queue.async_q.put(tail_chunk)
                     await self.queue.async_q.put(e)
                 except RuntimeError:
                     pass
