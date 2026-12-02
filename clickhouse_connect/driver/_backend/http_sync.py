@@ -426,6 +426,7 @@ class HttpSyncBackend:
                     auth_retried = True
                     logger.debug("Retrying read with refreshed token")
                     continue
+                # A write refreshes the token for the next call but never replays the write, so a committed row is not duplicated.
                 if read_only is False and headers.get("Authorization") == self.headers.get("Authorization"):
                     refresh_write_token = self.token_provider
             try:
