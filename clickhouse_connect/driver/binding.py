@@ -7,6 +7,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum
 from functools import lru_cache
+from pathlib import PurePath
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -1387,6 +1388,8 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
         return format_query_value(value.value, server_tz)
     if isinstance(value, (uuid.UUID, ipaddress.IPv4Address, ipaddress.IPv6Address)):
         return f"'{value}'"
+    if isinstance(value, PurePath):
+        return format_str(str(value))
     return value
 
 
@@ -1452,4 +1455,8 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
         if top_level:
             return str(value)
         return f"'{value}'"
+    if isinstance(value, PurePath):
+        if top_level:
+            return escape_str(str(value))
+        return format_str(str(value))
     return str(value)
