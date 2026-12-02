@@ -22,6 +22,13 @@ _TOTALS_SQL = "SELECT number % 2 AS k, count() AS n FROM numbers(5) GROUP BY k W
 _EXCEPTION_SQL = "SELECT intDiv(toUInt64(79), number != 1000) AS n FROM numbers(2000) SETTINGS max_block_size=128, max_threads=1"
 _INSERT_SQL = "INSERT INTO ch_core_tcp_insert_fixture (n, s) VALUES"
 _QUERY_SETTINGS = [("send_profile_events", "1"), ("send_logs_level", "debug"), ("log_queries", "1")]
+_QUERY_IDENTITY = {
+    "client_version_major": 13,
+    "client_version_minor": 79,
+    "os_user": "fixture_os_user_13",
+    "client_hostname": "fixture_host_79",
+}
+_INSERT_IDENTITY = {"client_version_major": 26, "client_version_minor": 8}
 
 
 def _capture(name):
@@ -36,21 +43,13 @@ def _ready(client_name="ch-core-query-fixture", quota_key="fixture_quota_13", **
     return connection
 
 
-def _request_with_default_identity(captured, insert=False):
+def _normalize_request_address_and_time(captured, insert=False):
     if insert:
-        identity = _encode_varint_string("127.0.0.1:0") + bytes(8) + b"\x01\x00\x00"
-        version = b"\x16ch-core-insert-fixture\x1a\x08"
+        address_and_time = _encode_varint_string("127.0.0.1:0") + bytes(8)
     else:
-        identity = (
-            _encode_varint_string("192.0.2.13:79")
-            + struct.pack("<Q", 1791500000000013)
-            + b"\x01"
-            + _encode_varint_string("fixture_os_user_13")
-            + _encode_varint_string("fixture_host_79")
-        )
-        version = b"\x15ch-core-query-fixture\x0d\x4f"
-    assert captured.count(identity) == captured.count(version) == 1
-    return captured.replace(identity, b"\x090.0.0.0:0" + bytes(8) + b"\x01\x00\x00").replace(version, version[:-2] + b"\x00\x00")
+        address_and_time = _encode_varint_string("192.0.2.13:79") + struct.pack("<Q", 1791500000000013)
+    assert captured.count(address_and_time) == 1
+    return captured.replace(address_and_time, _encode_varint_string("0.0.0.0:0") + bytes(8))
 
 
 def _missing_table_exception(data):
@@ -72,14 +71,12 @@ def _totals_events(data):
 
 def test_handshake_and_ping():
     assert _ch_core.TCP_API_VERSION == 1
-    connection = _ch_core.TcpConnection("ch-core-handshake-fixture", "default")
+    connection = _ch_core.TcpConnection("ch-core-handshake-fixture", "default", client_version_major=26, client_version_minor=8)
     assert connection.state == "Handshaking"
     assert connection.reusable is False
     assert connection.server_hello is None
     assert connection.revision is None
-    expected = _capture("tcp_handshake_client_hello_rev54460.packet")
-    assert expected.count(b"\x1a\x08") == 1
-    assert connection.take_output() == expected.replace(b"\x1a\x08", b"\x00\x00")
+    assert connection.take_output() == _capture("tcp_handshake_client_hello_rev54460.packet")
     assert connection.take_output() == b""
     assert connection.feed(_capture("tcp_handshake_server_hello_rev54460.packet")) == ([("ServerHello", _HELLO)], None)
     assert connection.server_hello == _HELLO
@@ -113,12 +110,40 @@ def test_hello_with_password_and_database():
     assert password not in str(error.value)
 
 
+@pytest.mark.parametrize("command,sql", [("query", "SELECT 1"), ("insert", _INSERT_SQL)], ids=["query", "insert"])
+def test_client_identity_in_hello_and_request(command, sql):
+    connection = _ch_core.TcpConnection(
+        "fixture", "default", client_version_major=13, client_version_minor=79, os_user="user_1", client_hostname="host_1"
+    )
+    assert connection.take_output() == b"\x00\x07fixture\x0d\x4f\xbc\xa9\x03\x00\x07default\x00"
+    assert connection.feed(_capture("tcp_handshake_server_hello_rev54460.packet")) == ([("ServerHello", _HELLO)], None)
+    assert connection.take_output() == b"\x00"
+    getattr(connection, command)(sql)
+    assert connection.take_output() == (
+        b"\x01\x00\x01\x07default\x00\x090.0.0.0:0"
+        + bytes(8)
+        + b"\x01\x06user_1\x06host_1\x07fixture\x0d\x4f\xbc\xa9\x03"
+        + b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00"
+        + _encode_varint_string(sql)
+        + b"\x00\x02\x00\x01\x00\x02\xff\xff\xff\xff\x00\x00\x00"
+    )
+
+
+@pytest.mark.parametrize("argument,field", [("os_user", "os_user"), ("client_hostname", "hostname")])
+def test_oversized_client_identity_fails_at_request(argument, field):
+    connection = _ready(**{argument: "x" * 65537})
+    with pytest.raises(ValueError, match=rf"^{field} length 65537 exceeds the 65536 byte limit$"):
+        connection.query("SELECT 1")
+    assert connection.state == "Ready"
+    assert connection.take_output() == b""
+
+
 def test_totals_query():
-    connection = _ready()
+    connection = _ready(**_QUERY_IDENTITY)
     assert connection.query(_TOTALS_SQL, "ch-core-fixture-totals", _QUERY_SETTINGS) is None
     assert connection.state == "Querying"
     assert connection.reusable is False
-    assert connection.take_output() == _request_with_default_identity(_capture("tcp_query_totals_client_rev54460.packet"))
+    assert connection.take_output() == _normalize_request_address_and_time(_capture("tcp_query_totals_client_rev54460.packet"))
     data = _capture("tcp_query_totals_server_rev54460.packets")
     events, error = connection.feed(data)
     assert error is None
@@ -140,11 +165,21 @@ def test_progress_and_profile_info_field_order():
     assert profile_info[5] is False
 
 
-def test_totals_query_split_packets():
-    data = _capture("tcp_query_totals_server_rev54460.packets")
-    expected = _totals_events(data)
+@pytest.mark.parametrize(
+    "capture,compression",
+    [
+        ("tcp_query_totals_server_rev54460.packets", False),
+        ("tcp_compressed_query_lz4_totals_extremes_server_rev54460.packets", True),
+    ],
+)
+def test_totals_query_split_packets(capture, compression):
+    data = _capture(capture)
+    connection = _ready(compression=compression)
+    connection.query(_TOTALS_SQL)
+    expected, error = connection.feed(data)
+    assert error is None
     for split in range(len(data) + 1):
-        connection = _ready()
+        connection = _ready(compression=compression)
         connection.query(_TOTALS_SQL)
         first, error = connection.feed(data[:split])
         assert error is None, split
@@ -155,13 +190,13 @@ def test_totals_query_split_packets():
 
 
 def test_compressed_totals_query():
-    connection = _ready(compression=True)
+    connection = _ready(compression=True, **_QUERY_IDENTITY)
     connection.query(
         _TOTALS_SQL,
         "ch-core-compressed-fixture-lz4_totals_extremes",
         _QUERY_SETTINGS + [("network_compression_method", "LZ4")],
     )
-    assert connection.take_output() == _request_with_default_identity(
+    assert connection.take_output() == _normalize_request_address_and_time(
         _capture("tcp_compressed_query_lz4_totals_extremes_client_rev54460.packet")
     )
     events, error = connection.feed(_capture("tcp_compressed_query_lz4_totals_extremes_server_rev54460.packets"))
@@ -197,9 +232,9 @@ def test_max_block_bytes_rejects_oversized_capture():
 
 
 def test_query_exception_preserves_prior_data_and_wire_fields():
-    connection = _ready()
+    connection = _ready(**_QUERY_IDENTITY)
     connection.query(_EXCEPTION_SQL, "ch-core-fixture-exception", _QUERY_SETTINGS)
-    assert connection.take_output() == _request_with_default_identity(_capture("tcp_query_exception_client_rev54460.packet"))
+    assert connection.take_output() == _normalize_request_address_and_time(_capture("tcp_query_exception_client_rev54460.packet"))
     data = _capture("tcp_query_exception_server_rev54460.packets")
     exception = (153, "DB::Exception", data[12896:13145].decode(), data[13147:-1].decode(), False, False)
     expected = [("Data", data[389:409])]
@@ -210,10 +245,10 @@ def test_query_exception_preserves_prior_data_and_wire_fields():
 
 
 def test_multi_block_insert():
-    connection = _ready("ch-core-insert-fixture", "")
+    connection = _ready("ch-core-insert-fixture", "", **_INSERT_IDENTITY)
     assert connection.insert(_INSERT_SQL, "ch-core-insert-fixture-multi", _QUERY_SETTINGS[:2]) is None
     assert connection.state == "AwaitingInsertSchema"
-    assert connection.take_output() == _request_with_default_identity(_capture("tcp_insert_multi_request_rev54460.bytes"), insert=True)
+    assert connection.take_output() == _normalize_request_address_and_time(_capture("tcp_insert_multi_request_rev54460.bytes"), insert=True)
     schema = _capture("tcp_insert_multi_schema_rev54460.bytes")
     assert connection.feed(schema) == ([("InsertSchema", (schema[395:425], [("n", "UInt64"), ("s", "String")]))], None)
     assert connection.state == "Inserting"
@@ -230,11 +265,11 @@ def test_multi_block_insert():
 
 
 def test_exception_before_insert_schema():
-    connection = _ready("ch-core-insert-fixture", "")
+    connection = _ready("ch-core-insert-fixture", "", **_INSERT_IDENTITY)
     connection.insert(
         "INSERT INTO ch_core_tcp_insert_fixture_missing (n, s) VALUES", "ch-core-insert-fixture-before_schema", _QUERY_SETTINGS[:2]
     )
-    assert connection.take_output() == _request_with_default_identity(
+    assert connection.take_output() == _normalize_request_address_and_time(
         _capture("tcp_insert_before_schema_request_rev54460.bytes"), insert=True
     )
     data = _capture("tcp_insert_before_schema_schema_rev54460.bytes")
@@ -372,18 +407,18 @@ def test_terminal_exception_at_eof(stage, trailing):
 def test_parameter_order_and_quoting(command):
     insert = command == "insert"
     if insert:
-        connection = _ready("ch-core-insert-fixture", "")
+        connection = _ready("ch-core-insert-fixture", "", **_INSERT_IDENTITY)
         sql, query_id = _INSERT_SQL, "ch-core-insert-fixture-multi"
         name = "tcp_insert_multi_request_rev54460.bytes"
         settings = _QUERY_SETTINGS[:2]
     else:
-        connection = _ready()
+        connection = _ready(**_QUERY_IDENTITY)
         sql, query_id = _TOTALS_SQL, "ch-core-fixture-totals"
         name = "tcp_query_totals_client_rev54460.packet"
         settings = _QUERY_SETTINGS
     settings = settings + [("send_profile_events", "0")]
     assert getattr(connection, command)(sql, query_id, settings, [("value", "it's"), ("other", "79")]) is None
-    expected = _request_with_default_identity(_capture(name), insert=insert)
+    expected = _normalize_request_address_and_time(_capture(name), insert=insert)
     last_setting = b"\x0fsend_logs_level\x01\x05debug" if insert else b"\x0blog_queries\x01\x011"
     assert expected.count(last_setting) == 1
     expected = expected.replace(last_setting, last_setting + b"\x13send_profile_events\x01\x010")

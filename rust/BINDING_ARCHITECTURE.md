@@ -330,6 +330,24 @@ Both return `(events, error)`. Process the events in order and check the
 exception instance before treating the exchange as successful, even when
 the last event was `EndOfStream`.
 
+```python
+TcpConnection(
+    client_name, user, password="", database="", quota_key="",
+    compression=False, max_block_bytes=1073741824, *,
+    client_version_major=0, client_version_minor=0, os_user="", client_hostname="",
+)
+```
+
+The caller supplies the client version and host identity. The Hello and the
+ClientInfo for each query and insert carry the major and minor versions.
+The engine sends a patch version of zero in ClientInfo. Pass a nonzero
+version, because the server rejects distributed queries from version 0.0.
+Each query and
+insert also carries `os_user` and `client_hostname` in ClientInfo.
+The engine checks these two strings when queuing a request. A value
+longer than 64 KiB in UTF-8 raises `ValueError`. Create a new connection
+to correct a value that exceeds this limit.
+
 `query` and `insert` queue a request. After `InsertSchema`, send Native
 blocks with `insert_data` and the terminator with `finish_insert`. `ping`
 queues a ping. Each command makes its bytes available through `take_output`.
@@ -363,6 +381,9 @@ Each event is a `(kind, payload)` tuple.
 The binding drops `Log`, `ProfileEvents`, and `TableColumns`. A server
 `Exception` carries the class name from the wire. Check the connection state
 for terminal failure. The engine exposes no terminal flag on the exception.
+An `Exception` that is the first packet of a query sent with settings leaves
+the connection failed, so the caller reconnects. The engine has no Cancel
+packet. To stop a query early, close the socket and reconnect.
 
 Commands raise `ValueError` for caller and state errors, including a short
 `insert_data` block. `feed` and `finish` return engine errors with the events.

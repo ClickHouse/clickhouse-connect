@@ -16,6 +16,8 @@ use crate::pyval::bytes_owned_ptr;
 #[pyclass]
 pub struct TcpConnection {
     inner: Connection,
+    os_user: String,
+    client_hostname: String,
     server_hello: Option<Box<ServerHello>>,
     poisoned: bool,
 }
@@ -77,23 +79,27 @@ fn query_pairs(input: Option<&Bound<'_, PyList>>) -> PyResult<Vec<(String, Strin
     input.map_or_else(|| Ok(Vec::new()), |items| items.extract())
 }
 
-fn query_input(
-    sql: String,
-    query_id: &str,
-    settings: Option<&Bound<'_, PyList>>,
-    parameters: Option<&Bound<'_, PyList>>,
-) -> PyResult<Query> {
-    let mut query = Query::new(sql).with_query_id(query_id.to_owned());
-    for (name, value) in query_pairs(settings)? {
-        query = query.with_setting(name, value);
-    }
-    for (name, value) in query_pairs(parameters)? {
-        query = query.with_parameter(name, value);
-    }
-    Ok(query)
-}
-
 impl TcpConnection {
+    fn query_input(
+        &self,
+        sql: String,
+        query_id: &str,
+        settings: Option<&Bound<'_, PyList>>,
+        parameters: Option<&Bound<'_, PyList>>,
+    ) -> PyResult<Query> {
+        let mut query = Query::new(sql)
+            .with_query_id(query_id)
+            .with_os_user(self.os_user.as_str())
+            .with_hostname(self.client_hostname.as_str());
+        for (name, value) in query_pairs(settings)? {
+            query = query.with_setting(name, value);
+        }
+        for (name, value) in query_pairs(parameters)? {
+            query = query.with_parameter(name, value);
+        }
+        Ok(query)
+    }
+
     fn check_poisoned(&self) -> PyResult<()> {
         if self.poisoned {
             return Err(PyRuntimeError::new_err("TCP connection is poisoned"));
@@ -211,7 +217,11 @@ impl TcpConnection {
 #[pymethods]
 impl TcpConnection {
     #[new]
-    #[pyo3(signature = (client_name, user, password="", database="", quota_key="", compression=false, max_block_bytes=DEFAULT_MAX_BLOCK_BYTES))]
+    #[pyo3(signature = (
+        client_name, user, password="", database="", quota_key="", compression=false,
+        max_block_bytes=DEFAULT_MAX_BLOCK_BYTES, *,
+        client_version_major=0, client_version_minor=0, os_user="", client_hostname=""
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         client_name: &str,
@@ -221,8 +231,13 @@ impl TcpConnection {
         quota_key: &str,
         compression: bool,
         max_block_bytes: usize,
+        client_version_major: u64,
+        client_version_minor: u64,
+        os_user: &str,
+        client_hostname: &str,
     ) -> PyResult<Self> {
         let hello = ClientHello::new(client_name, user)
+            .with_client_version(client_version_major, client_version_minor)
             .with_password(password)
             .with_database(database)
             .with_quota_key(quota_key);
@@ -232,6 +247,8 @@ impl TcpConnection {
             .with_max_block_bytes(max_block_bytes);
         Ok(Self {
             inner,
+            os_user: os_user.to_owned(),
+            client_hostname: client_hostname.to_owned(),
             server_hello: None,
             poisoned: false,
         })
@@ -274,7 +291,7 @@ impl TcpConnection {
         parameters: Option<&Bound<'_, PyList>>,
     ) -> PyResult<()> {
         self.check_poisoned()?;
-        let query = query_input(sql, query_id, settings, parameters)?;
+        let query = self.query_input(sql, query_id, settings, parameters)?;
         py.detach(|| self.inner.query(query)).map_err(command_err)
     }
 
@@ -288,7 +305,7 @@ impl TcpConnection {
         parameters: Option<&Bound<'_, PyList>>,
     ) -> PyResult<()> {
         self.check_poisoned()?;
-        let query = query_input(sql, query_id, settings, parameters)?;
+        let query = self.query_input(sql, query_id, settings, parameters)?;
         py.detach(|| self.inner.insert(query)).map_err(command_err)
     }
 
