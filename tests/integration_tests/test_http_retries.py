@@ -108,6 +108,8 @@ class _RetryHandler(BaseHTTPRequestHandler):
 
 
 class _RetryProxy(ThreadingHTTPServer):
+    upstream_auth: str | None = None
+
     def __init__(self, upstream_url, observer):
         super().__init__(("127.0.0.1", 0), _RetryHandler)
         self.upstream = urlsplit(upstream_url)
@@ -115,7 +117,6 @@ class _RetryProxy(ThreadingHTTPServer):
         self.fault = None
         self.statuses = []
         self.errors = []
-        self.upstream_auth = None
         self.stale_token = None
         self.strip_query_id = False
         self.tokens = []
