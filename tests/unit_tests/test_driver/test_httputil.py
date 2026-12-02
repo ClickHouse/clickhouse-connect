@@ -1,6 +1,7 @@
 import gc
 import multiprocessing
 import os
+import random
 import socket
 import sys
 import threading
@@ -460,3 +461,53 @@ class TestResponseSourceNetworkError:
             list(source.gen)
 
         assert "Failed to read response data from server" in str(excinfo.value)
+
+
+_FRAME_ENCODINGS = [
+    pytest.param("lz4", marks=pytest.mark.skipif(_lz4_frame is None, reason="lz4 is not installed")),
+    "zstd",
+]
+
+
+class TestResponseSourceIncompleteFrame:
+    """A response that ends cleanly before the end of its lz4 or zstd frame is not a complete result"""
+
+    ORIGINAL = bytes(range(256)) * 3
+
+    @staticmethod
+    def _compress(encoding: str, data: bytes) -> bytes:
+        return _lz4_frame.compress(data) if encoding == "lz4" else _zstd_compress(data)
+
+    @staticmethod
+    def _source(encoding: str, raw_chunks: list[bytes]) -> ResponseSource:
+        mock_response = Mock()
+        mock_response.headers = {"content-encoding": encoding}
+        mock_response.stream = lambda chunk_size, decompress: iter(raw_chunks)
+        return ResponseSource(mock_response, chunk_size=1024)
+
+    @pytest.mark.parametrize("encoding", _FRAME_ENCODINGS)
+    def test_cut_at_any_position_raises_after_the_decoded_data(self, encoding):
+        frame = self._compress(encoding, self.ORIGINAL)
+        assert b"".join(self._source(encoding, [frame]).gen) == self.ORIGINAL
+
+        for cut in range(1, len(frame)):
+            source = self._source(encoding, [frame[:cut]])
+            received = bytearray()
+            with pytest.raises(OperationalError, match=f"Response ended before the end of its {encoding} frame"):
+                for chunk in source.gen:
+                    received.extend(chunk)
+            assert self.ORIGINAL.startswith(received), cut
+
+    @pytest.mark.parametrize("encoding", _FRAME_ENCODINGS)
+    def test_empty_body_does_not_raise(self, encoding):
+        assert list(self._source(encoding, []).gen) == []
+
+    @pytest.mark.parametrize("encoding", _FRAME_ENCODINGS)
+    def test_closed_source_does_not_raise(self, encoding):
+        original = random.Random(13).randbytes(300_000)  # Several compressed blocks, so data arrives before the cut.
+        frame = self._compress(encoding, original)[:-1]
+        source = self._source(encoding, [frame[i : i + 65536] for i in range(0, len(frame), 65536)])
+        received = next(source.gen)
+        source.close()
+        received += b"".join(source.gen)
+        assert original.startswith(received)
