@@ -185,6 +185,12 @@ def test_datetime64_params_in_map(param_client: Client, call):
     assert result.first_row[0] == "{'k':'2024-01-02 03:04:05.123456'}"
 
 
+def test_json_dict_params(param_client: Client, call):
+    value = {"k": "a \"b\" c\\d\ne\tf 'g' `h`"}
+    result = call(param_client.query, "SELECT JSONExtractString({p:String}, 'k')", parameters={"p": value})
+    assert result.first_row[0] == value["k"]
+
+
 def test_pyformat_64_datetime_params(param_client: Client, call):
     parameters = {f"stamp_{index}": datetime(2026, 1, 1, 12, 0, index % 60, 250306) for index in range(1, 65)}
     query = "SELECT " + ", ".join(f"%({name})s" for name in parameters)

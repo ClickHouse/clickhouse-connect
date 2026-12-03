@@ -1446,7 +1446,9 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
         return f"({', '.join(recurse(x) for x in value)})"
     if isinstance(value, dict):
         if common.get_setting("dict_parameter_format") == "json":
-            return any_to_json(value).decode()
+            json_text = any_to_json(value).decode()
+            # The server unescapes a top-level value once before it parses the JSON text
+            return escape_str(json_text) if top_level else json_text
         pairs = [recurse(k) + ":" + recurse(v) for k, v in value.items()]
         return f"{{{', '.join(pairs)}}}"
     if isinstance(value, Enum):
