@@ -325,16 +325,19 @@ class _RustNativeTransform:
         # Read-ahead: a daemon thread pulls transport chunks into a bounded queue so the network read overlaps
         # decode. The consumer generator re-raises producer errors verbatim, in stream order, so the exception
         # mapping, tag scanning, and last-chunk heuristics below run unchanged on the consuming thread.
-        read_source = ReadAheadSource(source)
+        read_source = ReadAheadSource(source, close_source_first=True) if context.protocol_revision else ReadAheadSource(source)
         ambient_tz_name = _ambient_timezone_name(context)
-        if ambient_tz_name is None:
-            decoder = core.StreamDecoder(has_block_info=context.block_info)
-        else:
-            decoder = core.StreamDecoder(has_block_info=context.block_info, default_timezone=ambient_tz_name)
+        decoder_options: dict[str, Any] = {"has_block_info": context.block_info}
+        if ambient_tz_name is not None:
+            decoder_options["default_timezone"] = ambient_tz_name
+        if context.protocol_revision:
+            decoder_options["protocol_revision"] = context.protocol_revision
+        decoder = core.StreamDecoder(**decoder_options)
         exception_tag = read_source.exception_tag
         scanner = _ExceptionTagScanner(exception_tag) if exception_tag else None
         last_chunk = b""
         show_clickhouse_errors = context.show_clickhouse_errors
+        scan_http_errors = not context.protocol_revision
 
         def server_error(chunk: bytes) -> StreamFailureError:
             # Tagged text first, as in the Python codec, then the client's show_clickhouse_errors policy.
@@ -370,22 +373,22 @@ class _RustNativeTransform:
                 raise
             except EOFError as ex:
                 read_source.close()
-                if _chunk_has_server_error(last_chunk, exception_tag):
+                if scan_http_errors and _chunk_has_server_error(last_chunk, exception_tag):
                     raise server_error(last_chunk) from ex
                 raise StreamFailureError("Stream ended unexpectedly (connection closed by server)") from ex
             except NotImplementedError as ex:
                 read_source.close()
-                if _chunk_has_server_error(last_chunk, exception_tag):
+                if scan_http_errors and _chunk_has_server_error(last_chunk, exception_tag):
                     raise server_error(last_chunk) from ex
                 raise _unsupported_decode_error(ex) from ex
             except ValueError as ex:
                 read_source.close()
-                if _chunk_has_server_error(last_chunk, exception_tag):
+                if scan_http_errors and _chunk_has_server_error(last_chunk, exception_tag):
                     raise server_error(last_chunk) from ex
                 raise _binding_value_error(ex) from ex
             except Exception as ex:
                 read_source.close()
-                if _chunk_has_server_error(last_chunk, exception_tag):
+                if scan_http_errors and _chunk_has_server_error(last_chunk, exception_tag):
                     raise server_error(last_chunk) from ex
                 if ex.__class__.__name__ == "ClientPayloadError":
                     raise StreamFailureError("Stream failed during read (connection closed by server)") from ex

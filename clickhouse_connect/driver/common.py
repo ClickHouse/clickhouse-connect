@@ -8,6 +8,7 @@ import sys
 from collections.abc import Callable, Generator, Iterator, MutableSequence, Sequence
 from io import IOBase
 from typing import Any, Literal, Protocol
+from weakref import ReferenceType, ref
 
 from clickhouse_connect.driver.exceptions import DataError, ProgrammingError, StreamClosedError
 from clickhouse_connect.driver.types import Closable
@@ -345,15 +346,29 @@ class _RowStreamState:
 
 
 def _iterate_rows(state: _RowStreamState) -> Generator:
-    while state.row_blocks is not None:
+    while (row_blocks := state.row_blocks) is not None:
         rows = state.rows
         yield from rows
         # Async iteration may have moved to another block while this generator was paused.
         if rows is state.rows:
             try:
-                state.rows = iter(next(state.row_blocks))
+                state.rows = iter(next(row_blocks))
             except StopIteration:
                 return
+
+
+class _ClosedStreamIterator:
+    def __bool__(self) -> bool:
+        return False
+
+    def __iter__(self) -> Iterator:
+        return self
+
+    def __next__(self):
+        raise StreamClosedError
+
+
+_CLOSED_STREAM = _ClosedStreamIterator()
 
 
 class StreamContext:
@@ -363,7 +378,7 @@ class StreamContext:
     asynchronous usage.
     """
 
-    __slots__ = "source", "gen", "_in_context", "_row_stream", "_block_lock"
+    __slots__ = "source", "gen", "_in_context", "_row_stream", "_block_lock", "__weakref__"
 
     def __init__(self, source: Closable | IOBase, gen: Generator, *, row_stream: bool = False):
         self.source = source
@@ -371,10 +386,21 @@ class StreamContext:
         # Both protocols consume the same rows; async fetches whole blocks in the executor.
         self._row_stream = _RowStreamState(gen) if row_stream else None
         self._block_lock: asyncio.Lock | None = None
-        self.gen: Generator | None = _iterate_rows(self._row_stream) if self._row_stream is not None else gen
+        gen = _iterate_rows(self._row_stream) if self._row_stream is not None else gen
+        if getattr(source, "_interrupt_on_close", False):
+            gen = self._interruptible(gen, ref(self))
+        self.gen: Iterator | None = gen
+
+    @staticmethod
+    def _interruptible(gen: Generator, owner: ReferenceType["StreamContext"]) -> Generator:
+        yield from gen
+        context = owner()
+        if context is None or not context._in_context:
+            raise StreamClosedError
 
     def _reset(self) -> None:
-        self.gen = None
+        # A concurrent next() may already have passed the context check.
+        self.gen = _CLOSED_STREAM if getattr(self.source, "_interrupt_on_close", False) else None
         if self._row_stream is not None:
             self._row_stream.row_blocks = None
             self._row_stream.rows = iter(())
