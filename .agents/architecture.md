@@ -35,7 +35,8 @@ The client implementation separates public client behavior from execution backen
 - `clickhouse_connect/driver/client.py` owns shared client state, context preparation, settings validation, and result helpers.
 - `clickhouse_connect/driver/_backendclient.py` implements the synchronous query, command, insert, raw access, and lifecycle methods against the typed `SyncBackend` contract.
 - `clickhouse_connect/driver/httpclient.py` constructs the synchronous HTTP client and preserves its compatibility surface.
-- `clickhouse_connect/driver/asyncclient.py` implements the asynchronous client behavior against `HttpAsyncBackend`.
+- `clickhouse_connect/driver/_asyncbackendclient.py` implements asynchronous client behavior against the typed `AsyncBackend` contract.
+- `clickhouse_connect/driver/asyncclient.py` defines `AsyncClient`, which builds the HTTP backend and preserves its compatibility surface.
 - `clickhouse_connect/driver/_chdbclient.py` uses the synchronous backend client with `ChdbBackend`.
 - `clickhouse_connect/driver/_backend/contracts.py` defines the sync and async backend protocols.
 - `clickhouse_connect/driver/_backend/orchestration.py` shares initialization and insert-context workflows between sync and async clients.
@@ -43,7 +44,7 @@ The client implementation separates public client behavior from execution backen
 Put changes at the lowest layer that owns the behavior:
 
 - Shared client semantics usually belong in `Client`, shared contexts, binding, formats, or orchestration.
-- Synchronous semantic changes belong in `SyncBackendClient`, with corresponding async consideration in `AsyncClient`.
+- Synchronous semantic changes belong in `SyncBackendClient`. Check `AsyncBackendClient` for corresponding async changes.
 - HTTP request, retry, response, authentication, proxy, timeout, and compression changes usually need matching work in `HttpSyncBackend` and `HttpAsyncBackend`.
 - Changes to synchronous backend behavior must consider both the HTTP and chDB backends.
 - Initialization and insert-context changes should preserve the sync and async orchestration sequence.
