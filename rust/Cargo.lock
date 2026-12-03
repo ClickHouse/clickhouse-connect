@@ -25,6 +25,7 @@ name = "ch-core-py"
 version = "0.2.4"
 dependencies = [
  "ch-core-rs",
+ "ch-tcp-proto",
  "pyo3",
  "pyo3-build-config",
 ]
@@ -36,6 +37,14 @@ source = "git+https://github.com/ClickHouse/ch-core-rs?tag=v0.3.0#3dae65879f4c1f
 dependencies = [
  "cityhash-rs",
  "zstd",
+]
+
+[[package]]
+name = "ch-tcp-proto"
+version = "0.1.0"
+source = "git+https://github.com/ClickHouse/ch-core-rs?tag=v0.3.0#3dae65879f4c1f4da34ac7f386b0bf73ed714ef6"
+dependencies = [
+ "ch-core-rs",
 ]
 
 [[package]]

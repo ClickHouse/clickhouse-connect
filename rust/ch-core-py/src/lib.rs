@@ -5,6 +5,7 @@ mod buffers;
 mod decoder;
 mod insert;
 mod pyval;
+mod tcp;
 
 #[pymodule(gil_used = false)]
 fn _ch_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -18,6 +19,8 @@ fn _ch_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // default_timezone to apply an ambient zone to timezone-less
     // DateTime/DateTime64 Python values.
     m.add("DEFAULT_TIMEZONE_API_VERSION", 1)?;
+    m.add("TCP_API_VERSION", 1)?;
+    m.add_class::<tcp::TcpConnection>()?;
     m.add_class::<batch::ColBatch>()?;
     m.add_class::<decoder::BlockDecoder>()?;
     m.add_class::<decoder::StreamDecoder>()?;
