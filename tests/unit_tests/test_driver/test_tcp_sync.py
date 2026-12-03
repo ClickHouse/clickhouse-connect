@@ -490,7 +490,8 @@ def test_server_error_before_data_can_reuse_connection(scripted, show_error, mes
     assert _query(backend, "SELECT 79").summary == {"query_id": _QUERY_ID}
 
 
-def test_server_error_after_data_preserves_prior_blocks(scripted):
+@pytest.mark.parametrize("streaming,error_type", [(True, StreamFailureError), (False, DatabaseError)])
+def test_server_error_after_data_preserves_prior_blocks(scripted, streaming, error_type):
     backend, peer = scripted
 
     def respond(sock, engine):
@@ -500,10 +501,11 @@ def test_server_error_after_data_preserves_prior_blocks(scripted):
         sock.sendall(_PONG)
 
     peer(respond)
-    result = _query(backend)
+    result = _query(backend, streaming=streaming)
     assert next(result.source.gen) == _ROWS
-    with pytest.raises(StreamFailureError, match="Example error") as error:
+    with pytest.raises(error_type, match="Example error") as error:
         next(result.source.gen)
+    assert type(error.value) is error_type
     assert error.value.code == 47
     assert backend.ping()
 
@@ -608,6 +610,50 @@ def test_retries_only_read_only_requests_before_any_response(scripted, response,
     else:
         with pytest.raises(OperationalError):
             _query(backend, retryable=retryable, retries=retries)
+
+
+@pytest.mark.parametrize("drop_at", ["SELECT currentDatabase()", "SET `max_threads` = '3'"])
+def test_retries_transport_failure_during_setup(scripted, drop_at):
+    backend, peer = scripted
+    backend.set_client_setting("max_threads", "3")
+    default = _data(_block(1, ("db", "String", _string("system")))) + _END
+
+    def disconnect(sock, engine):
+        _request(sock, engine, "SELECT currentDatabase()", query_id="")
+        if drop_at != "SELECT currentDatabase()":
+            sock.sendall(default)
+            _request(sock, engine, drop_at, query_id="")
+
+    def recover(sock, engine):
+        _request(sock, engine, "SELECT currentDatabase()", query_id="")
+        sock.sendall(default)
+        _request(sock, engine, "SET `max_threads` = '3'", query_id="")
+        sock.sendall(_END)
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+
+    peer(disconnect)
+    peer(recover)
+    assert _query(backend, retryable=True, retries=1).summary == {"query_id": _QUERY_ID}
+
+
+def test_quota_key_setting_moves_to_hello(scripted):
+    backend, peer = scripted
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+        assert sock.recv(1) == b""
+
+    closed = peer(respond)
+    assert _query(backend).columns == []
+    with pytest.raises(NotSupportedError, match="quota_key"):
+        _query(backend, settings={"quota_key": "quota_13"})
+    backend.set_client_setting("quota_key", "quota_13")
+    assert backend.get_client_setting("quota_key") == "quota_13"
+    peer(respond)
+    assert _query(backend).columns == []
+    closed.result(timeout=3)
 
 
 @pytest.mark.parametrize("response", [_END + b"\x7f", _exception() + b"\x7f"])

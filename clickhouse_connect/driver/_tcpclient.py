@@ -9,6 +9,8 @@ Client readonly is sent with each query. For other client settings applied by
 SET, SQL SET wins until reconnect or a client update to the same setting.
 SQL SET session_timezone is invisible to the driver at revision 54460.
 Client run_query_in_background is unsupported.
+A client quota_key setting is sent in the handshake and a change reconnects.
+A per-call quota_key setting is unsupported.
 Invalid client settings can fail during construction and make ping return
 False while the invalid value is pending. Errors have numeric codes only.
 Below server 26.7, parameter names that match a setting fail. Rename the parameter or use HTTP.
@@ -17,6 +19,7 @@ when returning to the user's default database.
 Command values use client-side TSV rendering. Dynamic and Time values can
 have different spelling. DateTime64 fractions always print six digits, so
 DateTime64(3) prints .120000. Rendering ignores output_format_* settings.
+Command rejects FORMAT and INTO OUTFILE clauses.
 Raw, Arrow, file and data inserts, and external data are unsupported.
 """
 

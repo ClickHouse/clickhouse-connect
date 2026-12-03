@@ -6,7 +6,7 @@ from numpy.testing import assert_array_equal
 from pandas.testing import assert_frame_equal
 
 from clickhouse_connect import get_client
-from clickhouse_connect.driver.exceptions import DatabaseError, NotSupportedError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DatabaseError, NotSupportedError, ProgrammingError, StreamFailureError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.summary import QuerySummary
 from tests.integration_tests.conftest import make_client_config
@@ -127,6 +127,8 @@ def test_tcp_streams(tcp):
         "SELECT '0013'",
         "SELECT number, number + 13 FROM numbers(3)",
         "SELECT toUInt32(number) FROM numbers(0)",
+        "SELECT number AS format FROM numbers(2) ORDER BY format",
+        "SELECT 'INTO OUTFILE x' AS format SETTINGS max_threads = 1",
         r"SELECT 'a\tb\nc\\d\0', NULL",
         "SELECT toFloat64(1e16)",
         "SELECT toFloat32(0.1), toFloat64(1e-20), toBool(1)",
@@ -153,6 +155,25 @@ def test_tcp_streams(tcp):
 )
 def test_tcp_command(tcp_factory, test_client, sql):
     assert tcp_factory().command(sql) == test_client.command(sql)
+
+
+def test_tcp_error_after_rows(tcp):
+    sql = "SELECT throwIf(number = 70, 'boom') FROM numbers(100) SETTINGS max_block_size = 10"
+    with pytest.raises(DatabaseError) as error:
+        tcp.query(sql)
+    assert type(error.value) is DatabaseError
+    assert error.value.code == 395
+    with pytest.raises(StreamFailureError), tcp.query_rows_stream(sql) as stream:
+        list(stream)
+    assert tcp.command("SELECT 13") == 13
+
+
+def test_tcp_client_quota_key(tcp_factory):
+    sql = "SELECT quota_key FROM system.processes WHERE query_id = queryID()"
+    tcp = tcp_factory(settings={"quota_key": "user_1"})
+    assert tcp.command(sql) == "user_1"
+    tcp.set_client_setting("quota_key", "user_2")
+    assert tcp.command(sql) == "user_2"
 
 
 def test_tcp_session_and_errors(tcp_factory, test_db):
@@ -395,6 +416,10 @@ def test_tcp_ddl_and_insert_text(tcp_factory, test_client):
         ("command", ("SELECT 13",), {"data": b""}),
         ("set_access_token", ("token",), {}),
         ("query", ("SELECT 13",), {"settings": {"role": "default"}}),
+        ("query", ("SELECT 13",), {"settings": {"quota_key": "user_1"}}),
+        ("command", ("SELECT 13 AS a FORMAT JSONEachRow",), {}),
+        ("command", ("SELECT 13 FORMAT TSV SETTINGS max_threads = 1",), {}),
+        ("command", ("SELECT 13 INTO OUTFILE 'user_1.tsv'",), {}),
         ("query", ("SELECT $value$",), {"parameters": {"$value$": b"\xff"}}),
     ],
 )

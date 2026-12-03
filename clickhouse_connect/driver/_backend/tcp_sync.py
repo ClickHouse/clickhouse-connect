@@ -29,6 +29,8 @@ from clickhouse_connect.datatypes.special import SimpleAggregateFunction
 from clickhouse_connect.driver import tzutil
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
 from clickhouse_connect.driver.binding import (
+    _SQL_TOKEN_CLOSE_PAREN,
+    _SQL_TOKEN_OPEN_PAREN,
     _SQL_TOKEN_SEMICOLON,
     _SQL_TOKEN_TRIVIA,
     _SQL_TOKEN_WORD,
@@ -138,6 +140,7 @@ class _Connection:
     default_database: _UseTarget | None = None
     session_timezone: str | None = None
     pending_settings: dict[str, str] = field(default_factory=dict)
+    quota_key: str = ""
     _lock: RLock = field(default_factory=RLock)
     _in_io: bool = False
     _closing: bool = False
@@ -242,6 +245,34 @@ def _use_target(sql: str, parameters: list[tuple[str, str]]) -> _UseTarget | Non
                 use_statement = True
         start = end
     return target
+
+
+def _output_clause(sql: str) -> str | None:
+    """Return a top-level FORMAT or INTO OUTFILE clause of the first statement."""
+    tokens: list[tuple[int, str]] = []
+    depth = 0
+    start = 0
+    while start < len(sql):
+        token, end = _next_sql_token(sql, start, {})
+        if token == _SQL_TOKEN_SEMICOLON:
+            break
+        if token == _SQL_TOKEN_OPEN_PAREN:
+            depth += 1
+        elif token == _SQL_TOKEN_CLOSE_PAREN:
+            depth -= 1
+        elif token != _SQL_TOKEN_TRIVIA and depth == 0:
+            tokens.append((token, sql[start:end].upper() if token == _SQL_TOKEN_WORD else ""))
+        start = end
+    for index, (token, word) in enumerate(tokens):
+        if token != _SQL_TOKEN_WORD:
+            continue
+        following = tokens[index + 1 : index + 3]
+        if word == "INTO" and following[:1] == [(_SQL_TOKEN_WORD, "OUTFILE")]:
+            return "INTO OUTFILE"
+        if word == "FORMAT" and following[:1] and following[0][0] == _SQL_TOKEN_WORD:
+            if len(following) == 1 or following[1] == (_SQL_TOKEN_WORD, "SETTINGS"):
+                return "FORMAT"
+    return None
 
 
 def _block_counts(block: bytes) -> tuple[ByteArraySource, int, int]:
@@ -565,6 +596,9 @@ class TcpSyncBackend:
         with self._state:
             self._check_active(exchange)
             conn = self._connection
+        if conn is not None and conn.quota_key != self._hello["quota_key"]:
+            self._discard(exchange)
+            conn = None
         if conn is not None:
             if self._probe(conn, io_timeout):
                 exchange.completed = True
@@ -572,8 +606,9 @@ class TcpSyncBackend:
                 return conn
             logger.warning("TCP connection closed or failed during the liveness check")
             self._discard(exchange)
+        hello = dict(self._hello)
         try:
-            engine = self._engine(**self._hello)
+            engine = self._engine(**hello)
         except ValueError as ex:
             raise ProgrammingError(str(ex)) from ex
         connect_timeout = self._connect_timeout if timeout is None else min(self._connect_timeout, timeout)
@@ -583,7 +618,7 @@ class TcpSyncBackend:
             raise OperationalError(f"TCP connect timed out: {ex}") from ex
         except OSError as ex:
             raise _TransportError(f"TCP connect failed: {ex}") from ex
-        conn = _Connection(sock, engine, None)
+        conn = _Connection(sock, engine, None, quota_key=str(hello["quota_key"]))
         try:
             with self._state:
                 self._check_active(exchange)
@@ -640,7 +675,7 @@ class TcpSyncBackend:
             elif kind == "Exception":
                 with self._state:
                     exchange.completed = bool(conn.engine.reusable)
-                raise self._server_error(payload, streaming=exchange.data_seen)
+                raise self._server_error(payload, streaming=exchange.data_seen and exchange.streaming)
             elif kind == "EndOfStream":
                 with self._state:
                     if use_target is not None:
@@ -661,7 +696,7 @@ class TcpSyncBackend:
                 self._learn_default_database(exchange, conn)
             assignments = ", ".join(f"{_format_identifier(key)} = {format_str(value)}" for key, value in settings.items())
             self._queue_query(conn.engine.query, f"SET {assignments}")
-            exchange.completed = False
+            exchange.completed = exchange.response_started = False
             self._send(conn)
             for _ in self._events(exchange, conn):
                 pass
@@ -696,7 +731,7 @@ class TcpSyncBackend:
     def _use_database(self, exchange: _Exchange, conn: _Connection, target: _UseTarget) -> None:
         parameters = [target.parameter] if target.parameter is not None else None
         self._queue_query(conn.engine.query, f"USE {target.identifier}", "", None, parameters)
-        exchange.completed = False
+        exchange.completed = exchange.response_started = False
         self._send(conn)
         for _ in self._events(exchange, conn):
             pass
@@ -704,7 +739,7 @@ class TcpSyncBackend:
 
     def _learn_default_database(self, exchange: _Exchange, conn: _Connection) -> None:
         self._queue_query(conn.engine.query, "SELECT currentDatabase()")
-        exchange.completed = False
+        exchange.completed = exchange.response_started = False
         self._send(conn)
         blocks = (block for block, _, _, row_count in self._events(exchange, conn) if row_count)
         context = QueryContext()
@@ -728,6 +763,8 @@ class TcpSyncBackend:
             readonly = self._settings.get("readonly")
         if "role" in settings:
             raise _unsupported("the role setting")
+        if "quota_key" in settings:
+            raise _unsupported("a per-call quota_key setting")
         if readonly is not None and "readonly" not in settings:
             settings = {"readonly": readonly, **settings}
         if _setting_text(settings.get(_BINARY_TYPE_SETTING, "")).lower() == "false":
@@ -758,6 +795,7 @@ class TcpSyncBackend:
         insert_text = _query_is_insert(sql)
         retries = max(0, runtime.retries)
         for attempt in range(retries + 1):
+            sent = False
             try:
                 exchange.response_started = False
                 conn = self._ensure_connection(exchange)
@@ -767,12 +805,13 @@ class TcpSyncBackend:
                 exchange.completed = exchange.response_started = exchange.data_seen = False
                 exchange.summary.clear()
                 exchange.summary["query_id"] = query_id
+                sent = True
                 self._send(conn)
                 blocks = self._events(exchange, conn, insert_text=insert_text, use_target=use_target)
                 first = next(blocks, None)
                 return conn, blocks, first
             except _TransportError as ex:
-                if insert_text or not runtime.retryable or exchange.response_started or attempt >= retries:
+                if insert_text or not runtime.retryable or (sent and exchange.response_started) or attempt >= retries:
                     raise OperationalError(str(ex)) from ex.__cause__
                 self._discard(exchange)
         raise AssertionError("unreachable")
@@ -862,6 +901,11 @@ class TcpSyncBackend:
             raise _unsupported("external data")
         if data is not None:
             raise _unsupported("command body data")
+        sql = _sql_text(bound_cmd)
+        if not _query_is_insert(sql):
+            clause = _output_clause(sql)
+            if clause is not None:
+                raise _unsupported(f"{clause} in command()")
         context = QueryContext(
             use_none=True,
             query_formats={
@@ -874,7 +918,7 @@ class TcpSyncBackend:
             },
         )
         context.bind_params = bind_params
-        result = self._query(context, runtime, bound_cmd)
+        result = self._query(context, runtime, sql)
         if result.source is None:
             return CommandExecution(b"", result.summary, "TabSeparated" if result.columns else None)
         try:
@@ -936,6 +980,8 @@ class TcpSyncBackend:
             raise ProgrammingError(f'{_BINARY_TYPE_SETTING} accepts only "0"')
         with self._state:
             self._settings[key] = value
+            if key == "quota_key":
+                self._hello["quota_key"] = value
             if self._connection is not None and key not in _CLIENT_SET_EXCLUSIONS:
                 self._connection.pending_settings[key] = value
 
