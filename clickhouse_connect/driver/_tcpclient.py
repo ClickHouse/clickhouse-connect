@@ -19,7 +19,8 @@ when returning to the user's default database.
 Command values use client-side TSV rendering. Dynamic and Time values can
 have different spelling. DateTime64 fractions always print six digits, so
 DateTime64(3) prints .120000. Rendering ignores output_format_* settings.
-Command rejects FORMAT and INTO OUTFILE clauses.
+Command rejects FORMAT and INTO OUTFILE clauses and drops totals and extremes rows.
+Per-call custom settings fail. Set them on the client or in a SETTINGS clause.
 Raw, Arrow, file and data inserts, and external data are unsupported.
 """
 
