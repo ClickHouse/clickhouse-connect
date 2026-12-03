@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver import asyncclient
+from clickhouse_connect.driver import _asyncbackendclient as asyncclient
 from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.streaming import StreamingInsertSource
