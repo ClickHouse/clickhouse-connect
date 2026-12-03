@@ -44,9 +44,16 @@ from clickhouse_connect.driver.common import (
 )
 from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
-from clickhouse_connect.driver.query import TzMode, TzSource
+from clickhouse_connect.driver.insert import InsertContext  # noqa: F401  (compatibility re-export)
+from clickhouse_connect.driver.query import (
+    QueryContext,  # noqa: F401  (compatibility re-export)
+    QueryResult,  # noqa: F401  (compatibility re-export)
+    TzMode,
+    TzSource,
+)
 from clickhouse_connect.driver.rustcodec import NativeCodec, _make_native_transform
 from clickhouse_connect.driver.streaming import StreamingResponseSource, _drain_buffered_chunks, start_streaming_response
+from clickhouse_connect.driver.summary import QuerySummary  # noqa: F401  (compatibility re-export)
 from clickhouse_connect.driver.transform import NativeTransform
 from clickhouse_connect.driver.types import Closable
 
