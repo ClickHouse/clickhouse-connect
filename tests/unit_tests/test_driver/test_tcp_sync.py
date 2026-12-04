@@ -1,9 +1,12 @@
 import gc
 import socket
+import ssl
 import struct
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
+from select import select
 from threading import Event
 from types import SimpleNamespace
 
@@ -27,6 +30,7 @@ from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.rustcodec import _make_native_transform
 
 _FIXTURES = Path(__file__).resolve().parents[3] / "rust/ch-core-py/tests/fixtures/tcp"
+_CERT_DIR = Path(__file__).resolve().parents[3] / ".docker/clickhouse/single_node_tls/certificates"
 _BLOCK_INFO = b"\x01\x00\x02\xff\xff\xff\xff\x00"
 _END = b"\x05"
 _PING = _PONG = b"\x04"
@@ -59,6 +63,18 @@ def _data(block):
 
 def _exception(code=47, message="Example error (version 26.8.1.2041)"):
     return b"\x02" + struct.pack("<i", code) + _string("DB::Exception") + _string(message) + b"\x00\x00"
+
+
+def _script_hello(sock, engine, hello, handshake=True):
+    outgoing = engine.take_output()
+    assert _read_exact(sock, len(outgoing)) == outgoing
+    if handshake:
+        sock.sendall(hello)
+        events, error = engine.feed(hello)
+        assert error is None
+        assert events[0][0] == "ServerHello"
+        outgoing = engine.take_output()
+        assert _read_exact(sock, len(outgoing)) == outgoing
 
 
 _HEADER = _block(0, ("n", "UInt8", b""))
@@ -117,17 +133,7 @@ def scripted(monkeypatch, server_hello):
             def run():
                 with remote:
                     engine = core.TcpConnection(**backend._hello)
-                    outgoing = engine.take_output()
-                    assert _read_exact(remote, len(outgoing)) == outgoing
-                    if not handshake:
-                        script(remote, engine)
-                        return
-                    remote.sendall(hello)
-                    events, error = engine.feed(hello)
-                    assert error is None
-                    assert events[0][0] == "ServerHello"
-                    outgoing = engine.take_output()
-                    assert _read_exact(remote, len(outgoing)) == outgoing
+                    _script_hello(remote, engine, hello, handshake)
                     script(remote, engine)
 
             future = threads.submit(run)
@@ -161,6 +167,242 @@ def _request(sock, engine, sql, *, query_id=_QUERY_ID, settings=None, parameters
 def _query(backend, sql="SELECT 13", *, retryable=False, retries=0, settings=None, database=None, streaming=True):
     runtime = QueryRuntime(database=database, settings={"query_id": _QUERY_ID, **(settings or {})}, retryable=retryable, retries=retries)
     return backend.execute_query(QueryContext(streaming=streaming), runtime, sql)
+
+
+@pytest.fixture
+def scripted_tls(server_hello):
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.minimum_version = ssl.TLSVersion.TLSv1_3
+    server.load_cert_chain(_CERT_DIR / "server.crt", _CERT_DIR / "server.key")
+    client = ssl.create_default_context(cafile=str(_CERT_DIR / "ca.crt"))
+    peers = []
+    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(max_workers=1) as threads:
+        listener.settimeout(4)
+        backend = TcpSyncBackend(
+            host="127.0.0.1",
+            port=listener.getsockname()[1],
+            username="user_1",
+            password="",
+            connect_timeout=3,
+            send_receive_timeout=3,
+            client_name="scripted-tls-peer",
+            quota_key="",
+            ssl_context=client,
+            server_host_name="server1.clickhouse.test",
+        )
+
+        def peer(script, *, wrap=True):
+            def run():
+                remote, _ = listener.accept()
+                with remote:
+                    remote.settimeout(4)
+                    if wrap:
+                        with server.wrap_socket(remote, server_side=True) as sock:
+                            engine = backend._engine(**backend._hello)
+                            _script_hello(sock, engine, server_hello)
+                            script(sock, engine)
+                    else:
+                        script(remote, server)
+
+            future = threads.submit(run)
+            peers.append(future)
+            return future
+
+        try:
+            yield backend, peer
+        finally:
+            backend.close()
+            for future in peers:
+                future.result(timeout=5)
+
+
+@pytest.mark.parametrize("close_notify", [False, True], ids=["fin", "close-notify"])
+def test_tcp_tls_reuses_connection_and_detects_peer_close(scripted_tls, close_notify):
+    backend, peer = scripted_tls
+    finish = Event()
+
+    def respond(sock, engine):
+        for sql in ("SELECT 13", "SELECT 79"):
+            _request(sock, engine, sql)
+            sock.sendall(_END)
+        assert finish.wait(4)
+        if close_notify:
+            sock.setblocking(False)
+            with suppress(ssl.SSLWantReadError):
+                sock.unwrap().close()
+
+    served = peer(respond)
+    try:
+        assert _query(backend).columns == []
+        conn = backend._connection
+        assert _query(backend, "SELECT 79").columns == []
+        assert backend._connection is conn
+    finally:
+        finish.set()
+    served.result(timeout=5)
+    # The TCP FIN may still be in flight when the server thread returns.
+    assert select([conn.sock], [], [], 4)[0]
+    assert not backend._probe(conn, 3)
+
+
+def test_tcp_tls_handshake_timeout(scripted_tls):
+    backend, peer = scripted_tls
+    backend._connect_timeout = 0.25
+
+    def stall(sock, _context):
+        assert sock.recv(5).startswith(b"\x16")
+        while sock.recv(65536):
+            pass
+
+    peer(stall, wrap=False)
+    with pytest.raises(OperationalError, match="TCP connect timed out") as error:
+        _query(backend)
+    assert isinstance(error.value.__cause__, TimeoutError)
+
+
+def test_tcp_tls_certificate_failure_does_not_retry(scripted_tls, monkeypatch):
+    backend, peer = scripted_tls
+    backend._server_host_name = "localhost"
+    dial = socket.create_connection
+    calls = []
+
+    def create_connection(*args, **kwargs):
+        calls.append(1)
+        return dial(*args, **kwargs)
+
+    def reject(sock, context):
+        with pytest.raises(ssl.SSLError):
+            context.wrap_socket(sock, server_side=True)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    peer(reject, wrap=False)
+    with pytest.raises(OperationalError, match="TLS handshake") as error:
+        _query(backend, retryable=True, retries=1)
+    assert isinstance(error.value.__cause__, ssl.SSLCertVerificationError)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_tcp_tls_record_failure_does_not_retry(scripted_tls, monkeypatch, operation):
+    backend, peer = scripted_tls
+
+    def wait_for_close(sock, engine):
+        if operation == "read":
+            _request(sock, engine, "SELECT 13")
+        assert sock.recv(1) == b""
+
+    peer(wait_for_close)
+    backend.connect()
+    sock = backend._connection.sock
+    ssl_error = ssl.SSLError("TLS record failed")
+    recv = sock.recv
+
+    def fail_recv(size):
+        if operation == "read" and sock.gettimeout() == 0:
+            return recv(size)
+        raise ssl_error
+
+    def fail_send(_data):
+        raise ssl_error
+
+    def fail_dial(*_args, **_kwargs):
+        pytest.fail("The backend redialed after a TLS error")
+
+    if operation == "write":
+        monkeypatch.setattr(sock, "sendall", fail_send)
+    else:
+        monkeypatch.setattr(sock, "recv", fail_recv)
+    monkeypatch.setattr(socket, "create_connection", fail_dial)
+    with pytest.raises(OperationalError, match=f"TCP TLS {operation} failed") as error:
+        _query(backend, retryable=True, retries=1)
+    assert error.value.__cause__ is ssl_error
+
+
+@pytest.mark.parametrize("operation", ["write-eof", "handshake-eof", "probe-error"])
+def test_tcp_tls_redials_after_disconnect(scripted_tls, monkeypatch, operation):
+    backend, peer = scripted_tls
+
+    if operation == "handshake-eof":
+
+        def disconnect(sock, _context):
+            hello = _read_exact(sock, 5)
+            assert hello.startswith(b"\x16")
+            _read_exact(sock, int.from_bytes(hello[3:], "big"))
+            sock.shutdown(socket.SHUT_WR)
+
+        peer(disconnect, wrap=False)
+    else:
+
+        def wait_for_close(sock, _engine):
+            assert sock.recv(1) == b""
+
+        peer(wait_for_close)
+        backend.connect()
+        sock = backend._connection.sock
+
+        def fail_io(_arg):
+            if operation == "write-eof":
+                raise ssl.SSLEOFError("Peer disconnected during write")
+            raise ssl.SSLError("Probe received an invalid TLS record")
+
+        monkeypatch.setattr(sock, "sendall" if operation == "write-eof" else "recv", fail_io)
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+
+    dial = socket.create_connection
+    dials = 0
+    expected_dials = 2 if operation == "handshake-eof" else 1
+
+    def create_connection(*args, **kwargs):
+        nonlocal dials
+        dials += 1
+        if dials == expected_dials:
+            peer(respond)
+        return dial(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    assert _query(backend, retryable=operation != "probe-error", retries=1).columns == []
+    assert dials == expected_dials
+
+
+def test_tcp_tls_close_preserves_state_for_blocked_reader(scripted_tls, monkeypatch):
+    backend, peer = scripted_tls
+    backend._io_timeout = 10
+    requested = Event()
+    reading = Event()
+
+    def recv_with_tls_state(size):
+        blocked_read = client_sock.gettimeout() != 0
+        if blocked_read:
+            reading.set()
+        try:
+            return recv(size)
+        finally:
+            if blocked_read:
+                assert client_sock._sslobj is not None
+
+    def stall(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        requested.set()
+        assert sock.recv(1) == b""
+
+    peer(stall)
+    backend.connect()
+    client_sock = backend._connection.sock
+    recv = client_sock.recv
+    monkeypatch.setattr(client_sock, "recv", recv_with_tls_state)
+    with ThreadPoolExecutor() as threads:
+        query = threads.submit(_query, backend)
+        try:
+            assert requested.wait(4)
+            assert reading.wait(4)
+        finally:
+            backend.close()
+        with pytest.raises(OperationalError) as error:
+            query.result(timeout=5)
+        assert not isinstance(error.value.__cause__, TimeoutError)
 
 
 def test_client_settings_run_once_per_connection(scripted):
