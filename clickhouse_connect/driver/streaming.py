@@ -724,8 +724,9 @@ class ReadAheadSource(Closable):
     consumer thread.
     """
 
-    def __init__(self, source: ByteSource, maxsize: int = 16):
+    def __init__(self, source: ByteSource, maxsize: int = 16, *, close_source_first: bool = False):
         self.source: ByteSource | None = source
+        self._close_source_first = close_source_first
         self.exception_tag: str | None = getattr(source, "exception_tag", None)
         self.queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=maxsize)
         self._stop_event = threading.Event()
@@ -766,7 +767,18 @@ class ReadAheadSource(Closable):
             source = self.source
             if source is None:
                 raise RuntimeError("ReadAheadSource is closed")
-            self._gen_cache = _read_ahead_stream(weakref.ref(self), source, self.queue, self._stop_event)
+            chunks = _read_ahead_stream(weakref.ref(self), source, self.queue, self._stop_event)
+            if self._close_source_first:
+                stop_event = self._stop_event
+
+                def interruptible_chunks() -> Iterator[bytes]:
+                    yield from chunks
+                    if stop_event.is_set():
+                        raise OperationalError("The stream was closed")
+
+                self._gen_cache = interruptible_chunks()
+            else:
+                self._gen_cache = chunks
         return self._gen_cache
 
     def _drain(self):
@@ -783,6 +795,10 @@ class ReadAheadSource(Closable):
         self._stop_event.set()
         with self._release_lock:
             thread = self._thread
+        if self._close_source_first:
+            source = self._take_source()
+            if source is not None:
+                source.close()
         # A finalizer on the producer thread may run inside Queue.put while it holds the queue mutex.
         on_producer = thread is threading.current_thread()
         if thread is not None and not on_producer and thread.is_alive():

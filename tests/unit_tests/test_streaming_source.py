@@ -12,6 +12,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from textwrap import dedent
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -26,7 +27,7 @@ from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL
 from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
 from clickhouse_connect.driver.common import StreamContext
 from clickhouse_connect.driver.compression import _lz4_frame, _zstd_compress
-from clickhouse_connect.driver.exceptions import NotSupportedError, OperationalError, StreamFailureError
+from clickhouse_connect.driver.exceptions import NotSupportedError, OperationalError, StreamClosedError, StreamFailureError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.streaming import (
@@ -1170,6 +1171,25 @@ class AsyncCloseReadBlockedSource:
         self.sync_close_finished = True
 
 
+def test_interruptible_stream_context_close_raises_on_blocked_next():
+    started, closed = threading.Event(), threading.Event()
+
+    def blocks():
+        started.set()
+        assert closed.wait(5)
+        yield from ()
+
+    source = SimpleNamespace(_interrupt_on_close=True, close=closed.set)
+    stream = StreamContext(source, blocks())
+    with ThreadPoolExecutor() as threads:
+        with stream:
+            blocked = threads.submit(next, stream)
+            assert started.wait(5)
+        with pytest.raises(StreamClosedError) as error:
+            blocked.result(timeout=5)
+    assert type(error.value) is StreamClosedError
+
+
 def test_read_ahead_chunk_order():
     src = MockByteSource([b"a", b"b", b"c"])
     read_source = ReadAheadSource(src)
@@ -1279,6 +1299,27 @@ def test_read_ahead_close_during_block_terminates_thread():
     read_source.close()
     assert src.closed is True
     assert read_source._thread.is_alive() is False
+
+
+def test_read_ahead_closes_interruptible_source_before_join(monkeypatch):
+    source = ReadBlockedByteSource()
+    read_source = ReadAheadSource(source, close_source_first=True)
+    try:
+        assert next(read_source.gen) == b"early_1"
+        assert next(read_source.gen) == b"early_2"
+        assert source.read_started.wait(5)
+        join = read_source._thread.join
+
+        def check_join(*args, **kwargs):
+            assert source.closed
+            return join(*args, **kwargs)
+
+        monkeypatch.setattr(read_source._thread, "join", check_join)
+        read_source.close()
+        assert not read_source._thread.is_alive()
+    finally:
+        source.close()
+        read_source.close()
 
 
 @pytest.mark.parametrize("async_close", [False, True])

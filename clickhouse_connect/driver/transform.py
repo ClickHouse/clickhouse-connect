@@ -11,6 +11,7 @@ from clickhouse_connect.driver.common import ShowClickHouseErrors, write_leb128
 from clickhouse_connect.driver.compression import get_compressor
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
+    NotSupportedError,
     OperationalError,
     StreamCompleteException,
     StreamFailureError,
@@ -53,6 +54,7 @@ class NativeTransform:
         preserve_object_rows = False
         renamer = context.column_renamer
         show_clickhouse_errors = context.show_clickhouse_errors
+        custom_serialization_flag = context.protocol_revision >= 54454
 
         def stream_failure(error_msg: str) -> StreamFailureError:
             name = error_name_from_body(error_msg) if show_clickhouse_errors else None
@@ -93,6 +95,8 @@ class NativeTransform:
                 for col_num in range(num_cols):
                     orig_name = source.read_leb128_str()
                     type_name = source.read_leb128_str()
+                    if custom_serialization_flag and source.read_byte():
+                        raise NotSupportedError(f"Native custom serialization is not supported for column {orig_name!r}")
                     if block_num == 0:
                         disp_name = renamer(orig_name) if renamer is not None else orig_name
                         names.append(disp_name)
@@ -124,7 +128,7 @@ class NativeTransform:
                 # ClientPayloadError from aiohttp. ClickHouse may have written the real error into the
                 # response body before the connection dropped, so prefer that over the transport error.
                 # Without an error marker the buffered bytes are ordinary result data, not an error message.
-                if isinstance(ex, OperationalError) or ex.__class__.__name__ == "ClientPayloadError":
+                if not context.protocol_revision and (isinstance(ex, OperationalError) or ex.__class__.__name__ == "ClientPayloadError"):
                     error_msg = extract_source_error(require_error_code=True)
                     if error_msg:
                         raise stream_failure(error_msg) from None
