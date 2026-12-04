@@ -34,6 +34,7 @@ from clickhouse_connect.cc_sqlalchemy.inspector import (
     _INTERNAL_QUERY_SENTINEL,
     ChInspector,
     _database_name,
+    _literal_text,
     _NoSuchTableError,
     get_clickhouse_function_definition,
     get_clickhouse_function_names,
@@ -503,7 +504,7 @@ class ClickHouseDialect(DefaultDialect):
     def has_database(connection, db_name):
         # EXISTS DATABASE consults DatabaseCatalog directly, so it sees DataLakeCatalog
         # and other remote databases that system.databases omitted by default before server 26.5.
-        result = connection.execute(with_internal_query_formats(text(f"EXISTS DATABASE {quote_identifier(db_name)}")))
+        result = connection.execute(with_internal_query_formats(_literal_text(f"EXISTS DATABASE {quote_identifier(db_name)}")))
         row = result.fetchone()
         return row[0] == 1
 
@@ -511,7 +512,7 @@ class ClickHouseDialect(DefaultDialect):
         cmd = "SHOW TABLES"
         if schema:
             cmd += " FROM " + quote_identifier(schema)
-        return [row.name for row in connection.execute(with_internal_query_formats(text(cmd)))]
+        return [row.name for row in connection.execute(with_internal_query_formats(_literal_text(cmd)))]
 
     def get_columns(self, connection, table_name, schema=None, **kw):
         try:
@@ -587,7 +588,7 @@ class ClickHouseDialect(DefaultDialect):
         return []
 
     def has_table(self, connection, table_name, schema=None, **_kw):
-        result = connection.execute(with_internal_query_formats(text(f"EXISTS TABLE {full_table(table_name, schema)}")))
+        result = connection.execute(with_internal_query_formats(_literal_text(f"EXISTS TABLE {full_table(table_name, schema)}")))
         row = result.fetchone()
         return row[0] == 1
 
