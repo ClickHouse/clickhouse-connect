@@ -269,7 +269,10 @@ def test_stream_failure_sync(test_client):
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_async_slow_consumer(test_native_async_client, monkeypatch):
+async def test_stream_failure_async_slow_consumer(test_native_async_client, test_config, monkeypatch):
+    if test_config.cloud:
+        # aiohttp drops the chunked body tail its paused parser holds when a TLS connection closes.
+        pytest.skip("aiohttp can drop the server error block at close over TLS")
     # Small reads leave the end of the response in aiohttp's buffer.
     monkeypatch.setattr(StreamingResponseSource, "READ_BUFFER_SIZE", 4096)
     query = """
