@@ -16,17 +16,18 @@ from clickhouse_connect.driver.streaming import StreamingResponseSource
 
 @pytest.mark.parametrize("client_mode", ["async"], indirect=True)
 @pytest.mark.parametrize(
-    "method, codec",
+    "method, codec, cycle",
     [
-        ("query", "python"),
-        ("raw_stream", "python"),
-        ("query_arrow_stream", "python"),
-        ("query_rows_stream", "python"),
-        ("query_np_stream", "python"),
-        ("query_rows_stream", "rust"),
+        ("query", "python", False),
+        ("raw_stream", "python", False),
+        ("query_arrow_stream", "python", False),
+        ("query_rows_stream", "python", False),
+        ("query_np_stream", "python", False),
+        ("query_rows_stream", "rust", False),
+        pytest.param("raw_stream", "python", True, id="raw_stream-python-cycle"),
     ],
 )
-def test_close_after_abandoning_stream(client_factory, call, monkeypatch, method, codec):
+def test_close_after_abandoning_stream(client_factory, call, monkeypatch, method, codec, cycle):
     arrow = method == "query_arrow_stream"
     native = method not in ("raw_stream", "query_arrow_stream")
     if codec == "rust":
@@ -76,6 +77,10 @@ def test_close_after_abandoning_stream(client_factory, call, monkeypatch, method
                     patch.setattr(_asyncbackendclient, "RespBuffCls", ResponseBuffer)
                 stream = await asyncio.wait_for(open_stream(query, **kwargs), timeout)
             producers = (asyncio.all_tasks() - before).union(jobs)
+            if cycle:
+                holder = [stream]
+                holder.append(holder)
+                del holder
             del stream
             await asyncio.wait_for(client.close(), timeout)
             if producers:

@@ -14,7 +14,6 @@ import inspect
 import io
 import json
 import logging
-import sysconfig
 import threading
 import time
 import uuid
@@ -63,7 +62,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _REMOTE_CLOSE_ERRORS = (ConnectionResetError, BrokenPipeError)
-_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 _CONNECTION_TIMEOUT_ERROR: type[aiohttp.ServerTimeoutError] | None = getattr(aiohttp, "ConnectionTimeoutError", None)
 _SESSION_UNAVAILABLE_ERROR = (
     "Client session is unavailable. Call 'await client._initialize()' before making requests or to reopen a closed client."
@@ -885,9 +883,13 @@ class HttpAsyncBackend:
 
     async def close(self) -> None:
         lease = self.session_lease
-        if _FREE_THREADED and (self._retired_session_tasks or (lease is not None and lease._inflight)):
-            # Free-threaded builds defer freeing objects dropped off their owner thread until a GC.
-            await asyncio.sleep(0)
+        if self._retired_session_tasks or (lease is not None and lease._inflight):
+            # Finalize streams dropped in reference cycles or, on free-threaded builds, off their owner thread.
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                self.force_close()
+                raise
             gc.collect()
         async with self.session_lock:
             old_lease = self.session_lease
