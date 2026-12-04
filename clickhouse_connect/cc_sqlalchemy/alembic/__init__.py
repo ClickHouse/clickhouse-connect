@@ -1,10 +1,17 @@
-from clickhouse_connect.cc_sqlalchemy.alembic import compare, indexes, operations, projections  # noqa: F401
+from clickhouse_connect.cc_sqlalchemy.alembic import compare, entities, indexes, operations, projections  # noqa: F401
 from clickhouse_connect.cc_sqlalchemy.alembic.adapter import (
     clickhouse_writer,
     include_object,
     patch_alembic_version,
 )
 from clickhouse_connect.cc_sqlalchemy.alembic.compare import COMPARE_TABLE_OPTIONS_OPT, TableOptionDrift, UnsupportedTableChangeError
+from clickhouse_connect.cc_sqlalchemy.alembic.entities import (
+    COMPARE_ENTITIES_OPT,
+    DROP_UNDECLARED_FUNCTIONS_OPT,
+    DROP_UNDECLARED_VIEWS_OPT,
+    ENTITY_SCRATCH_VIEWS_OPT,
+    EntityComparisonError,
+)
 from clickhouse_connect.cc_sqlalchemy.alembic.impl import ClickHouseImpl
 from clickhouse_connect.cc_sqlalchemy.alembic.indexes import COMPARE_INDEXES_OPT, IndexComparisonError
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
@@ -42,6 +49,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.utils import (
     make_include_object,
     prevent_empty_migrations,
 )
+from clickhouse_connect.cc_sqlalchemy.ddl.entity import ClickHouseEntity, ClickHouseFunction, ClickHouseView, register_entities
 
 __all__ = [
     "AddClickHouseIndexOp",
@@ -71,6 +79,11 @@ __all__ = [
     "COMPARE_TABLE_OPTIONS_OPT",
     "COMPARE_INDEXES_OPT",
     "COMPARE_PROJECTIONS_OPT",
+    "COMPARE_ENTITIES_OPT",
+    "DROP_UNDECLARED_FUNCTIONS_OPT",
+    "DROP_UNDECLARED_VIEWS_OPT",
+    "ENTITY_SCRATCH_VIEWS_OPT",
+    "EntityComparisonError",
     "ProjectionComparisonError",
     "IndexComparisonError",
     "patch_alembic_version",
@@ -83,6 +96,10 @@ __all__ = [
     "ClickHouseIndex",
     "ClickHouseProjection",
     "ClickHouseRefresh",
+    "ClickHouseEntity",
+    "ClickHouseFunction",
+    "ClickHouseView",
+    "register_entities",
     "TableOptionDrift",
     "UnsupportedTableChangeError",
 ]
