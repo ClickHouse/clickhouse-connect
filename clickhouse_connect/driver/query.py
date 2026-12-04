@@ -157,6 +157,7 @@ class QueryContext(BaseQueryContext):
         self.column_tz: str | tzinfo | None = None
         self.response_tz: tzinfo | None = None
         self.block_info = False
+        self.protocol_revision = 0
         # Marks driver-internal metadata queries, which always decode with the Python codec
         self.internal = False
         self.as_pandas = as_pandas
@@ -339,6 +340,8 @@ class QueryResult(Closable):
     """
     Wrapper class for query return values and metadata
     """
+
+    _interrupt_on_close = False
 
     def __init__(
         self,

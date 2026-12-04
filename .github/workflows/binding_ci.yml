@@ -16,7 +16,9 @@ on:
       - 'tests/helpers.py'
       - 'tests/integration_tests/conftest.py'
       - 'tests/integration_tests/test_rust_codec*.py'
+      - 'tests/integration_tests/test_tcp.py'
       - 'tests/unit_tests/test_driver/test_rust*.py'
+      - 'tests/unit_tests/test_driver/test_tcp*.py'
       - 'clickhouse_connect/cc_sqlalchemy/**'
       - 'clickhouse_connect/dbapi/**'
       - 'tests/integration_tests/test_sqlalchemy/**'
@@ -45,7 +47,9 @@ on:
       - 'tests/helpers.py'
       - 'tests/integration_tests/conftest.py'
       - 'tests/integration_tests/test_rust_codec*.py'
+      - 'tests/integration_tests/test_tcp.py'
       - 'tests/unit_tests/test_driver/test_rust*.py'
+      - 'tests/unit_tests/test_driver/test_tcp*.py'
       - 'clickhouse_connect/cc_sqlalchemy/**'
       - 'clickhouse_connect/dbapi/**'
       - 'tests/integration_tests/test_sqlalchemy/**'
@@ -128,7 +132,7 @@ jobs:
           maturin build --release --locked -m rust/ch-core-py/Cargo.toml -o core-wheelhouse
           pip install core-wheelhouse/*.whl
       - name: Extension smoke check
-        run: python -c "import _ch_core; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
+        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
       - name: Run binding tests
         run: pytest rust/ch-core-py/tests -n 4
       - name: Run unit tests
@@ -191,11 +195,15 @@ jobs:
       - name: Install the clickhouse-connect-core wheel
         run: pip install core-wheelhouse/*.whl
       - name: Extension smoke check
-        run: python -c "import _ch_core; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
+        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
       - name: Run rust codec integration tests
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
         run: pytest tests/integration_tests/test_rust_codec*.py -n 4
+      - name: Run TCP integration tests
+        env:
+          CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
+        run: pytest tests/integration_tests/test_tcp.py
       - name: Stop ClickHouse
         if: ${{ always() && hashFiles('docker-compose.yml') != '' }}
         env:
@@ -304,7 +312,7 @@ jobs:
         run: |
           python .github/scripts/qualify_core_wheel.py \
             --core-wheels core-wheelhouse --driver-wheel driver-wheelhouse/*-py3-none-any.whl \
-            --output "$RUNNER_TEMP/core-qualification" --allow-source-lz4
+            --output "$RUNNER_TEMP/core-qualification" --allow-source-lz4 --unreleased-tcp
       - name: Upload qualification records
         if: always()
         uses: actions/upload-artifact@v7

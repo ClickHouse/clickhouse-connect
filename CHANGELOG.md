@@ -13,6 +13,14 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 - With `compress="lz4"`, server error messages were cut short on the sync and async clients, so the exception `name` could be `None` and the end of the message was lost. Async `raw_query` and `command` with `transport_settings={"Accept-Encoding": "lz4"}` also returned a truncated body with no error. Both now return the full body. Closes [#1251](https://github.com/ClickHouse/clickhouse-connect/issues/1251).
 - Client-side and server-side query parameters now bind `pathlib` paths as escaped strings. Previously, client-side binding inserted the path text directly into SQL. Server-side binding sent the path text unescaped, so the server read backslash sequences such as `\t` and `\a` as tab and bell characters. If a query uses `'%s'` for a path, remove the quotes and use `%s`. Closes [#1185](https://github.com/ClickHouse/clickhouse-connect/issues/1185).
 
+### Improvements
+
+- Added an experimental native TCP interface for the synchronous client. Select it with `get_client(interface="tcp")` or a `tcp://` DSN. The default port is 9000. It needs `clickhouse-connect-core` 0.3.0 or later, installed with `pip install clickhouse-connect[tcp]`, and uses the Rust codec unless `native_codec="python"` is set. It supports queries, streaming, NumPy and Pandas results, `command`, `ping`, settings, and query parameters. TLS, the async client, token authentication, the insert methods, raw and Arrow methods, and external data raise `NotSupportedError` for now. The `compress` argument is ignored, so TCP traffic is not compressed. Client settings are sent with `SET` on each new connection, and a reconnect runs the last `USE` again but loses `SET` state and temporary tables. Defaults such as compression, `command` rendering, error naming, and reconnect behavior may change while the interface is experimental. See [Native TCP interface](docs/driver-api.mdx#native-tcp-interface).
+
+### Compatibility
+
+- The `rust` extra now allows `clickhouse-connect-core` 0.3. The new `tcp` extra requires `clickhouse-connect-core>=0.3.0,<0.4`.
+
 ## 1.14.0, 2026-12-01
 
 ### Bug Fixes

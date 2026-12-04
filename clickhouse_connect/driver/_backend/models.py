@@ -39,6 +39,7 @@ class ClientConfig:
     query_retries: int = 2
     settings: Mapping[str, Any] = field(default_factory=dict)
     timezone_policy: TzSource = "auto"
+    probe_http_protocol: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "settings", _freeze_mapping(self.settings))
