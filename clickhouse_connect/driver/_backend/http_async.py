@@ -9,10 +9,12 @@ the AsyncClient facade, which must mutate them in place rather than rebinding.
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import io
 import json
 import logging
+import sysconfig
 import threading
 import time
 import uuid
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _REMOTE_CLOSE_ERRORS = (ConnectionResetError, BrokenPipeError)
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 _CONNECTION_TIMEOUT_ERROR: type[aiohttp.ServerTimeoutError] | None = getattr(aiohttp, "ConnectionTimeoutError", None)
 _SESSION_UNAVAILABLE_ERROR = (
     "Client session is unavailable. Call 'await client._initialize()' before making requests or to reopen a closed client."
@@ -881,6 +884,11 @@ class HttpAsyncBackend:
             lease.release()
 
     async def close(self) -> None:
+        lease = self.session_lease
+        if _FREE_THREADED and (self._retired_session_tasks or (lease is not None and lease._inflight)):
+            # Free-threaded builds defer freeing objects dropped off their owner thread until a GC.
+            await asyncio.sleep(0)
+            gc.collect()
         async with self.session_lock:
             old_lease = self.session_lease
             self.session_lease = None

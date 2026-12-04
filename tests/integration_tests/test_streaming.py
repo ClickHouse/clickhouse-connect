@@ -5,10 +5,90 @@ from itertools import islice
 import pytest
 
 from clickhouse_connect import common
+from clickhouse_connect.driver import _asyncbackendclient
+from clickhouse_connect.driver.asyncqueue import AsyncSyncQueue
+from clickhouse_connect.driver.buffer import ResponseBuffer
 from clickhouse_connect.driver.compression import _lz4_frame
 from clickhouse_connect.driver.exceptions import ProgrammingError, StreamClosedError, StreamFailureError
 from clickhouse_connect.driver.httputil import ResponseSource
 from clickhouse_connect.driver.streaming import StreamingResponseSource
+
+
+@pytest.mark.parametrize("client_mode", ["async"], indirect=True)
+@pytest.mark.parametrize(
+    "method, codec",
+    [
+        ("query", "python"),
+        ("raw_stream", "python"),
+        ("query_arrow_stream", "python"),
+        ("query_rows_stream", "python"),
+        ("query_np_stream", "python"),
+        ("query_rows_stream", "rust"),
+    ],
+)
+def test_close_after_abandoning_stream(client_factory, call, monkeypatch, method, codec):
+    arrow = method == "query_arrow_stream"
+    native = method not in ("raw_stream", "query_arrow_stream")
+    if codec == "rust":
+        pytest.importorskip("_ch_core")
+    if arrow:
+        pytest.importorskip("pyarrow")
+    if method == "query_np_stream":
+        pytest.importorskip("numpy")
+
+    timeout = 30
+    # Compression can let the full response fit in the read buffers.
+    client = client_factory(compress=False, native_codec=codec, send_receive_timeout=2 * timeout)
+    open_stream = getattr(client, method)
+    # Keep the response larger than the read buffers.
+    query = "SELECT number, materialize(repeat('x', 64)) AS text FROM numbers(500000)"
+    kwargs = {"settings": {"max_block_size": 4096, "max_threads": 1}}
+    if method == "raw_stream":
+        kwargs["fmt"] = "TabSeparated"
+    elif method == "query":
+        kwargs["context"] = client.create_query_context(query, streaming=True)
+
+    async def abandon_and_close():
+        queues = []
+        jobs = []
+        producers = set()
+        original_init = AsyncSyncQueue.__init__
+        loop = asyncio.get_running_loop()
+        original_submit = loop.run_in_executor
+
+        def record_queue(queue, *args, **kwargs):
+            original_init(queue, *args, **kwargs)
+            queues.append(queue)
+
+        def record_job(*args):
+            job = original_submit(*args)
+            jobs.append(job)
+            return job
+
+        before = asyncio.all_tasks()
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSyncQueue, "__init__", record_queue)
+                if arrow:
+                    patch.setattr(loop, "run_in_executor", record_job)
+                elif native and codec == "python":
+                    # The C buffer already closes its source on deallocation.
+                    patch.setattr(_asyncbackendclient, "RespBuffCls", ResponseBuffer)
+                stream = await asyncio.wait_for(open_stream(query, **kwargs), timeout)
+            producers = (asyncio.all_tasks() - before).union(jobs)
+            del stream
+            await asyncio.wait_for(client.close(), timeout)
+            if producers:
+                _, pending = await asyncio.wait(producers, timeout=timeout)
+                assert not pending, "Stream producers did not stop"
+        finally:
+            # Wake blocked workers even if close timed out.
+            for queue in queues:
+                queue.shutdown()
+            if producers:
+                await asyncio.wait(producers, timeout=timeout)
+
+    call(abandon_and_close)
 
 
 @pytest.fixture

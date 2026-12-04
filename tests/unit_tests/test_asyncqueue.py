@@ -8,6 +8,26 @@ from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue, E
 from tests.helpers import run_in_new_loop
 
 
+@pytest.mark.asyncio
+async def test_shutdown_when_loop_closes_during_notification(monkeypatch):
+    queue = AsyncSyncQueue()
+    waiter = asyncio.create_task(queue.async_q.get())
+    await asyncio.sleep(0)
+
+    def loop_closed(*args):
+        raise RuntimeError("Event loop is closed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio.get_running_loop(), "call_soon_threadsafe", loop_closed)
+            queue.shutdown()
+        assert not queue._async_getters
+        assert queue.sync_q.get(block=False) is EOF_SENTINEL
+    finally:
+        waiter.cancel()
+        await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), 3)
+
+
 def test_async_put_sync_get():
     """Test async producer putting items, sync consumer getting them."""
     queue = AsyncSyncQueue(maxsize=5)
