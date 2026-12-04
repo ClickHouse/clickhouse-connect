@@ -10,6 +10,7 @@ import clickhouse_connect.driver.ctypes  # noqa: F401 -- side-effect import
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.httpclient import HttpClient
+from clickhouse_connect.driver.httputil import _normalize_tls_options
 
 if TYPE_CHECKING:
     from clickhouse_connect.driver.asyncclient import AsyncClient
@@ -423,6 +424,10 @@ def create_client(
                 ignored.add(name)
         if ignored:
             logger.warning("Ignoring arguments with no TCP meaning: %s", ", ".join(sorted(ignored)))
+        if interface == "tcps" and client_kwargs.get("client_cert") and not username:
+            _, tls_mode = _normalize_tls_options(client_kwargs.get("verify", True), client_kwargs.get("tls_mode"))
+            if tls_mode in (None, "mutual"):
+                raise ProgrammingError("username parameter is required for Mutual TLS authentication")
         if host.startswith("[") and host.endswith("]"):
             host = host[1:-1]
         return TcpClient(

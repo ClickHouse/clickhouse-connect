@@ -7,7 +7,7 @@ import pytest
 
 from clickhouse_connect.driver import create_async_client, create_client
 from clickhouse_connect.driver.buffer import ResponseBuffer
-from clickhouse_connect.driver.exceptions import NotSupportedError
+from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.transform import NativeTransform
 
@@ -106,6 +106,30 @@ def test_tcp_tls_options(monkeypatch, caplog):
     )
     assert client.server_host_name == "server1.clickhouse.test"
     assert not any(message.startswith("Ignoring arguments with no TCP meaning") for message in caplog.messages)
+
+
+@pytest.mark.parametrize(
+    "options,raises",
+    [
+        ({}, True),
+        ({"tls_mode": "mutual"}, True),
+        ({"tls_mode": "proxy"}, False),
+        ({"verify": "proxy"}, False),
+        ({"dsn": "tcps://user_1@localhost"}, False),
+    ],
+)
+def test_tcp_client_cert_requires_username(monkeypatch, options, raises):
+    from clickhouse_connect.driver import _tcpclient
+
+    monkeypatch.setattr(_tcpclient, "_create_ssl_context", lambda *_: ssl.create_default_context())
+    monkeypatch.setattr(_tcpclient, "TcpSyncBackend", lambda **_: SimpleNamespace(connect=lambda: 54460))
+    monkeypatch.setattr(_tcpclient.TcpClient, "_init_common_settings", lambda *_: None)
+    options = {"interface": "tcps", "client_cert": "test-cert", "native_codec": "python", **options}
+    if raises:
+        with pytest.raises(ProgrammingError, match="username parameter is required"):
+            create_client(**options)
+    else:
+        create_client(**options)
 
 
 def test_plain_tcp_warns_about_tls_options(monkeypatch, caplog):
