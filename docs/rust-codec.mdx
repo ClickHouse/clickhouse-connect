@@ -109,6 +109,8 @@ Rust support for Python row and column queries in non-UTC ambient timezones requ
 
 Rust support for NumPy `datetime64` scalars in `DateTime` and `DateTime64` row inserts requires `clickhouse-connect>=1.14.0` and `clickhouse-connect-core>=0.2.4`. Upgrade both packages to enable it. With an older core, these inserts raise an error in `rust` and `rust_strict` mode. The Python codec accepts them with any core.
 
+Rust support for deeper `SimpleAggregateFunction` alias chains requires `clickhouse-connect-core>=0.3.0`. This covers `query_df` and `query_df_stream` for columns such as `SimpleAggregateFunction(f, Nullable(SimpleAggregateFunction(g, SimpleAggregateFunction(h, UInt64))))`, and inserts of `SimpleAggregateFunction(f, Nullable(T))` inside Array, Tuple, Map, and Nested columns. With an older core, these queries raise `NotSupportedError` and these inserts raise `ValueError` in `rust` and `rust_strict` mode. The Python codec handles them with any core.
+
 ## Known behavior differences {#known-behavior-differences}
 
 The Rust codec targets cell for cell parity with the Python codec. The following differences are known.
