@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 import pytest
 
 pytestmark = pytest.mark.local_only
@@ -130,7 +132,7 @@ def test_nested_simple_aggregate_insert(client_factory, call, client_mode, nativ
             pytest.skip("Server does not support Nullable(Point)")
         settings["enable_nullable_tuple_type"] = 1
     client = client_factory(native_codec=native_codec, settings=settings)
-    table = f"nested_saf_{native_codec}_{insert_method}_{client_mode}"
+    table = f"nested_saf_{native_codec}_{insert_method}_{client_mode}_{uuid4().hex}"
     rows = [[index, value] for index, value in enumerate(values)]
     try:
         call(reader.command, f"DROP TABLE IF EXISTS {table}")
