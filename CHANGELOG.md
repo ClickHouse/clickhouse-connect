@@ -5,7 +5,13 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ## UNRELEASED
 
+### New Features
+
+- Alembic can autogenerate ordered create, replace, and drop operations for ordinary ClickHouse views and SQL functions registered with `register_entities`. Registering an ordinary view makes autogenerate drop undeclared views in compared schemas by default. Pass `clickhousedb_drop_undeclared_views=False` to keep them. Comparison is read-only by default, with an opt-in scratch view for SELECT definitions rewritten by the server.
+
 ### Bug Fixes
+
+- SQLAlchemy reflection returns an empty column list for a parameterized view when ClickHouse cannot infer columns without arguments. Previously, the server error could also abort Alembic autogenerate.
 
 - In earlier 1.x releases, an HTTP client with `token_provider` could retry a write automatically after ClickHouse error 516. Both HTTP clients now raise the original write error. If the response omits `X-ClickHouse-Query-Id`, the client refreshes the token for the next request. Check the outcome before retrying the write yourself. A materialized view can raise 516 after an insert has stored rows. Closes [#1239](https://github.com/ClickHouse/clickhouse-connect/issues/1239).
 - The async client now reads the full insert response before it closes it, as the sync client does, so `insert`, `raw_insert` and the other insert methods can return an eligible keep-alive connection to the pool. Before, the async client read only the headers. When the client had not yet received the end of the response, it closed the connection, so later inserts could open new connections and the server could log a socket error. A connection that fails while the async client reads the insert response now raises `OperationalError`, as in the sync client. Before, the insert returned without an error. The async `ping` now also reads its response, so it keeps the connection. Closes [#1254](https://github.com/ClickHouse/clickhouse-connect/issues/1254).
