@@ -36,6 +36,7 @@ from clickhouse_connect.driver._backendclient import SyncBackendClient
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, coerce_show_clickhouse_errors, format_uri_host
 from clickhouse_connect.driver.exceptions import NotSupportedError
+from clickhouse_connect.driver.httputil import _create_ssl_context, _normalize_tls_options
 from clickhouse_connect.driver.query import QueryContext, QueryResult, TzMode, TzSource
 from clickhouse_connect.driver.rustcodec import NativeCodec, _make_native_transform
 from clickhouse_connect.driver.summary import QuerySummary
@@ -70,12 +71,23 @@ class TcpClient(SyncBackendClient):
         query_retries: int = 2,
         client_name: str | None = None,
         quota_key: str = "",
+        secure: bool = False,
+        verify: bool | str = True,
+        ca_cert: str | None = None,
+        client_cert: str | None = None,
+        client_cert_key: str | None = None,
+        server_host_name: str | None = None,
+        tls_mode: str | None = None,
         native_codec: NativeCodec | None = None,
         tz_source: TzSource | None = None,
         tz_mode: TzMode | None = None,
         show_clickhouse_errors: bool | str | None = None,
         rename_response_column: str | None = None,
     ) -> None:
+        ssl_context = None
+        if secure:
+            verify, _ = _normalize_tls_options(verify, tls_mode)
+            ssl_context = _create_ssl_context(verify, ca_cert, client_cert, client_cert_key)
         self._backend = TcpSyncBackend(
             host=host,
             port=port,
@@ -85,6 +97,8 @@ class TcpClient(SyncBackendClient):
             send_receive_timeout=send_receive_timeout,
             client_name=client_name,
             quota_key=quota_key,
+            ssl_context=ssl_context,
+            server_host_name=server_host_name,
         )
         self._rename_response_column = rename_response_column
         self._initial_settings = settings
@@ -92,9 +106,9 @@ class TcpClient(SyncBackendClient):
         super().__init__(
             database=database,
             query_limit=query_limit,
-            uri=f"tcp://{format_uri_host(host)}:{port}",
+            uri=f"{'tcps' if secure else 'tcp'}://{format_uri_host(host)}:{port}",
             query_retries=query_retries,
-            server_host_name=None,
+            server_host_name=server_host_name,
             tz_source=tz_source,
             tz_mode=tz_mode,
             show_clickhouse_errors=show_clickhouse_errors,

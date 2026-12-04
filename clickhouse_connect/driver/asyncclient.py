@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import ssl
 import sys
 import uuid
 from base64 import b64encode
@@ -37,7 +36,6 @@ from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_NAMES, _HTTP
 from clickhouse_connect.driver.common import (
     ShowClickHouseErrors,
     StreamContext,
-    coerce_bool,
     coerce_show_clickhouse_errors,
     dict_copy,  # noqa: F401  (compatibility re-export)
     format_uri_host,
@@ -153,9 +151,7 @@ class AsyncClient(AsyncBackendClient):
         self.headers = {}
 
         if interface == "https":
-            if isinstance(verify, str) and verify.lower() == "proxy":
-                verify = True
-                tls_mode = tls_mode or "proxy"
+            verify, tls_mode = httputil._normalize_tls_options(verify, tls_mode)
 
         # The initial token from token_provider is resolved in _initialize()
 
@@ -211,15 +207,7 @@ class AsyncClient(AsyncBackendClient):
 
         ssl_context = None
         if interface == "https":
-            ssl_context = ssl.create_default_context()
-            ssl_verify = verify if isinstance(verify, bool) else coerce_bool(verify)
-            if not ssl_verify:
-                ssl_context.check_hostname = False
-                ssl_context.verify_mode = ssl.CERT_NONE
-            elif ca_cert:
-                ssl_context.load_verify_locations(httputil.resolve_ca_cert(ca_cert))
-            if client_cert:
-                ssl_context.load_cert_chain(client_cert, client_cert_key)
+            ssl_context = httputil._create_ssl_context(verify, ca_cert, client_cert, client_cert_key)
 
         connector_kwargs: dict[str, Any] = {
             "limit": connector_limit,

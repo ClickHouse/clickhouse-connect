@@ -4,6 +4,7 @@ import http.client
 import logging
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ from urllib3.poolmanager import PoolManager, ProxyManager
 from urllib3.response import HTTPResponse
 
 from clickhouse_connect import common
+from clickhouse_connect.driver.common import coerce_bool
 from clickhouse_connect.driver.compression import _lz4_decompressor, _zstd_decompress, _zstd_decompressor, _ZstdError
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 
@@ -67,6 +69,30 @@ def resolve_ca_cert(ca_cert: str | None) -> str | None:
     if ca_cert == "certifi":
         return certifi.where()
     return ca_cert
+
+
+def _normalize_tls_options(verify: bool | str, tls_mode: str | None) -> tuple[bool | str, str | None]:
+    if isinstance(verify, str) and verify.lower() == "proxy":
+        return True, tls_mode or "proxy"
+    return verify, tls_mode
+
+
+def _create_ssl_context(
+    verify: bool | str,
+    ca_cert: str | None,
+    client_cert: str | None,
+    client_cert_key: str | None,
+) -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    ssl_verify = verify if isinstance(verify, bool) else coerce_bool(verify)
+    if not ssl_verify:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    elif ca_cert:
+        context.load_verify_locations(resolve_ca_cert(ca_cert))
+    if client_cert:
+        context.load_cert_chain(client_cert, client_cert_key)
+    return context
 
 
 def _socket_options(
