@@ -216,7 +216,7 @@ def _function_expression(name: str, create_query: str) -> str:
 
 def _format_query(connection: Connection, sql: str) -> str:
     statement = text("SELECT formatQuerySingleLine(:sql)").bindparams(bindparam("sql", type_=String()))
-    value = connection.execute(with_internal_query_formats(statement), {"sql": sql}).scalar_one()
+    value: object = connection.execute(with_internal_query_formats(statement), {"sql": sql}).scalar_one()
     if not isinstance(value, str) or not value:
         raise ValueError("server returned no formatted SQL")
     return value
@@ -267,7 +267,8 @@ def _ast_dump(connection: Connection, select: str, database: str) -> tuple[str, 
     cte_names = _cte_names([(kind, select[start:end]) for kind, start, end in _tokens(select)])
     prefix = f"TableIdentifier {database}."
     lines = []
-    for (line,) in rows:
+    for row in rows:
+        line = str(row[0])
         identifier = line.lstrip()
         if identifier.startswith(prefix):
             name = identifier[len(prefix) :].split(" (alias ", 1)[0]
@@ -536,7 +537,8 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
                 if isinstance(old, ClickHouseFunction):
                     formatted = _format_query(connection, f"CREATE FUNCTION {quote_identifier(name)} AS {new.expression}")
                     if formatted == old_functions[key] or (
-                        _normalize_function_names(_function_expression(name, formatted), _function_names(context)) == old.expression
+                        _normalize_function_names(_function_expression(name, formatted), names := _function_names(context))
+                        == _normalize_function_names(old.expression, names)
                     ):
                         continue
                 function_creates.append(
