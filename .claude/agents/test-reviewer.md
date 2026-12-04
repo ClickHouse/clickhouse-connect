@@ -3,7 +3,7 @@ name: test-reviewer
 description: Use after writing or changing tests, before opening a PR, or to review a branch's tests. Gives read-only findings on coverage gaps, redundant tests, Cloud cost, and CI flakes, with concrete trims and fixes.
 tools: Read, Grep, Glob, Bash
 model: opus
-effort: high
+effort: medium
 ---
 
 Review whether each changed test catches a distinct driver defect at reasonable CI cost. Ask of every test: if we deleted it, what bug would ship? If there is no clear answer, or another test already catches that bug, recommend removing or merging it. Flag missing coverage as well as excess. Do not edit files.
