@@ -1,4 +1,5 @@
 import os
+import socket
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -10,9 +11,11 @@ from pandas.testing import assert_frame_equal
 
 from clickhouse_connect import get_client
 from clickhouse_connect.datatypes.format import set_default_formats
+from clickhouse_connect.driver._backend.tcpinsert import insert_statement, validate_insert_schema
 from clickhouse_connect.driver.common import coerce_bool
 from clickhouse_connect.driver.exceptions import DatabaseError, NotSupportedError, OperationalError, ProgrammingError, StreamFailureError
 from clickhouse_connect.driver.external import ExternalData
+from clickhouse_connect.driver.rustcodec import _make_native_transform
 from clickhouse_connect.driver.summary import QuerySummary
 from tests.helpers import PROJECT_ROOT_DIR
 from tests.integration_tests.conftest import make_client_config
@@ -542,3 +545,51 @@ def test_tcp_arrow_refusal_is_selected_by_method(tcp_factory):
 def test_tcp_command_spelling_limits(tcp_factory, test_client, sql, tcp_value, http_value):
     assert tcp_factory().command(sql) == tcp_value
     assert test_client.command(sql) == http_value
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("codec", ["python", "rust_strict"])
+def test_upload_native_transform_blocks(codec, test_config, test_client, table_context):
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "TCP_API_VERSION", None) != 1:
+        pytest.skip("Requires TCP binding API 1")
+    with socket.create_connection((test_config.host, 9000), timeout=5) as sock:
+        sock.settimeout(30)
+        conn = core.TcpConnection("tcp-insert-codecs", test_config.username, test_config.password, test_config.test_database)
+
+        def receive(expected):
+            while True:
+                data = sock.recv(65536)
+                assert data, f"Socket closed before {expected}"
+                events, error = conn.feed(data)
+                assert error is None, (events, error)
+                for kind, payload in events:
+                    assert kind != "Exception", payload
+                    if kind == expected:
+                        return payload
+                    assert kind != "EndOfStream", f"Insert ended before {expected}"
+
+        sock.sendall(conn.take_output())
+        receive("ServerHello")
+        sock.sendall(conn.take_output())
+        assert conn.revision == 54460
+
+        name = f"tcp_insert_codec_{uuid4().hex}"
+        rows = [(13, "first"), (17, "second"), (79, "third")]
+        with table_context(name, ["id", "label"], ["UInt64", "String"]):
+            context = test_client.create_insert_context(name, data=rows)
+            context.protocol_revision = conn.revision
+            context.block_row_count = 2
+
+            conn.insert(insert_statement(context))
+            sock.sendall(conn.take_output())
+            _, schema = receive("InsertSchema")
+            validate_insert_schema(context, schema)
+            for block in _make_native_transform(codec).build_insert(context):
+                conn.insert_data(block)
+                sock.sendall(conn.take_output())
+            assert context.insert_exception is None
+            conn.finish_insert()
+            sock.sendall(conn.take_output())
+            receive("EndOfStream")
+            assert test_client.query(f"SELECT id, label FROM {name} ORDER BY id").result_rows == rows
