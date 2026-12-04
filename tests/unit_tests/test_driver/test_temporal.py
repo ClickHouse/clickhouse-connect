@@ -1,5 +1,6 @@
 import array
 import unittest
+import warnings
 from datetime import datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -9,8 +10,10 @@ import pandas as pd
 import pytest
 
 from clickhouse_connect.datatypes.base import TypeDef
+from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.datatypes.temporal import DateTime64, Time, Time64
 from clickhouse_connect.driver.exceptions import ProgrammingError
+from clickhouse_connect.driver.query import QueryContext
 
 
 # Helper function used only in these tests
@@ -523,3 +526,18 @@ def test_time64_np_timedelta_out_of_range_raises():
 
 if __name__ == "__main__":
     unittest.main(argv=["first-arg-is-ignored"], exit=False)
+
+
+@pytest.mark.parametrize(("type_name", "wire_dtype"), [("Date", "<u2"), ("Date32", "<i4")])
+def test_nullable_date_pandas_mask_uses_typed_nat(type_name, wire_dtype):
+    source = MagicMock()
+    source.read_bytes.side_effect = [b"\x01\x00", np.array([0, 1], dtype=wire_dtype).tobytes()]
+    ctx = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        result = get_from_name(f"Nullable({type_name})")._read_nullable_column(source, 2, ctx, None)
+
+    assert result.dtype == np.dtype("datetime64[D]")
+    assert np.isnat(result[0])
+    assert result[1] == np.datetime64("1970-01-02", "D")
