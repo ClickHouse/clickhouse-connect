@@ -74,8 +74,9 @@ Record one private line.
 - **HIGH confidence:** a run shows the caller's outcome, or inspection confirms a feature is absent.
 - **MEDIUM confidence:** inspection establishes the affected call, trigger and consequence without a
   local run.
-- **LOW confidence:** the trigger or consequence is still unclear. Leave Priority unset, state what
-  evidence is missing, and reassess when it arrives. Investigate credible reports of serious harm
+- **LOW confidence:** the trigger or consequence is still unclear. Choose the level as for the
+  other confidences: missing evidence lowers the confidence, not the level. State what evidence
+  is missing, and reassess when it arrives. Investigate credible reports of serious harm
   promptly.
 
 Set the org Priority field only on issues with an empty field. Keep the level and reason out of

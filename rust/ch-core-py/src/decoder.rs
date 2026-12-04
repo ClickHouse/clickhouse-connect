@@ -25,6 +25,10 @@ use crate::pyval::resolve_default_timezone;
 /// Truncation (UnexpectedEof) becomes EOFError so callers can tell incomplete
 /// data apart from corruption.
 pub(crate) fn decode_err(e: DecodeError) -> PyErr {
+    decode_err_ref(&e)
+}
+
+pub(crate) fn decode_err_ref(e: &DecodeError) -> PyErr {
     match e {
         DecodeError::UnsupportedType { column, type_name } => PyNotImplementedError::new_err(
             format!("Unsupported ClickHouse type '{type_name}' for column '{column}'"),
@@ -32,6 +36,7 @@ pub(crate) fn decode_err(e: DecodeError) -> PyErr {
         DecodeError::InvalidBlockInfo { field_num } => {
             PyValueError::new_err(format!("Unknown BlockInfo field number {field_num}"))
         }
+        DecodeError::UnsupportedProtocolRevision { .. } => PyValueError::new_err(e.to_string()),
         DecodeError::UnsupportedSerialization {
             column,
             serialization_byte,
@@ -74,9 +79,12 @@ pub(crate) fn decode_err(e: DecodeError) -> PyErr {
     }
 }
 
-pub(crate) fn decode_options(has_block_info: bool) -> DecodeOptions {
+pub(crate) fn decode_options(
+    has_block_info: bool,
+    protocol_revision: Option<u64>,
+) -> DecodeOptions {
     let mut options = DecodeOptions::default();
-    options.protocol_revision = if has_block_info { 1 } else { 0 };
+    options.protocol_revision = protocol_revision.unwrap_or(u64::from(has_block_info));
     options
 }
 
@@ -111,17 +119,18 @@ pub struct BlockDecoder {
 #[pymethods]
 impl BlockDecoder {
     #[new]
-    #[pyo3(signature = (data, has_block_info = false, default_timezone = None))]
+    #[pyo3(signature = (data, has_block_info = false, default_timezone = None, protocol_revision = None))]
     fn new(
         data: &Bound<'_, PyAny>,
         has_block_info: bool,
         default_timezone: Option<String>,
+        protocol_revision: Option<u64>,
     ) -> PyResult<Self> {
         let default_timezone = resolve_default_timezone(data.py(), default_timezone)?;
         Ok(Self {
             data: buffer_to_vec(data)?,
             pos: 0,
-            options: decode_options(has_block_info),
+            options: decode_options(has_block_info, protocol_revision),
             exhausted: false,
             schema: None,
             blocks_seen: 0,
@@ -216,12 +225,13 @@ pub struct PipeDecoder {
 #[pymethods]
 impl PipeDecoder {
     #[new]
-    #[pyo3(signature = (read_fd, has_block_info = false, default_timezone = None))]
+    #[pyo3(signature = (read_fd, has_block_info = false, default_timezone = None, protocol_revision = None))]
     fn new(
         py: Python<'_>,
         read_fd: i32,
         has_block_info: bool,
         default_timezone: Option<String>,
+        protocol_revision: Option<u64>,
     ) -> PyResult<Self> {
         use std::os::fd::BorrowedFd;
         if read_fd < 0 {
@@ -239,7 +249,7 @@ impl PipeDecoder {
         let owned = borrowed.try_clone_to_owned()?;
         Ok(Self {
             reader: std::fs::File::from(owned),
-            decoder: RustStreamDecoder::new(decode_options(has_block_info)),
+            decoder: RustStreamDecoder::new(decode_options(has_block_info, protocol_revision)),
             pending: VecDeque::new(),
             buf: vec![0u8; 1 << 16],
             finished: false,
@@ -321,14 +331,15 @@ pub struct StreamDecoder {
 #[pymethods]
 impl StreamDecoder {
     #[new]
-    #[pyo3(signature = (has_block_info = false, default_timezone = None))]
+    #[pyo3(signature = (has_block_info = false, default_timezone = None, protocol_revision = None))]
     fn new(
         py: Python<'_>,
         has_block_info: bool,
         default_timezone: Option<String>,
+        protocol_revision: Option<u64>,
     ) -> PyResult<Self> {
         let default_timezone = resolve_default_timezone(py, default_timezone)?;
-        let options = decode_options(has_block_info);
+        let options = decode_options(has_block_info, protocol_revision);
         Ok(Self {
             inner: RustStreamDecoder::new(options),
             default_timezone,
