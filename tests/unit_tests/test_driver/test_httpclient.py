@@ -16,10 +16,11 @@ from clickhouse_connect.driver._backend.httpcommon import plan_data_insert_reque
 from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.binding import _query_is_insert, _strip_trailing_semicolons
 from clickhouse_connect.driver.client import Client
-from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.httpclient import HttpClient, ex_header
 from clickhouse_connect.driver.query import QueryContext
+from clickhouse_connect.driver.summary import QuerySummary
 
 
 # Helper function to create mock response
@@ -240,6 +241,40 @@ class _FakeInsertTransform:
 
 
 class TestHttpClientInsert:
+    @pytest.mark.parametrize("outcome", ["stale_error", "serialization_error", "backend_error"])
+    def test_data_insert_clears_serialization_error(self, outcome):
+        context = _MockInsertContext({})
+        serializer_error = DataError("Invalid insert data")
+        backend_error = OperationalError("Service unavailable")
+
+        if outcome == "stale_error":
+            context.insert_exception = serializer_error
+
+        def execute_data_insert(context, runtime, body, retry_body):
+            assert context.insert_exception is None
+            if outcome != "stale_error":
+                context.insert_exception = serializer_error
+            if outcome == "backend_error":
+                raise backend_error
+            return {}
+
+        client = object.__new__(HttpClient)
+        client.database = None
+        client.write_compression = None
+        client._transform = Mock(threaded_insert=False)
+        client._validate_settings = Mock(return_value={})
+        client._backend = Mock()
+        client._backend.execute_data_insert.side_effect = execute_data_insert
+
+        if outcome == "stale_error":
+            assert isinstance(client.data_insert(context), QuerySummary)
+        else:
+            expected_error = backend_error if outcome == "backend_error" else serializer_error
+            with pytest.raises(type(expected_error)) as exc:
+                client.data_insert(context)
+            assert exc.value is expected_error
+        assert context.insert_exception is None
+
     def test_rust_retry_closes_active_source_before_rewind(self):
         context = _MockInsertContext({})
         close_events = []
