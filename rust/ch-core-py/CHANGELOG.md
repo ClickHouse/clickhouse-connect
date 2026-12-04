@@ -13,6 +13,11 @@ Driver integration changes and core version requirements belong in the [driver c
 - Native decoders and `encode_native_block` accept `protocol_revision` for TCP block framing. Existing calls keep their previous framing.
 - Type names with insignificant whitespace, such as `Nothing ` or `Array( Int8 )`, now parse the same way the server parses them. Before, they raised `NotImplementedError`.
 
+### Bug Fixes
+
+- Fixed `pandas.Timestamp` inserts into `DateTime64` columns. Nanoseconds were dropped, and a value in the last half microsecond of a second was stored one second late. For example, `2024-01-02 03:04:05.999999999` was stored as `2024-01-02 03:04:06.999999000`. Row inserts and object columns in `insert_df` were affected.
+- NumPy `datetime64` day scalars can now be inserted into `Date` and `Date32` columns with NumPy 2.1 or later, including inside arrays, tuples and `LowCardinality`. Before, the insert raised `DataError`. The stored values match the Python codec.
+
 ### Compatibility
 
 - Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.0](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.0/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged. JSON values in Dynamic and JSON shared data still reach the driver as raw bytes, so query results do not change.
