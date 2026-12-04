@@ -55,6 +55,7 @@ class InsertContext(BaseQueryContext):
         self.column_types = column_types
         self.column_oriented = False if column_oriented is None else column_oriented
         self.compression = compression
+        self.protocol_revision = 0
         self.server_tz = server_tz
         self.req_block_size = block_size
         self.block_row_count = DEFAULT_BLOCK_BYTES
@@ -134,7 +135,7 @@ class InsertContext(BaseQueryContext):
             row_count = block_end - self.current_row
             if row_count <= 0:
                 return
-            if self.current_block == 0:
+            if self.current_block == 0 and not self.protocol_revision:
                 cols = f" ({', '.join([quote_identifier(x) for x in self.column_names])})"
                 prefix = f"INSERT INTO {self.table}{cols} FORMAT Native\n".encode()
             else:
