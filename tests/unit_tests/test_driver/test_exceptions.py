@@ -148,6 +148,26 @@ class TestBuildHttpError:
         assert exc.name is None
         assert self.URL not in str(exc)
 
+    @pytest.mark.parametrize("rows", ["0,0\n1,0\n", "0\tuser_1\n13\tCode: 60. user_2\n"])
+    @pytest.mark.parametrize("show", [True, "scrub"])
+    def test_drops_rows_before_error_text(self, rows, show):
+        exc = build_http_error(500, "60", rows + UNKNOWN_TABLE_BODY + "\n", show, self.URL, False)
+        expected = UNKNOWN_TABLE_BODY + f" (for url {self.URL})" if show is True else scrub_error_details(UNKNOWN_TABLE_BODY)
+        assert str(exc) == f"Received ClickHouse exception, code: 60, server response: {expected}"
+        assert (exc.code, exc.name) == (60, "UNKNOWN_TABLE")
+
+    @pytest.mark.parametrize(
+        "err_code,body",
+        [
+            (None, "0,0\n" + UNKNOWN_TABLE_BODY),
+            ("79", "0,0\n" + UNKNOWN_TABLE_BODY),
+            ("60", UNKNOWN_TABLE_BODY + "\nCode: 60. DB::Exception: nested error text"),
+        ],
+    )
+    def test_keeps_body_without_leading_rows(self, err_code, body):
+        exc = build_http_error(500, err_code, body, True, self.URL, False)
+        assert f"server response: {body} (for url" in str(exc)
+
     def test_scrub_retried_raises_operational_error(self):
         exc = build_http_error(503, "159", "timeout", "scrub", self.URL, True)
         assert isinstance(exc, OperationalError)

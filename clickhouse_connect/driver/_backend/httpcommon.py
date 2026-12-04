@@ -140,6 +140,12 @@ def build_http_error(
     show_detail = bool(show_clickhouse_errors)
     scrub = show_clickhouse_errors == "scrub"
     code = error_code_from_header(err_code)
+    if code is not None:
+        # A query that fails after the server sent rows has the rows first and the error text last
+        anchor = f"Code: {code}."
+        start = full_body.rfind(f"\n{anchor}")
+        if start != -1 and not full_body.startswith(anchor):
+            full_body = full_body[start + 1 :]
     name = error_name_from_body(full_body) if show_detail else None
     display_body = scrub_error_details(full_body) if scrub else full_body
     body = ""
