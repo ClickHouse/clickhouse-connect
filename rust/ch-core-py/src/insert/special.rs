@@ -300,6 +300,7 @@ pub(super) fn lc_scalar_column<'py, R: RowAccess<'py>>(
         ChType::DateTime { .. } if nullable => TemporalScalarProbe::new(value_type),
         _ => None,
     };
+    let mut date_probe = DateScalarProbe::new(value_type);
 
     if nullable && row_count > 0 {
         dict_values.push(default_scalar(value_type)?);
@@ -340,8 +341,11 @@ pub(super) fn lc_scalar_column<'py, R: RowAccess<'py>>(
         if let Some(nulls) = &mut null_map {
             nulls.push(0);
         }
-        let scalar = match time_hit {
-            Some(TimeProbe::Ticks(ticks)) => temporal_ticks_scalar(value_type, ticks, name, row)?,
+        let scalar = match (time_hit, date_probe.as_mut()) {
+            (Some(TimeProbe::Ticks(ticks)), _) => {
+                temporal_ticks_scalar(value_type, ticks, name, row)?
+            }
+            (_, Some(probe)) => probe.convert_low_cardinality(value_type, &value, name, row)?,
             _ => convert_scalar(py, value_type, &value, name, row)?,
         };
         let key = scalar.key();

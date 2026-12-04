@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import clickhouse_connect.driver.ctypes  # noqa: F401 -- side-effect import
 from clickhouse_connect.driver.client import Client
-from clickhouse_connect.driver.exceptions import ProgrammingError
+from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.httpclient import HttpClient
 
 if TYPE_CHECKING:
@@ -34,6 +34,8 @@ _SYNC_INT_OPTIONS = frozenset(
         "send_receive_timeout",
     }
 )
+_TCP_INT_OPTIONS = frozenset({"query_limit", "query_retries"})
+_TCP_FLOAT_OPTIONS = frozenset({"connect_timeout", "send_receive_timeout"})
 _ASYNC_INT_OPTIONS = frozenset(
     {
         "query_limit",
@@ -65,6 +67,8 @@ def default_port(interface: str, secure: bool) -> int:
     """Get default port for the given interface."""
     if interface.startswith("http"):
         return 8443 if secure else 8123
+    if interface in ("tcp", "tcps"):
+        return 9440 if secure or interface == "tcps" else 9000
     raise ValueError("Unrecognized ClickHouse interface")
 
 
@@ -87,8 +91,12 @@ def _parse_connection_params(
     """Parse and normalize connection parameters including DSN parsing."""
     if database == "__default__":  # legacy sentinel for "not specified"
         database = None
+    if interface and interface.lower() in ("tcp", "tcps"):
+        interface = interface.lower()
     if dsn:
         parsed = urlparse(dsn)
+        if parsed.scheme in ("tcp", "tcps"):
+            interface = interface or parsed.scheme
         username = username or _unquote(parsed.username)
         password = password or _unquote(parsed.password) or ""
         host = host or parsed.hostname
@@ -176,6 +184,12 @@ def _validate_headers(headers: Any | None) -> None:
 
 def _is_chdb_target(interface: str | None, dsn: str | None) -> bool:
     return interface == "chdb" or bool(dsn and dsn.startswith("chdb:"))
+
+
+def _is_tcp_target(interface: str | None, dsn: str | None) -> bool:
+    if interface:
+        return interface.lower() in ("tcp", "tcps")
+    return bool(dsn and dsn.partition(":")[0].lower() in ("tcp", "tcps"))
 
 
 def _create_chdb_client(
@@ -269,7 +283,9 @@ def create_client(
       Should not be set if `access_token` or `username`/`password` are used.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
-    :param interface: Must be http, https, or chdb.  Defaults to http, or to https if port is set to 8443 or 443.
+    :param interface: Must be http, https, chdb, or tcp. Defaults to http, or to https if port is set to 8443 or 443.
+      The experimental tcp value connects over the native TCP protocol on port 9000 by default. It requires
+      clickhouse-connect-core 0.3.0 or later, installed via the tcp extra: pip install "clickhouse-connect[tcp]".
       The experimental chdb value returns a client backed by an embedded in-process chDB engine instead of a
       ClickHouse server. It requires the chdb package and accepts the path and chdb_options keyword arguments,
       while HTTP connection arguments are ignored.
@@ -339,7 +355,8 @@ def create_client(
       seeded by the CLICKHOUSE_CONNECT_NATIVE_CODEC environment variable. Does not affect the Arrow methods
       (query_arrow, query_df_arrow, insert_arrow), raw, JSON, or caller-provided byte streams. The rust codecs
       require the separate clickhouse-connect-core wheel, installed via the rust extra:
-      pip install clickhouse-connect[rust]. Ignored for interface="chdb".
+      pip install clickhouse-connect[rust]. Ignored for interface="chdb". For interface="tcp" the default is 'rust',
+      and the common setting is not used.
     :return: ClickHouse Connect Client instance
     """
     if _is_chdb_target(interface, dsn):
@@ -358,10 +375,51 @@ def create_client(
             if value not in (None, "", False)
         }
         return _create_chdb_client(database, dict(settings or {}), dsn, kwargs, generic_args, ignored_args)
+    explicit_options = set(kwargs)
     host, username, password, port, database, interface = _parse_connection_params(
         host, username, password, port, database, interface, secure, dsn, kwargs
     )
     headers = _pop_headers_arg(headers, kwargs)
+    if interface in ("tcp", "tcps"):
+        tcp_settings = dict(settings or {})
+        settings_options = set(kwargs) - explicit_options
+        if generic_args:
+            kwargs.update(generic_args)
+            settings_options.update(generic_args)
+        dsn_database = kwargs.pop("database", None)
+        database = database or dsn_database
+        tcp_secure = kwargs.pop("secure", False)
+        if interface == "tcps" or port == 9440 or any(str(value).lower() == "true" for value in (secure, tcp_secure)):
+            raise NotSupportedError("TLS is not supported by the TCP interface. Use the HTTPS interface.")
+        if (
+            access_token is not None
+            or token_provider is not None
+            or any(kwargs.pop(name, None) is not None for name in ("access_token", "token_provider"))
+        ):
+            raise NotSupportedError("Token authentication is not supported by the TCP interface. Use the HTTP interface.")
+        from clickhouse_connect.driver._tcpclient import TcpClient
+
+        _coerce_numeric_options(kwargs, _TCP_INT_OPTIONS, _TCP_FLOAT_OPTIONS)
+        client_params = signature(TcpClient).parameters
+        http_params = signature(HttpClient).parameters
+        client_kwargs = {}
+        ignored = {"headers"} if headers is not None else set()
+        for name, value in kwargs.items():
+            if name.startswith("ch_"):
+                tcp_settings[name[3:]] = value
+            elif name in ("compress", "compression"):
+                continue
+            elif name in client_params and name not in ("host", "port", "username", "password", "database", "settings"):
+                client_kwargs[name] = value
+            elif name in settings_options and name not in http_params:
+                tcp_settings[name] = value
+            else:
+                ignored.add(name)
+        if ignored:
+            logger.warning("Ignoring arguments with no TCP meaning: %s", ", ".join(sorted(ignored)))
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        return TcpClient(host, port, username or "default", password or "", database, tcp_settings, **client_kwargs)
     _validate_access_token(access_token, token_provider, username, password)
 
     settings = settings or {}
@@ -513,6 +571,8 @@ async def create_async_client(
     """
     if _is_chdb_target(interface, dsn):
         raise ProgrammingError("The chdb backend does not support the async client. Use get_client instead.")
+    if _is_tcp_target(interface, dsn):
+        raise NotSupportedError("The TCP interface does not support the async client. Use get_client instead.")
 
     try:
         from clickhouse_connect.driver.asyncclient import AsyncClient as _AsyncClient

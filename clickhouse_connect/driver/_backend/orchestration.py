@@ -113,7 +113,7 @@ def init_sequence(config: ClientConfig) -> InitializationSequence:
     server_settings = _setting_definitions(settings_result)
 
     protocol_version = 0
-    if common.get_setting("use_protocol_version"):
+    if config.probe_http_protocol and common.get_setting("use_protocol_version"):
         # The response bytes must be validated because a proxy such as CHProxy
         # can strip the client_protocol_version query parameter.
         # Probe failures leave protocol_version at 0, the pre-existing
