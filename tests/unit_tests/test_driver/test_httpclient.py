@@ -1733,8 +1733,8 @@ class TestInsertArrowTransportSettings:
         client._backend.session = Mock(closed=False, headers={})
         transport = {"X-Test-Header": "1"}
         with (
-            patch("clickhouse_connect.driver.asyncclient.check_arrow"),
-            patch("clickhouse_connect.driver.asyncclient.arrow_buffer", return_value=(["col_1"], b"block")),
+            patch("clickhouse_connect.driver._asyncbackendclient.check_arrow"),
+            patch("clickhouse_connect.driver._asyncbackendclient.arrow_buffer", return_value=(["col_1"], b"block")),
             patch.object(client, "_add_integration_tag"),
             patch.object(client, "raw_insert", new=AsyncMock(return_value=Mock())) as raw_insert,
         ):
@@ -1788,8 +1788,8 @@ class TestInsertArrowTableQuoting:
     async def _async_raw_insert_table(self, table: str, database: str | None = None) -> str:
         client = self._async_client()
         with (
-            patch("clickhouse_connect.driver.asyncclient.check_arrow"),
-            patch("clickhouse_connect.driver.asyncclient.arrow_buffer", return_value=(["col_1"], b"block")),
+            patch("clickhouse_connect.driver._asyncbackendclient.check_arrow"),
+            patch("clickhouse_connect.driver._asyncbackendclient.arrow_buffer", return_value=(["col_1"], b"block")),
             patch.object(client, "_add_integration_tag"),
             patch.object(client, "raw_insert", new=AsyncMock(return_value=Mock())) as raw_insert,
         ):
