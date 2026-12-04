@@ -9,7 +9,7 @@ import pytest
 from clickhouse_connect import common
 from clickhouse_connect.common import _native_codec_env_default
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver import rustcodec, tzutil
+from clickhouse_connect.driver import rustcodec, rustnumpy, tzutil
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
     DataError,
@@ -46,6 +46,7 @@ class _PresentCore:
     __version__ = "0.1.0"
     BINDING_API_VERSION = rustcodec.REQUIRED_BINDING_API_VERSION
     COLUMN_BUFFER_API_VERSION = rustcodec.REQUIRED_COLUMN_BUFFER_API_VERSION
+    LEAF_MATERIALIZER_API_VERSION = rustcodec.LEAF_MATERIALIZER_API_VERSION
 
 
 def eligible_ctx(**kwargs) -> QueryContext:
@@ -1185,3 +1186,89 @@ def test_decode_releases_large_chunk_view_before_next_chunk(monkeypatch):
     assert result.result_rows == [(13,)]
     assert not large_chunk
     assert src.closed is True
+
+
+@pytest.mark.parametrize("capability", [None, 0, 1])
+def test_optional_leaf_materializer_capability(monkeypatch, capability):
+    class PublishedCore:
+        __version__ = "0.2.3"
+        BINDING_API_VERSION = 3
+        COLUMN_BUFFER_API_VERSION = 1
+
+    if capability is not None:
+        PublishedCore.LEAF_MATERIALIZER_API_VERSION = capability
+    monkeypatch.setitem(sys.modules, "_ch_core", PublishedCore)
+    assert resolve_native_codec("rust") == "rust"
+    assert resolve_native_codec("rust_strict") == "rust_strict"
+    assert _rust_query_ineligible_reason(eligible_ctx()) is None
+    reason = _rust_query_ineligible_reason(eligible_ctx(use_numpy=True))
+    assert reason == (None if capability == 1 else "NumPy/pandas leaf materialization capability")
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_missing_leaf_capability_routes_numpy_queries(monkeypatch, strict):
+    monkeypatch.setitem(sys.modules, "_ch_core", object())
+    sentinel = object()
+    monkeypatch.setattr(NativeTransform, "parse_response", staticmethod(lambda *_: sentinel))
+    source = FakeSource([])
+    context = eligible_ctx(use_numpy=True)
+    transform = _RustNativeTransform(strict=strict)
+    if strict:
+        with pytest.raises(NotSupportedError, match="leaf materialization capability") as raised:
+            transform.parse_response(source, context)
+        assert "pip install --upgrade clickhouse-connect-core" in str(raised.value)
+        assert source.closed
+    else:
+        assert transform.parse_response(source, context) is sentinel
+        assert not source.closed
+
+
+@pytest.mark.parametrize("later_block", [False, True])
+@pytest.mark.parametrize("prefix", ["", "Malformed payload: ", "internal error: "])
+def test_numpy_conversion_value_error(monkeypatch, later_block, prefix):
+    batches = [_FakeBatch(["a"], ["Int32"], columns=[[13]]) for _ in range(2)]
+    core = _fake_decoder_core(feed_batches=batches)
+    core.LEAF_MATERIALIZER_API_VERSION = 1
+    monkeypatch.setitem(sys.modules, "_ch_core", core)
+    error = ValueError(f"{prefix}conversion rejected this value")
+    calls = 0
+
+    def convert(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == (2 if later_block else 1):
+            raise error
+        return [[13]]
+
+    monkeypatch.setattr(rustcodec, "_build_converters", lambda *_: [])
+    monkeypatch.setattr(rustcodec, "_convert_block", convert)
+    source = FakeSource([b"chunk"])
+    with pytest.raises(DataError if prefix else ValueError) as raised:
+        result = _RustNativeTransform(strict=True).parse_response(source, eligible_ctx(use_numpy=True))
+        with result.np_stream as stream:
+            list(stream)
+    if prefix:
+        assert raised.value.__cause__ is error
+    else:
+        assert raised.value is error
+    assert source.closed
+
+
+def test_numpy_leaf_materializer_wrong_length(monkeypatch):
+    core = pytest.importorskip("_ch_core")
+    pytest.importorskip("numpy")
+    block = core.encode_native_block(["a"], ["Array(Int32)"], [[[13]]], 1, None)
+    monkeypatch.setattr(rustnumpy, "_make_leaf_materializer", lambda _context: lambda *_args: [])
+    with pytest.raises(DataError, match=r"Malformed payload: leaf_materializer returned the wrong number of values") as raised:
+        _RustNativeTransform(strict=True).parse_response(bytes_source(block), eligible_ctx(use_numpy=True))
+    assert isinstance(raised.value.__cause__, ValueError)
+
+
+def test_numpy_binding_date_out_of_range():
+    core = pytest.importorskip("_ch_core")
+    pytest.importorskip("numpy")
+    block = core.encode_native_block(["d"], ["LowCardinality(Date32)"], [[2_000_000_000]], 1, None)
+    with pytest.raises(DataError) as raised:
+        _RustNativeTransform(strict=True).parse_response(bytes_source(block), eligible_ctx(use_numpy=True))
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert str(raised.value) == str(raised.value.__cause__)
