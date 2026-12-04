@@ -89,6 +89,13 @@ materialization. Intake validates the zone with `zoneinfo.ZoneInfo` and
 canonicalizes UTC equivalents to `None`. `ColBatch.default_timezone` exposes
 the resolved zone name or `None`.
 
+All four entry points also accept `protocol_revision`. An explicit revision
+selects the Native framing and overrides `has_block_info`. When omitted, the
+decoder uses revision 1 for `has_block_info=True` and 0 otherwise.
+`encode_native_block` defaults to revision 0. Pass `protocol_revision=54460`
+to encode a TCP block with BlockInfo and the per-column serialization byte.
+Only revision 0 accepts a SQL prefix.
+
 Schema uniformity across blocks is enforced in the core for every surface.
 A mid-stream schema change raises `ValueError` rather than producing a
 result that would corrupt row materialization. `from_batches` validates
@@ -304,13 +311,89 @@ cell except where documented in `docs/rust-codec.mdx`.
 
 One shared mapping from core errors:
 
-| core error | Python exception |
+| Native codec error | Python exception |
 |---|---|
-| unsupported type, invalid block, schema mismatch, corruption | `ValueError`, named column where known |
+| unsupported type or serialization | `NotImplementedError`, named column where known |
+| invalid block layout or schema mismatch | `ValueError`, named column where known |
 | unexpected EOF | `EOFError`, truncation is distinct and retryable |
 | other IO | `RuntimeError` |
 
 The driver layer translates these into `DataError` for its public surface.
+
+## Native TCP
+
+`TCP_API_VERSION = 1` identifies `_ch_core.TcpConnection`. It wraps the
+`ch-tcp-proto` engine from the same tag as `ch-core-rs`. The caller owns
+the socket. Construction queues a client Hello. Send `take_output()` to
+the peer, call `feed(data)` for each read, and call `finish()` at EOF.
+Both return `(events, error)`. Process the events in order and check the
+exception instance before treating the exchange as successful, even when
+the last event was `EndOfStream`.
+
+```python
+TcpConnection(
+    client_name, user, password="", database="", quota_key="",
+    compression=False, max_block_bytes=1073741824, *,
+    client_version_major=0, client_version_minor=0, os_user="", client_hostname="",
+)
+```
+
+The caller supplies the client version and host identity. The Hello and the
+ClientInfo for each query and insert carry the major and minor versions.
+The engine sends a patch version of zero in ClientInfo. Pass a nonzero
+version, because the server rejects distributed queries from version 0.0.
+Each query and
+insert also carries `os_user` and `client_hostname` in ClientInfo.
+The engine checks these two strings when queuing a request. A value
+longer than 64 KiB in UTF-8 raises `ValueError`. Create a new connection
+to correct a value that exceeds this limit.
+
+`query` and `insert` queue a request. After `InsertSchema`, send Native
+blocks with `insert_data` and the terminator with `finish_insert`. `ping`
+queues a ping. Each command makes its bytes available through `take_output`.
+`settings` and `parameters` accept lists of string pairs in wire order.
+`state` and `reusable` expose engine state. After the handshake, `revision`
+is the effective revision, capped at 54460. `server_hello["revision"]`
+is the server's advertised revision and can be higher. Both `revision` and
+`server_hello` are `None` before the peer sends its Hello.
+Pass `protocol_revision=connection.revision` when decoding block events.
+
+`feed` and `insert_data` borrow immutable Python `bytes` while Rust runs
+with the thread detached. They do not accept mutable buffers.
+Only one caller can use a connection at a time. A concurrent call raises
+`RuntimeError`. Close the socket if `feed`, `finish`, or `take_output`
+raises. A failure while constructing their result poisons the connection.
+It is no longer reusable, and later commands, `feed`, `finish`, and
+`take_output` raise `RuntimeError`.
+
+Each event is a `(kind, payload)` tuple.
+
+| Kind | Payload |
+|---|---|
+| `ServerHello` | Dict with `server_name`, `version_major`, `version_minor`, `revision`, `effective_revision`, `timezone`, `display_name`, `version_patch` |
+| `Data`, `Totals`, `Extremes` | Decompressed Native block as `bytes` |
+| `InsertSchema` | `(block_bytes, [(name, type_name), ...])`, or `(block_bytes, None)` with a returned schema decode error |
+| `Progress` | `(read_rows, read_bytes, total_rows_to_read, written_rows, written_bytes, elapsed_ns)` |
+| `ProfileInfo` | `(rows, blocks, bytes, applied_limit, rows_before_limit, unused_obsolete_field)` |
+| `Exception` | `(code, name, message, stack_trace, has_nested, truncated)` |
+| `Pong`, `EndOfStream` | `None` |
+
+The binding drops `Log`, `ProfileEvents`, and `TableColumns`. A server
+`Exception` carries the class name from the wire. Check the connection state
+for terminal failure. The engine exposes no terminal flag on the exception.
+An `Exception` that is the first packet of a query sent with settings leaves
+the connection failed, so the caller reconnects. The engine has no Cancel
+packet. To stop a query early, close the socket and reconnect.
+
+Commands raise `ValueError` for caller and state errors, including a short
+`insert_data` block. `feed` and `finish` return engine errors with the events.
+`feed` after protocol failure or closure returns `ValueError`. `finish` after
+a failure returns the stored error again, and after closure returns no error.
+A truncated exchange produces `EOFError`. Other wire errors produce
+`RuntimeError`. Output allocation failure produces `MemoryError`.
+Nested Native codec errors keep their type, including `NotImplementedError`
+for unsupported serialization and `ValueError` for invalid layouts or
+unsupported protocol revisions.
 
 ## Streaming pattern
 
@@ -332,11 +415,7 @@ the driver's `rustcodec.py`. The essentials of the protocol:
 
 ## Compression
 
-HTTP `Accept-Encoding` compression lives entirely in the integration layer,
-upstream of the decoder. The core and the binding never see a compressed
-byte. lz4 frames and zstd streams are generic transport formats, not
-ClickHouse knowledge, so they do not belong in the zero-dependency core.
-ClickHouse's own compressed-block framing, used by the TCP protocol and the
-`compress=1` HTTP mode, is protocol knowledge and would belong in the core
-behind a cargo feature if ever needed. clickhouse-connect does not use that
-mode.
+HTTP `Accept-Encoding` compression lives in the integration layer, upstream
+of the Native decoder. For TCP, `ch-tcp-proto` handles ClickHouse
+compressed-block framing. Block events always carry decompressed Native
+bytes.

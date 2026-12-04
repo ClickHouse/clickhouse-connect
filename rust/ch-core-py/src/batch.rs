@@ -67,14 +67,15 @@ impl ColBatch {
 impl ColBatch {
     /// Decode a complete Native payload from bytes, bytearray, or memoryview.
     #[staticmethod]
-    #[pyo3(signature = (data, has_block_info = false, default_timezone = None))]
+    #[pyo3(signature = (data, has_block_info = false, default_timezone = None, protocol_revision = None))]
     fn decode_native(
         data: &Bound<'_, PyAny>,
         has_block_info: bool,
         default_timezone: Option<String>,
+        protocol_revision: Option<u64>,
     ) -> PyResult<Self> {
         let default_timezone = resolve_default_timezone(data.py(), default_timezone)?;
-        let options = decode_options(has_block_info);
+        let options = decode_options(has_block_info, protocol_revision);
         let chunked = if let Ok(bytes) = data.cast::<pyo3::types::PyBytes>() {
             // bytes: decode straight from the borrowed buffer, no copy. The
             // borrow ties the decode to the GIL, so it cannot be released.

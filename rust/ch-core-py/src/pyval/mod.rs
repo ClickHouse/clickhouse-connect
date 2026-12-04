@@ -41,6 +41,7 @@ use fixed::{
     bfloat16_to_f32, column_validity, fill_aggregate_states, fill_dictionary, fill_fixed_width,
 };
 use json::{fill_json, json_value_owned_ptr, JsonPathCache};
+pub(crate) use ptr::bytes_owned_ptr;
 use ptr::*;
 use qbit::{fill_qbit, qbit_value_owned_ptr};
 use scalar::{

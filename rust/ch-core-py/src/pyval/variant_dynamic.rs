@@ -231,10 +231,10 @@ pub(super) unsafe fn dynamic_value_owned_ptr<'py>(
 /// Materialize one SharedVariant cell (binary type descriptor + one
 /// `serializeBinary` value) as a typed Python object: decode the value to a
 /// one-row Column and route it through the same conversion machinery as a
-/// typed column. AggregateFunction cells (opaque state payloads) and cells
-/// whose descriptor does not parse or whose value encoding is unsupported
-/// stay raw Python bytes. A cell whose descriptor parsed but whose payload
-/// fails to decode is a ValueError.
+/// typed column. AggregateFunction cells (opaque state payloads), cells with
+/// JSON at any depth, and cells whose descriptor does not parse or whose value
+/// encoding is unsupported stay raw Python bytes. A cell whose descriptor
+/// parsed but whose payload fails to decode is a ValueError.
 ///
 /// # Safety
 ///
@@ -259,7 +259,7 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
     let Ok((ch_type, consumed)) = read_binary_type_prefix(cell) else {
         return bytes_owned_ptr(py, cell);
     };
-    if matches!(ch_type, ChType::AggregateFunction { .. }) {
+    if matches!(ch_type, ChType::AggregateFunction { .. }) || contains_json(&ch_type) {
         return bytes_owned_ptr(py, cell);
     }
     let payload = &cell[consumed..];
@@ -272,7 +272,7 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
         return fast;
     }
     // Decode before preparing a context, so a bytes-fallback descriptor
-    // (Variant, Dynamic, JSON, ...) never runs the Python ctx machinery,
+    // (Variant, Dynamic, ...) never runs the Python ctx machinery,
     // which can raise (for one, a nested unknown timezone).
     let column = match decode_binary_value(&ch_type, payload) {
         Ok(column) => column,
@@ -289,10 +289,26 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
     }
 }
 
+/// Whether a shared-cell type has JSON at any depth. Those cells stay raw
+/// bytes, which the driver decodes with its own query context.
+fn contains_json(ch_type: &ChType) -> bool {
+    match ch_type {
+        ChType::Json { .. } => true,
+        ChType::Nullable(inner) | ChType::LowCardinality(inner) | ChType::Array(inner) => {
+            contains_json(inner)
+        }
+        ChType::Map(key, value) => contains_json(key) || contains_json(value),
+        ChType::Tuple(elements) => elements.iter().any(|(_, ty)| contains_json(ty)),
+        ChType::Nested(fields) => fields.iter().any(|(_, ty)| contains_json(ty)),
+        ChType::Variant(types) => types.iter().any(contains_json),
+        ChType::SimpleAggregateFunction { inner, .. } => contains_json(inner),
+        _ => false,
+    }
+}
+
 /// Materialize the single value after a cache-hit cell's `consumed`-byte
-/// descriptor. Cached descriptors already passed the AggregateFunction gate;
-/// an Unsupported payload (an `Array(Nothing)` value, say) still falls back
-/// to bytes.
+/// descriptor. Cached descriptors already passed the AggregateFunction and
+/// JSON gates. An Unsupported payload still falls back to bytes.
 ///
 /// # Safety
 ///

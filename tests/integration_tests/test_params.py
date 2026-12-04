@@ -3,6 +3,7 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from enum import Enum
+from pathlib import PureWindowsPath
 
 import pytest
 
@@ -89,6 +90,12 @@ def test_params(param_client: Client, call, table_context: Callable):
     num_params = {"p_0": 2, "p_1": 100523.55}
     result = call(param_client.query, "SELECT %(p_0)d < %(p_1)f", parameters=num_params)
     assert result.first_row[0] == 1
+
+
+def test_path_params(param_client: Client, call):
+    path = PureWindowsPath("C:\\tmp\\user_1's dir")
+    assert call(param_client.query, "SELECT %s", parameters=[path]).first_row[0] == str(path)
+    assert call(param_client.query, "SELECT {v:String}", parameters={"v": path}).first_row[0] == str(path)
 
 
 def test_datetime_64_params(param_client: Client, call):
