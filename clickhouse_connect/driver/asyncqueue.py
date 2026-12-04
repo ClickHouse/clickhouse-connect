@@ -86,13 +86,15 @@ class AsyncSyncQueue(Generic[T]):
             self._sync_not_empty.notify_all()
             self._sync_not_full.notify_all()
 
-            if self._loop and not self._loop.is_closed():
-                for fut in list(self._async_getters):
-                    if not fut.done():
-                        self._loop.call_soon_threadsafe(self._safe_set_result, fut)
-                for fut in list(self._async_putters):
-                    if not fut.done():
-                        self._loop.call_soon_threadsafe(self._safe_set_result, fut)
+            try:
+                if self._loop and not self._loop.is_closed():
+                    for fut in (*self._async_getters, *self._async_putters):
+                        if not fut.done():
+                            self._loop.call_soon_threadsafe(self._safe_set_result, fut)
+            except RuntimeError:
+                # The loop closed while waking waiters.
+                pass
+            finally:
                 self._async_getters.clear()
                 self._async_putters.clear()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import ssl
 import sys
@@ -52,7 +53,13 @@ from clickhouse_connect.driver.query import (
     TzSource,
 )
 from clickhouse_connect.driver.rustcodec import NativeCodec, _make_native_transform
-from clickhouse_connect.driver.streaming import StreamingResponseSource, _drain_buffered_chunks, start_streaming_response
+from clickhouse_connect.driver.streaming import (
+    StreamingResponseSource,
+    _drain_buffered_chunks,
+    _run_on_loop,
+    _watch_stream,
+    start_streaming_response,
+)
 from clickhouse_connect.driver.summary import QuerySummary  # noqa: F401  (compatibility re-export)
 from clickhouse_connect.driver.transform import NativeTransform
 from clickhouse_connect.driver.types import Closable
@@ -396,6 +403,7 @@ class AsyncClient(AsyncBackendClient):
 
     def _raw_stream_context(self, result: object) -> StreamContext:
         response = cast(aiohttp.ClientResponse, result)
+        loop = asyncio.get_running_loop()
 
         async def byte_iterator():
             try:
@@ -407,13 +415,21 @@ class AsyncClient(AsyncBackendClient):
                 raise
 
         class _RawStreamSource(Closable):
-            def close(self):
-                try:
-                    response.close()
-                finally:
-                    release_lease(response)
+            def close(self) -> None:
+                def cleanup() -> None:
+                    try:
+                        if not response.closed:
+                            response.close()
+                    finally:
+                        release_lease(response)
 
-        return StreamContext(_RawStreamSource(), byte_iterator())
+                if not _run_on_loop(loop, cleanup):
+                    cleanup()
+
+        source = _RawStreamSource()
+        stream = StreamContext(source, byte_iterator())
+        stream._abandon = _watch_stream(stream, source)
+        return stream
 
     async def _open_arrow_stream(
         self,

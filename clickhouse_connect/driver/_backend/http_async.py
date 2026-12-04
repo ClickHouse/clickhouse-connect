@@ -9,6 +9,7 @@ the AsyncClient facade, which must mutate them in place rather than rebinding.
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import io
 import json
@@ -881,6 +882,15 @@ class HttpAsyncBackend:
             lease.release()
 
     async def close(self) -> None:
+        lease = self.session_lease
+        if self._retired_session_tasks or (lease is not None and lease._inflight):
+            # Finalize streams dropped in reference cycles or, on free-threaded builds, off their owner thread.
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                self.force_close()
+                raise
+            gc.collect()
         async with self.session_lock:
             old_lease = self.session_lease
             self.session_lease = None

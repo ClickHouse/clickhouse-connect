@@ -35,6 +35,7 @@ from clickhouse_connect.driver.streaming import (
     StreamingFileAdapter,
     StreamingInsertSource,
     StreamingResponseSource,
+    _watch_stream,
 )
 from clickhouse_connect.driver.summary import QuerySummary
 from clickhouse_connect.driver.transform import Transform
@@ -237,6 +238,8 @@ class AsyncBackendClient(Client):
         #  to streaming_source, so do not clobber it.
         if not isinstance(query_result.source, ReadAheadSource):
             query_result.source = streaming_source
+            if context.streaming and isinstance(streaming_source, StreamingResponseSource):
+                streaming_source._watch_owner(query_result)
 
         return query_result
 
@@ -668,7 +671,9 @@ class AsyncBackendClient(Client):
                 yield converter(batch)
 
         queued.pump(batches)
-        return StreamContext(queued, queued.items())
+        stream = StreamContext(queued, queued.items())
+        stream._abandon = _watch_stream(stream, queued)
+        return stream
 
     async def query_df_arrow(
         self,
