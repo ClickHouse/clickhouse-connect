@@ -11,9 +11,12 @@ mod tcp;
 fn _ch_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // Binding API contract number checked by clickhouse_connect/driver/rustcodec.py
-    // at import; bump when the Python-visible binding surface changes incompatibly.
+    // when selecting Rust. Bump it for incompatible surface changes.
+    // Additive features use separate capability constants.
     m.add("BINDING_API_VERSION", 3)?;
-    // Additive, private buffer capability. Existing drivers still use API 3.
+    // Optional typed leaf conversion for NumPy/Pandas results.
+    m.add("LEAF_MATERIALIZER_API_VERSION", 1)?;
+    // Additive, private buffer capability.
     m.add("COLUMN_BUFFER_API_VERSION", 1)?;
     // Additive capability: decoders and ColBatch.decode_native accept
     // default_timezone to apply an ambient zone to timezone-less

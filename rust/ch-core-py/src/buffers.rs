@@ -11,6 +11,7 @@ use ch_core_rs::schema::ChType;
 use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 /// Physical metadata stays separate from the ClickHouse logical schema.
 #[pyclass(name = "_ColumnBuffers", frozen, get_all)]
@@ -212,6 +213,29 @@ fn scalar_column(column: &Column) -> Option<ScalarColumn<'_>> {
     })
 }
 
+pub(crate) fn copy_primitive_values<'py>(
+    py: Python<'py>,
+    column: &Column,
+    rows: usize,
+) -> PyResult<Option<(&'static str, Bound<'py, PyBytes>)>> {
+    let Some(scalar) = scalar_column(column) else {
+        return Ok(None);
+    };
+    if scalar.validity.is_some() || matches!(scalar.kind, "bool_bitmap" | "bfloat16") {
+        return Ok(None);
+    }
+    if rows > scalar.length {
+        return Err(PyValueError::new_err(
+            "Malformed payload: Primitive column is shorter than its row count",
+        ));
+    }
+    let data = scalar.values.map_err(malformed_buffer)?;
+    let length = rows * scalar.itemsize;
+    // Safety: scalar_column exposes initialized primitive storage, checked above.
+    let bytes = unsafe { std::slice::from_raw_parts(data.ptr.cast::<u8>(), length) };
+    Ok(Some((scalar.kind, PyBytes::new(py, bytes))))
+}
+
 fn scalar_kind(ch_type: &ChType) -> Option<&'static str> {
     Some(match ch_type {
         ChType::Int8 => "int8",
@@ -250,6 +274,10 @@ fn validate_scalar(column: &ScalarColumn<'_>, kind: &str, rows: usize) -> Result
         validity_buffer(bitmap)?;
     }
     Ok(())
+}
+
+fn malformed_buffer(error: &str) -> PyErr {
+    PyValueError::new_err(format!("Malformed payload: {error}"))
 }
 
 enum BufferLayout<'a> {
@@ -460,11 +488,11 @@ fn dictionary_descriptor(
 ) -> PyResult<ColumnBuffers> {
     let Column::Dictionary(dictionary) = column else {
         return Err(PyValueError::new_err(
-            "Dictionary buffer storage differs from the schema",
+            "Malformed payload: Dictionary buffer storage differs from the schema",
         ));
     };
     let scalar = validate_dictionary(dictionary, chunk.num_rows, nullable, value_type)
-        .map_err(PyValueError::new_err)?;
+        .map_err(malformed_buffer)?;
     let owner = |selection| {
         Py::new(
             py,
@@ -538,7 +566,7 @@ fn column_descriptor(
     if array_depth < depth {
         let Column::Array(array) = column else {
             return Err(PyValueError::new_err(
-                "Array buffer storage differs from the schema",
+                "Malformed payload: Array buffer storage differs from the schema",
             ));
         };
         let length = if array_depth == 0 {
@@ -548,10 +576,10 @@ fn column_descriptor(
                 .offsets
                 .len()
                 .checked_sub(1)
-                .ok_or_else(|| PyValueError::new_err("Missing array offsets"))?
+                .ok_or_else(|| malformed_buffer("Missing array offsets"))?
         };
         let child = column_descriptor(py, chunk, index, &array.values, array_depth + 1, layout)?;
-        validate_offsets(array, length, child.length).map_err(PyValueError::new_err)?;
+        validate_offsets(array, length, child.length).map_err(malformed_buffer)?;
         return Ok(ColumnBuffers {
             kind: "array",
             itemsize: 0,
@@ -564,14 +592,15 @@ fn column_descriptor(
             child: Some(Py::new(py, child)?),
         });
     }
-    let scalar = scalar_column(column)
-        .ok_or_else(|| PyValueError::new_err("Scalar buffer storage differs from the schema"))?;
+    let scalar = scalar_column(column).ok_or_else(|| {
+        PyValueError::new_err("Malformed payload: Scalar buffer storage differs from the schema")
+    })?;
     let rows = if array_depth == 0 {
         chunk.num_rows
     } else {
         scalar.length
     };
-    validate_scalar(&scalar, leaf_kind, rows).map_err(PyValueError::new_err)?;
+    validate_scalar(&scalar, leaf_kind, rows).map_err(malformed_buffer)?;
     Ok(ColumnBuffers {
         kind: leaf_kind,
         itemsize: scalar.itemsize,
@@ -606,7 +635,7 @@ pub(crate) fn column_buffers(
     for chunk in &batch.chunks {
         if chunk.columns.len() != batch.num_columns() {
             return Err(PyValueError::new_err(
-                "Chunk column count differs from the schema",
+                "Malformed payload: Chunk column count differs from the schema",
             ));
         }
         descriptors.push(column_descriptor(
@@ -765,6 +794,22 @@ mod tests {
         ] {
             assert!(!layout(name), "{name}");
         }
+    }
+
+    #[test]
+    fn primitive_copy_uses_requested_rows_and_owns_its_bytes() {
+        Python::initialize();
+        Python::attach(|py| {
+            let column = Column::Int64(PrimitiveColumn::new(vec![13, 79, -5]));
+            let (kind, bytes) = copy_primitive_values(py, &column, 2).unwrap().unwrap();
+            assert_eq!(kind, "int64");
+            assert!(copy_primitive_values(py, &column, 4).is_err());
+            drop(column);
+            assert_eq!(
+                bytes.as_bytes(),
+                [13i64.to_ne_bytes(), 79i64.to_ne_bytes()].concat()
+            );
+        });
     }
 
     #[test]
