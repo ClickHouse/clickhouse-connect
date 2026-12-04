@@ -1,7 +1,7 @@
 # Project-scoped Codex custom agent converted from .claude/agents/test-reviewer.md.
 name = "test-reviewer"
 description = "Use after writing or changing tests, before opening a PR, or to review a branch's tests. Gives read-only findings on coverage gaps, redundant tests, Cloud cost, and CI flakes, with concrete trims and fixes."
-model = "gpt-6-astra"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "read-only"
 developer_instructions = '''

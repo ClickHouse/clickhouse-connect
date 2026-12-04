@@ -2,7 +2,7 @@
 name: test-reviewer
 description: Use after writing or changing tests, before opening a PR, or to review a branch's tests. Gives read-only findings on coverage gaps, redundant tests, Cloud cost, and CI flakes, with concrete trims and fixes.
 tools: Read, Grep, Glob, Bash
-model: fable
+model: opus
 effort: high
 ---
 
