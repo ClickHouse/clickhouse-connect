@@ -6,6 +6,7 @@ from numpy.testing import assert_array_equal
 from pandas.testing import assert_frame_equal
 
 from clickhouse_connect import get_client
+from clickhouse_connect.datatypes.format import set_default_formats
 from clickhouse_connect.driver.exceptions import DatabaseError, NotSupportedError, ProgrammingError, StreamFailureError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.summary import QuerySummary
@@ -230,6 +231,11 @@ def test_tcp_user_default_database(tcp_factory, test_client):
         test_client.command(f"DROP USER {user}")
 
 
+def test_tcp_default_database_lookup_ignores_global_read_formats(tcp_factory):
+    set_default_formats("String", "bytes")
+    assert tcp_factory(database=None).command("SELECT 13") == 13
+
+
 def test_tcp_reconnect_without_client_database(tcp_factory, test_client):
     database = f"tcp_reconnect_{uuid4().hex}"
     test_client.command(f"CREATE DATABASE {database}")
@@ -419,6 +425,7 @@ def test_tcp_ddl_and_insert_text(tcp_factory, test_client):
         ("query", ("SELECT 13",), {"settings": {"quota_key": "user_1"}}),
         ("command", ("SELECT 13 AS a FORMAT JSONEachRow",), {}),
         ("command", ("SELECT 13 FORMAT TSV SETTINGS max_threads = 1",), {}),
+        pytest.param("command", ('SELECT 13 FORMAT "JSON"',), {}, id="quoted-format"),
         ("command", ("SELECT 13 INTO OUTFILE 'user_1.tsv'",), {}),
         ("query", ("SELECT $value$",), {"parameters": {"$value$": b"\xff"}}),
     ],
@@ -427,6 +434,23 @@ def test_tcp_unsupported(tcp_factory, method, args, kwargs):
     tcp = tcp_factory()
     with pytest.raises(NotSupportedError, match="HTTP"):
         getattr(tcp, method)(*args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "sql,table",
+    [
+        ("SELECT $$ INTO OUTFILE 'user_1.tsv' $$", None),
+        ("WITH 13 AS format SELECT format value", None),
+        ("SELECT * FROM format t", "format"),
+    ],
+)
+def test_tcp_command_without_output_clause(tcp_factory, test_client, sql, table):
+    tcp = tcp_factory()
+    if table is None:
+        assert tcp.command(sql) == test_client.command(sql)
+    else:
+        tcp.command(f"CREATE TEMPORARY TABLE {table} ENGINE = Memory AS SELECT 13 AS n")
+        assert tcp.command(sql) == 13
 
 
 def test_tcp_arrow_refusal_is_selected_by_method(tcp_factory):

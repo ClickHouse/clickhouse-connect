@@ -31,10 +31,12 @@ from clickhouse_connect.driver._backend.models import Capabilities, CommandExecu
 from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_CLOSE_PAREN,
     _SQL_TOKEN_OPEN_PAREN,
+    _SQL_TOKEN_OTHER,
     _SQL_TOKEN_SEMICOLON,
     _SQL_TOKEN_TRIVIA,
     _SQL_TOKEN_WORD,
     _format_identifier,
+    _heredoc_start_re,
     _next_sql_token,
     _query_is_insert,
     external_bind_re,
@@ -247,31 +249,61 @@ def _use_target(sql: str, parameters: list[tuple[str, str]]) -> _UseTarget | Non
     return target
 
 
+_OPERAND_KEYWORDS = frozenset(
+    {"SELECT", "DISTINCT", "FROM", "JOIN", "BY", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "THEN", "ELSE", "INTERVAL"}
+)
+_NO_RESULT_STATEMENTS = frozenset({"ALTER", "DROP", "DETACH", "TRUNCATE", "OPTIMIZE"})
+
+
 def _output_clause(sql: str) -> str | None:
     """Return a top-level FORMAT or INTO OUTFILE clause of the first statement."""
     tokens: list[tuple[int, str]] = []
     depth = 0
     start = 0
+    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(sql)} if "$" in sql else {}
     while start < len(sql):
-        token, end = _next_sql_token(sql, start, {})
+        token, end = _next_sql_token(sql, start, heredoc_ends)
         if token == _SQL_TOKEN_SEMICOLON:
             break
         if token == _SQL_TOKEN_OPEN_PAREN:
             depth += 1
         elif token == _SQL_TOKEN_CLOSE_PAREN:
             depth -= 1
-        elif token != _SQL_TOKEN_TRIVIA and depth == 0:
-            tokens.append((token, sql[start:end].upper() if token == _SQL_TOKEN_WORD else ""))
+        if token != _SQL_TOKEN_TRIVIA and depth == 0:
+            tokens.append((token, sql[start:end].upper() if token == _SQL_TOKEN_WORD else sql[start:end]))
         start = end
+    check_format = bool(tokens) and tokens[0][1] not in _NO_RESULT_STATEMENTS
     for index, (token, word) in enumerate(tokens):
         if token != _SQL_TOKEN_WORD:
             continue
         following = tokens[index + 1 : index + 3]
-        if word == "INTO" and following[:1] == [(_SQL_TOKEN_WORD, "OUTFILE")]:
+        if (
+            word == "INTO"
+            and len(following) == 2
+            and following[0] == (_SQL_TOKEN_WORD, "OUTFILE")
+            and following[1][0] == _SQL_TOKEN_OTHER
+            and following[1][1][0] in "'$"
+        ):
             return "INTO OUTFILE"
-        if word == "FORMAT" and following[:1] and following[0][0] == _SQL_TOKEN_WORD:
-            if len(following) == 1 or following[1] == (_SQL_TOKEN_WORD, "SETTINGS"):
-                return "FORMAT"
+        if word != "FORMAT" or not check_format or not index or not following:
+            continue
+        next_token, next_text = following[0]
+        if next_token != _SQL_TOKEN_WORD and not (next_token == _SQL_TOKEN_OTHER and next_text[0] in '"`'):
+            continue
+        if len(following) == 2 and following[1] != (_SQL_TOKEN_WORD, "SETTINGS"):
+            continue
+        previous_token, previous_text = tokens[index - 1]
+        if previous_token == _SQL_TOKEN_WORD:
+            # FORMAT after a name start is an identifier. SELECT ALL starts one, GROUP BY ALL ends one.
+            can_end = previous_text not in _OPERAND_KEYWORDS and not (
+                previous_text == "ALL" and index >= 2 and tokens[index - 2][1] == "SELECT"
+            )
+        elif previous_text == "*":
+            can_end = index >= 2 and tokens[index - 2][1] in {"SELECT", "DISTINCT", "ALL", ",", "."}
+        else:
+            can_end = previous_token == _SQL_TOKEN_CLOSE_PAREN or previous_text[0] in "'\"`0123456789${]"
+        if can_end:
+            return "FORMAT"
     return None
 
 
@@ -432,7 +464,7 @@ class TcpSyncBackend:
         core = _ch_core_module()
         if core is None or getattr(core, "TCP_API_VERSION", None) != 1:
             raise ImportError(
-                "The TCP interface requires clickhouse-connect-core 0.3.0 or later. Run pip install clickhouse-connect[rust]."
+                'The TCP interface requires clickhouse-connect-core 0.3.0 or later. Run pip install "clickhouse-connect[tcp]".'
             )
         self._engine = core.TcpConnection
         self._address = (host, port)
@@ -742,7 +774,7 @@ class TcpSyncBackend:
         exchange.completed = exchange.response_started = False
         self._send(conn)
         blocks = (block for block, _, _, row_count in self._events(exchange, conn) if row_count)
-        context = QueryContext()
+        context = QueryContext(query_formats={"String": "native"})
         context.block_info = True
         context.protocol_revision = conn.revision
         source = RespBuffCls(_TcpSource(blocks))

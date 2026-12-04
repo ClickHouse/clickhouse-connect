@@ -58,7 +58,7 @@ def test_tcp_token_auth_unsupported(auth):
 @pytest.mark.parametrize("core", [None, SimpleNamespace(), SimpleNamespace(TCP_API_VERSION=2)])
 def test_tcp_requires_compatible_binding(monkeypatch, core):
     monkeypatch.setitem(sys.modules, "_ch_core", core)
-    with pytest.raises(ImportError, match=r"0\.3\.0.*pip install clickhouse-connect\[rust\]|pip install.*0\.3\.0"):
+    with pytest.raises(ImportError, match=r"0\.3\.0.*pip install \"clickhouse-connect\[tcp\]\""):
         create_client(interface="tcp", native_codec="python")
 
 

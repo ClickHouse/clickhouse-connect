@@ -284,7 +284,8 @@ def create_client(
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
     :param interface: Must be http, https, chdb, or tcp. Defaults to http, or to https if port is set to 8443 or 443.
-      The experimental tcp value connects over the native TCP protocol on port 9000 by default.
+      The experimental tcp value connects over the native TCP protocol on port 9000 by default. It requires
+      clickhouse-connect-core 0.3.0 or later, installed via the tcp extra: pip install "clickhouse-connect[tcp]".
       The experimental chdb value returns a client backed by an embedded in-process chDB engine instead of a
       ClickHouse server. It requires the chdb package and accepts the path and chdb_options keyword arguments,
       while HTTP connection arguments are ignored.
@@ -354,7 +355,8 @@ def create_client(
       seeded by the CLICKHOUSE_CONNECT_NATIVE_CODEC environment variable. Does not affect the Arrow methods
       (query_arrow, query_df_arrow, insert_arrow), raw, JSON, or caller-provided byte streams. The rust codecs
       require the separate clickhouse-connect-core wheel, installed via the rust extra:
-      pip install clickhouse-connect[rust]. Ignored for interface="chdb".
+      pip install clickhouse-connect[rust]. Ignored for interface="chdb". For interface="tcp" the default is 'rust',
+      and the common setting is not used.
     :return: ClickHouse Connect Client instance
     """
     if _is_chdb_target(interface, dsn):
