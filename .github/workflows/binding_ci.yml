@@ -312,7 +312,7 @@ jobs:
         run: |
           python .github/scripts/qualify_core_wheel.py \
             --core-wheels core-wheelhouse --driver-wheel driver-wheelhouse/*-py3-none-any.whl \
-            --output "$RUNNER_TEMP/core-qualification" --allow-source-lz4
+            --output "$RUNNER_TEMP/core-qualification" --allow-source-lz4 --unreleased-tcp
       - name: Upload qualification records
         if: always()
         uses: actions/upload-artifact@v7
