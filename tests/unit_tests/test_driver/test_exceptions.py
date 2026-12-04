@@ -154,6 +154,22 @@ class TestBuildHttpError:
         assert exc.code == 159
         assert self.URL not in str(exc)
 
+    def test_default_max_error_size_is_applied(self):
+        # The documented default is 1024 characters. Reading the raw value
+        # instead of the resolved setting skipped the default, so the whole
+        # server response came through.
+        original = common.get_setting("max_error_size")
+        common.set_setting("max_error_size", original)
+        try:
+            body = "Code: 62. DB::Exception: " + ("x" * 5000)
+            exc = build_http_error(404, "62", body, "scrub", self.URL, False)
+        finally:
+            common.set_setting("max_error_size", original)
+
+        # 1024 is the cap on the server response, not on the whole message: the
+        # prefix naming the exception is added around it.
+        assert len(str(exc)) < 1100, f"message is {len(str(exc))} characters, want the body cut at 1024"
+
     def test_scrub_happens_before_truncation(self):
         body = (
             "Code: 60. DB::Exception: Unknown table expression identifier "
