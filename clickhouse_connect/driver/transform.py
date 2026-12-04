@@ -162,6 +162,8 @@ class NativeTransform:
         error_handler: Callable[[Exception], None] | None = None,
     ) -> Generator[bytes, None, None]:
         revision = context.protocol_revision
+        if revision > 54460:
+            raise NotSupportedError(f"The Python codec cannot write Native blocks at protocol revision {revision}")
         compression = context.compression if not revision and isinstance(context.compression, str) else None
         compressor = get_compressor(compression)
         compress_block = bytes if revision else compressor.compress_block

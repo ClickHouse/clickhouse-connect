@@ -1,7 +1,7 @@
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver.exceptions import DataError
+from clickhouse_connect.driver.exceptions import DataError, NotSupportedError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.rustcodec import _RustNativeTransform
 from clickhouse_connect.driver.transform import NativeTransform
@@ -69,6 +69,14 @@ def test_http_native_insert_keeps_legacy_framing():
         header + b"\x4f",
     ]
     assert context.insert_exception is None
+
+
+@pytest.mark.parametrize("revision", [54480, 54492])
+def test_python_native_insert_rejects_newer_revision(revision):
+    context = InsertContext("tbl", ["n"], [get_from_name("UInt8")], [(13,)])
+    context.protocol_revision = revision
+    with pytest.raises(NotSupportedError, match=str(revision)):
+        NativeTransform.build_insert(context)
 
 
 @pytest.mark.parametrize("codec", ["python", "rust"])
