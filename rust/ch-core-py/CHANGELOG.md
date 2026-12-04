@@ -13,6 +13,10 @@ Driver integration changes and core version requirements belong in the [driver c
 - Native decoders and `encode_native_block` accept `protocol_revision` for TCP block framing. Existing calls keep their previous framing.
 - Type names with insignificant whitespace, such as `Nothing ` or `Array( Int8 )`, now parse the same way the server parses them. Before, they raised `NotImplementedError`.
 
+### Bug Fixes
+
+- Fixed inserts of `SimpleAggregateFunction(f, Nullable(T))` values inside Array, Tuple, Map, Nested, and Variant columns. Encoding and decoding also support deeply nested `SimpleAggregateFunction` aliases.
+
 ### Compatibility
 
 - Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.0](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.0/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged. JSON values in Dynamic and JSON shared data still reach the driver as raw bytes, so query results do not change.
