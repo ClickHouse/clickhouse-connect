@@ -416,24 +416,9 @@ pub(super) fn convert_scalar(
         ChType::FixedString(width) => Ok(Scalar::Bytes(fixed_string_value(
             value, *width, column, row,
         )?)),
-        ChType::Date => Ok(Scalar::Date(date_days(value, column, row).and_then(
-            |days| {
-                u16::try_from(days).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "column {column:?} row {row} Date value {days} is outside UInt16 range"
-                    ))
-                })
-            },
-        )?)),
-        ChType::Date32 => Ok(Scalar::Date32(date_days(value, column, row).and_then(
-            |days| {
-                i32::try_from(days).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "column {column:?} row {row} Date32 value {days} is outside Int32 range"
-                    ))
-                })
-            },
-        )?)),
+        ChType::Date | ChType::Date32 => Err(PyRuntimeError::new_err(
+            "internal error: Date columns use the date builder",
+        )),
         ChType::DateTime { .. } => {
             let secs = datetime_seconds(value, column, row)?;
             Ok(Scalar::DateTime(u32::try_from(secs).map_err(|_| {
