@@ -214,17 +214,17 @@ def _ast_dump(context: AutogenContext, body: str, names: tuple[dict[str, str], d
     ).fetchall()
     if not rows:
         raise ValueError("Server returned no projection syntax tree")
+    return [_normalize_ast_function(str(row[0]), names) for row in rows]
+
+
+def _normalize_ast_function(line: str, names: tuple[dict[str, str], dict[str, str]]) -> str:
     scalar, aggregate = names
-    lines = []
-    for row in rows:
-        line = str(row[0])
-        match = _AST_FUNCTION.match(line)
-        if match:
-            name = scalar.get(match.group(2).lower(), match.group(2))
-            name = aggregate.get(name.lower(), name)
-            line = f"{match.group(1)}{name}{line[match.end(2) :]}"
-        lines.append(line)
-    return lines
+    match = _AST_FUNCTION.match(line)
+    if match:
+        name = scalar.get(match.group(2).lower(), match.group(2))
+        name = aggregate.get(name.lower(), name)
+        return f"{match.group(1)}{name}{line[match.end(2) :]}"
+    return line
 
 
 def _definitions_match(context: AutogenContext, declared: ClickHouseProjection, reflected: ClickHouseProjection) -> bool:

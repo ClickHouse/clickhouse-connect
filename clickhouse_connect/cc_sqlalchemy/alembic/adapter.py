@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from alembic.autogenerate import render
 from alembic.autogenerate.api import AutogenContext
@@ -38,6 +38,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     _ModifyClickHouseViewSQLSecurityOp,
     _ReloadClickHouseDictionaryOp,
     _ResetClickHouseTableSettingsOp,
+    _StoredViewDefault,
 )
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import ChSqlaType
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import TableEngine
@@ -111,7 +112,14 @@ def _render_clickhouse_column(column, autogen_context: AutogenContext) -> str:
     opts = []
 
     if column.server_default:
-        rendered_default = render._render_server_default(column.server_default, autogen_context)
+        rendered_default: str | Literal[False] | None
+        if isinstance(getattr(column.server_default, "arg", None), _StoredViewDefault):
+            rendered_default = render._user_defined_render("server_default", column.server_default, autogen_context)
+            if rendered_default is False:
+                prefix = render._sqlalchemy_autogenerate_prefix(autogen_context)
+                rendered_default = f"{prefix}literal_column({column.server_default.arg.name!r})"
+        else:
+            rendered_default = render._render_server_default(column.server_default, autogen_context)
         if rendered_default:
             if render._should_render_server_default_positionally(column.server_default):
                 args.append(rendered_default)

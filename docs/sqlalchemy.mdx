@@ -639,7 +639,7 @@ Use `op.modify_clickhouse_view_sql_security` on either kind of view. It requires
 
 For automatic reversal, pass the prior `existing_sql_security`, `existing_definer`, or both to the `ModifyClickHouseViewSQLSecurityOp` constructor. Reversing to `DEFINER` requires the previous definer. In a hand-written downgrade, pass the original username to `op.modify_clickhouse_view_sql_security`. `"CURRENT_USER"` resolves again when the downgrade runs.
 
-`or_replace=True` explicitly requests replacement. ClickHouse can replace an existing table or materialized view with an ordinary view of the same name, discarding the prior object's data. `DROP VIEW` rejects base tables but can drop materialized views. `IF NOT EXISTS` leaves an existing definition unchanged and does not verify it. Replacement and guarded creation cannot infer a safe downgrade; write it explicitly using the previous definition. Drops also need explicit downgrade definitions. Restoring a definition does not restore discarded data. SQL function replacement requires both `CREATE FUNCTION` and `DROP FUNCTION` privileges.
+`or_replace=True` explicitly requests replacement. ClickHouse can replace an existing table or materialized view with an ordinary view of the same name, discarding the prior object's data. `DROP VIEW` rejects base tables but can drop materialized views. `IF NOT EXISTS` leaves an existing definition unchanged and does not verify it. For hand-written replacements and drops, write the downgrade using the previous definition. Guarded creates require explicit downgrades. Autogenerate supplies `existing_*` on replacement and drop operation objects so Alembic can generate the downgrade. Restoring a definition does not restore discarded data. SQL function replacement requires both `CREATE FUNCTION` and `DROP FUNCTION` privileges.
 
 ClickHouse expands SQL UDF calls when storing a view definition. Replacing a SQL UDF does not update existing views that use it; recreate or explicitly alter those views to use the new definition.
 
@@ -653,7 +653,7 @@ names = inspector.get_clickhouse_function_names()
 create_sql = inspector.get_clickhouse_function_definition("analytics_increment_v1")
 ```
 
-Function inspection includes only `SQLUserDefined` functions, excluding built-in and executable functions. Names are sorted. The definition is the full stored `CREATE FUNCTION` statement, not just its lambda body; missing names raise `sqlalchemy.exc.NoResultFound`. Catalog access errors propagate. Metadata inspection remains text even when user query formats request bytes. These helpers do not add declarative view or function entities, autogenerate comparison, or dependency ordering. Keep explicit migration operations in dependency order and use `render_as_batch=False` when rendering them.
+Function inspection includes only `SQLUserDefined` functions, excluding built-in and executable functions. Names are sorted. The definition is the full stored `CREATE FUNCTION` statement, not just its lambda body; missing names raise `sqlalchemy.exc.NoResultFound`. Catalog access errors propagate. Metadata inspection remains text even when user query formats request bytes. Use `register_entities` to declare views and functions for autogenerate. Keep hand-written operations in dependency order and use `render_as_batch=False` when rendering them.
 
 ## Materialized views {#sqlalchemy-materialized-views}
 
@@ -806,7 +806,7 @@ Autogenerate compares the declared table engine with the server for tables prese
 
 Declared engine `settings` that differ from the server render as `op.modify_clickhouse_table_settings(...)`, with a downgrade that restores or resets each setting. Values and types from `system.merge_tree_settings` resolve defaults and equivalent boolean and numeric spellings; string settings keep their string meaning. Settings the model does not declare are preserved, including settings removed from the model after an earlier migration. Reflection cannot distinguish those settings from server-injected settings, so autogenerate never resets them automatically. Use `op.reset_clickhouse_table_settings(...)` explicitly when a reset is intended. Read-only settings such as `index_granularity` and `index_granularity_bytes` are compared and refused like keys. Pass `clickhousedb_compare_table_options=False` to `context.configure()` to skip the comparison.
 
-Reflected views and materialized views are not tables. `include_object` excludes them, so autogenerate never proposes `drop_table` for a view that is missing from the metadata. Manage them with the ordinary view or materialized view helpers.
+The bundled `include_object` excludes reflected views and materialized views from table comparison. Register ordinary views for entity comparison or use explicit migration operations. Materialized views use explicit migration operations.
 
 `op.create_table` accepts a table engine, `ClickHouseIndex`, and `ClickHouseProjection` as positional arguments, as `sa.Table` does. A positional engine takes precedence over `clickhousedb_engine` and `clickhouse_engine`.
 
@@ -879,6 +879,44 @@ Missing catalog fields, catalog access errors, unavailable formatting or functio
 
 Generate projection additions, removals, and edits with `render_as_batch=False`. Inline CREATE definitions and table-drop downgrade snapshots remain supported. For physical batch recreation, provide complete `copy_from` metadata containing the columns, engine, and `clickhousedb_projections`. Automatic online recreation reads the projection catalog and refuses tables with projections before DDL. The comparison opt-out does not bypass that execution guard.
 
+### View and SQL function autogenerate
+
+Register ordinary views and server-global SQL functions on the `MetaData` that you pass to Alembic. Registration only affects Alembic autogenerate. `metadata.create_all()` does not create these objects.
+
+```python
+from sqlalchemy import MetaData
+from clickhouse_connect.cc_sqlalchemy import ClickHouseFunction, ClickHouseView, register_entities
+
+metadata = MetaData()
+adjust = ClickHouseFunction("adjust_score", "score -> score + 13")
+scores = ClickHouseView(
+    "adjusted_scores",
+    "SELECT adjust_score(score) AS score FROM scores",
+    depends_on=[adjust],
+)
+register_entities(metadata, [adjust, scores])
+
+# In Alembic env.py, configure the online migration connection.
+context.configure(connection=connection, target_metadata=metadata, clickhousedb_entity_scratch_views=True)
+```
+
+A view with `schema=None` belongs to the connection's default database. ClickHouse also resolves unqualified source names in the session database, even when the view belongs to a different database. Use qualified source names if migration connections use different default databases.
+
+Alembic generates create, replace, and drop operations. It places view drops first, then function creates and replacements, table operations, view creates and replacements, and function drops. In each create group, declare `depends_on` to put dependencies first. Declare dependency links explicitly. With scratch comparison enabled, a changed declared dependency can trigger a view replacement in the same run, including through intermediate dependencies. Undeclared dependents are left alone.
+
+| `context.configure()` option | Default |
+| --- | --- |
+| `clickhousedb_compare_entities` | `True`. Pass `False` to disable entity comparison. |
+| `clickhousedb_drop_undeclared_views` | Unset. Drop undeclared views in compared schemas when at least one view is registered. |
+| `clickhousedb_drop_undeclared_functions` | Unset. Keep undeclared SQL functions. |
+| `clickhousedb_entity_scratch_views` | `False`. Comparison is read-only. |
+
+Set either drop option to `False` to keep all undeclared objects of that kind. Set it to `True` to drop undeclared objects of that kind, including after you remove the last declaration. Call `register_entities(metadata, [])` if you remove every entity. Use `include_name` and `include_object` to limit the comparison. Compared schemas include the default database, schemas selected through `include_schemas`, and each declared view's schema. The system and information schema databases are excluded. The callbacks receive `type_="view"` or `type_="function"`. The `include_object` callback receives an entity object, built from the catalog for reflected objects.
+
+View comparison checks the SELECT and any declared `sql_security`, `definer`, and `columns`. It checks column names and types only. When a replacement leaves security or the definer unspecified, it carries the stored value forward. An explicit definer alone selects `DEFINER` mode. An autogenerated replacement drops the view-level `COMMENT`. The downgrade also omits that comment. Downgrades use stored definitions. Stored SELECT text can have database prefixes and expanded function bodies that differ from the original source.
+
+Enable `clickhousedb_entity_scratch_views=True` on each autogenerate run for views that call SQL functions. ClickHouse stores their expanded bodies, so read-only comparison raises `EntityComparisonError` when the definitions differ. It also raises when it cannot compare a declaration with unbound parameters. The error exposes `kind`, `name`, `schema`, `declared`, `reflected`, and `reason`. The option lets Alembic create and drop a uniquely named ordinary view in the session database to check the server's stored text. The connection needs `CREATE VIEW` and `DROP VIEW` in that database, access to the source objects, and catalog read access. This costs about one second per scratch comparison on ClickHouse Cloud. If a table appears directly on the right of `IN`, qualify its name in the declaration or enable scratch comparison. Bare `INTERSECT` and `EXCEPT` can be stored as `INTERSECT ALL` and `EXCEPT ALL`, which produces repeated replacements in read-only mode. Specify the intended mode explicitly.
+
 See the complete [Alembic worked example](https://github.com/ClickHouse/clickhouse-connect/blob/main/clickhouse_connect/cc_sqlalchemy/alembic/WORKED_EXAMPLE.md). Users migrating from `clickhouse-sqlalchemy` should also read the [migration guide](https://github.com/ClickHouse/clickhouse-connect/blob/main/clickhouse_connect/cc_sqlalchemy/MIGRATING_FROM_CLICKHOUSE_SQLALCHEMY.md).
 
 ### Classify generated operations before rendering
@@ -905,7 +943,7 @@ drops store `names` as a tuple. Inspect every member of a grouped operation.
 These table settings differ from the query-level `clickhouse_settings` mapping.
 Ordinary view and function create operations expose `name`, `select` or `expression`,
 `if_not_exists`, and `or_replace`. Views also expose `schema`. Both view create
-operations expose `columns` as a tuple or `None`, `definer`, and `sql_security`.
+operations expose `columns` as a tuple or `None`, `definer`, and `sql_security`. Ordinary view replacements and drops expose `existing_select`, `existing_columns`, `existing_definer`, and `existing_sql_security`. Function replacements and drops expose `existing_expression`.
 `ModifyClickHouseViewSQLSecurityOp` exposes `name`, `schema`, `definer`,
 `sql_security`, `existing_definer`, and `existing_sql_security`. Explicit modes
 are uppercase. If you supply only `definer`, the operation's `sql_security` field
@@ -1027,8 +1065,7 @@ kind, schema, table, and name, regardless of adjacency. Grouped additions and al
 unrecognized operations default to review. This recipe supports one engine and
 one operation stream per direction. Using list roots in the classifier does not
 make `clickhouse_writer` a multi-engine hook. An empty generated tree proves only
-that enabled, supported comparisons found no changes. Views, functions,
-dictionaries, and other unsupported comparisons still need explicit migrations.
+that enabled, supported comparisons found no changes. Materialized views, dictionaries, and other unsupported comparisons still need explicit migrations.
 
 ## Scope and limitations {#scope-and-limitations}
 
