@@ -9,7 +9,7 @@ doc_type: 'reference'
 
 ClickHouse Connect can decode query results and encode inserts with a compiled Rust codec instead of the default Python and Cython implementation. The Rust codec applies only to client-managed `FORMAT Native` traffic, which covers `query`, `query_np`, `query_df`, their block and row streaming variants, and inserts including `insert_df`. The Arrow methods use `FORMAT Arrow` and are unaffected, as are raw queries, raw inserts, and non-Native formats.
 
-The codec is experimental and opt in. The Python codec remains the default.
+The codec is experimental and opt in. The Python codec remains the default for HTTP clients. The experimental [native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) needs the `clickhouse-connect-core` wheel and uses the Rust codec by default.
 
 ## Installation {#installation}
 
@@ -45,7 +45,7 @@ For these columns, `query_np` and `query_np_stream` object fields contain `numpy
 
 Scalar DateTime64 NumPy and Pandas queries reject precisions other than 0, 3, 6, and 9 with `ProgrammingError`, including nullable columns and SimpleAggregateFunction aliases.
 
-If a Rust codec is selected and the compiled module is not installed, client creation raises a `NotSupportedError` naming this install command.
+If a Rust codec is selected and the compiled module is not installed, client creation raises a `NotSupportedError` naming this install command. TCP clients need core 0.3.0 or later with any codec and raise `ImportError` without it.
 
 ## Enabling the codec {#enabling-the-codec}
 
@@ -61,13 +61,13 @@ Accepted values:
 
 | Value | Behavior |
 |---|---|
-| `python` | Default. The existing Python and Cython codec. |
+| `python` | Default for HTTP clients. The existing Python and Cython codec. |
 | `rust` | Prefer the Rust codec. Queries with unsupported options and inserts with unsupported types route to the Python codec. |
 | `rust_strict` | Require the Rust codec. Unsupported options and types raise instead of routing. |
 
 The default can also be seeded with the `native_codec` common setting or the `CLICKHOUSE_CONNECT_NATIVE_CODEC` environment variable. Precedence is the client keyword argument, then the common setting, then the environment variable.
 
-The option is ignored for `interface="chdb"` clients, which always use the Python codec.
+The option is ignored for `interface="chdb"` clients, which always use the Python codec. `interface="tcp"` clients default to `rust` and do not use the common setting or the environment variable.
 
 ## When to use the Rust codec {#when-to-use-the-rust-codec}
 
@@ -97,7 +97,7 @@ Malformed Native payloads detected by the Rust codec raise `DataError`.
 
 ## Versioning {#versioning}
 
-`clickhouse-connect-core` versions independently of `clickhouse-connect`. The `rust` extra requires `clickhouse-connect-core>=0.2.1,<0.3`. The driver checks both the binding API version and the column-buffer capability when a Rust codec is selected. The published core 0.2.0 wheel lacks the column-buffer capability. If the installed wheel is incompatible, client creation raises a `NotSupportedError` for both `rust` and `rust_strict`, with this upgrade command:
+`clickhouse-connect-core` versions independently of `clickhouse-connect`. The `rust` extra requires `clickhouse-connect-core>=0.2.1,<0.4`. The `tcp` extra requires `clickhouse-connect-core>=0.3.0,<0.4`, because the native TCP interface needs the TCP binding added in core 0.3.0. The driver checks both the binding API version and the column-buffer capability when a Rust codec is selected. The published core 0.2.0 wheel lacks the column-buffer capability. If the installed wheel is incompatible, client creation raises a `NotSupportedError` for both `rust` and `rust_strict`, with this upgrade command:
 
 ```bash
 pip install --upgrade clickhouse-connect-core

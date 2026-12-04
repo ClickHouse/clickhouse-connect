@@ -21,21 +21,21 @@ Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `interface` | str | `"http"` | `"http"` or `"https"`. The synchronous factory also accepts the experimental `"chdb"` backend. |
+| `interface` | str | `"http"` | `"http"` or `"https"`. The synchronous factory also accepts the experimental `"chdb"` backend and the experimental [`"tcp"`](#native-tcp-interface) native interface. |
 | `host` | str | `"localhost"` | ClickHouse server hostname or IP address. |
-| `port` | int or None | `8123` or `8443` | Defaults to 8123 for HTTP and 8443 for HTTPS. Passing `None` requests the default. |
+| `port` | int or None | `8123` or `8443` | Defaults to 8123 for HTTP, 8443 for HTTPS, and 9000 for TCP. Passing `None` requests the default. |
 | `username` | str or None | `"default"` | ClickHouse user name. The aliases `user` and `user_name` are also accepted. |
 | `password` | str | `""` | Password for `username`. Do not combine user/password authentication with token authentication. |
 | `access_token` | str or None | `None` | ClickHouse Cloud JWT access token. Mutually exclusive with `token_provider` and user/password authentication. |
 | `token_provider` | callable or None | `None` | Supplies the initial JWT and refreshes it after authentication failures. `get_async_client` also accepts async providers. See [HTTP retries](#http-retries). |
 | `database` | str or None | User default | Default database. Passing `None` requests the server default for the user. |
-| `secure` | bool or str | `False` | Enable HTTPS/TLS. `interface="https"` also selects HTTPS, as does port 443 or 8443 when `interface` is not set. |
+| `secure` | bool or str | `False` | Enable HTTPS/TLS. `interface="https"` also selects HTTPS, as does port 443 or 8443 when `interface` is not set. The TCP interface does not support TLS yet. |
 | `dsn` | str or None | `None` | Connection URL. Explicit keyword arguments take precedence over values parsed from the DSN. Percent-encode reserved characters in credentials and database names. |
 | `settings` | dict or None | `None` | ClickHouse settings applied to every request made by the client. |
 | `headers` | dict or None | `None` | HTTP headers applied to every request, including client initialization. User headers are applied after driver defaults and can override them. |
 | `compress` | bool or str | `True` | Enable compression or select `"lz4"`, `"zstd"`, `"br"`, or `"gzip"`. See [Compression](/integrations/language-clients/python/additional-options#compression). |
 | `query_limit` | int | `0` | Default row limit appended to eligible queries. Zero means unlimited. Stream large results instead of materializing them all in memory. |
-| `query_retries` | int | `2` | Retry budget for eligible reads through query methods. See [HTTP retries](#http-retries) for connection-close retries, commands, and inserts. |
+| `query_retries` | int | `2` | Retry budget for eligible reads through query methods. See [HTTP retries](#http-retries) for connection-close retries, commands, and inserts, and [Native TCP interface](#tcp-sessions-and-reconnects) for TCP. |
 | `connect_timeout` | int for sync, float for async | `10` | Timeout in seconds for establishing a new connection. Waiting for a free connection pool slot is excluded. The async client accepts fractional seconds. |
 | `send_receive_timeout` | int for sync, float for async | `300` | Socket read timeout in seconds. The async client accepts fractional seconds. |
 | `client_name` | str or None | `None` | Prefix added to the HTTP User-Agent for identification in `system.query_log`. |
@@ -51,7 +51,7 @@ Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install
 | `show_clickhouse_errors` | bool, boolean string, `"scrub"`, or None | `True` | Controls `str(exc)` for server errors, transport errors, and mid-stream `StreamFailureError`. `True` includes the request URL and server version trailer. `"scrub"` keeps the SQL error text and symbolic name but strips the host/URL and `(version ...)` trailer. `False` returns a generic message (`code` is still set for server errors). Boolean strings are accepted. Other strings raise `ProgrammingError`. For transport errors, `__cause__` and tracebacks still contain the original transport exception. |
 | `proxy_path` | str | `""` | Path prefix added to the server URL when routing through a proxy. |
 | `form_encode_query_params` | bool | `False` | Always place query parameters in the form-encoded request body. Large non-binary parameter payloads are moved automatically even when this is false, unless the final SQL exceeds 128 KiB in UTF-8 bytes. |
-| `native_codec` | str or None | Global setting, `"python"` | Experimental codec for client-managed Native format traffic: `"python"`, `"rust"`, or `"rust_strict"`. The Rust values require the `clickhouse-connect-core` wheel. See [Rust codec](/integrations/language-clients/python/rust-codec). |
+| `native_codec` | str or None | Global setting, `"python"`, or `"rust"` for TCP | Experimental codec for client-managed Native format traffic: `"python"`, `"rust"`, or `"rust_strict"`. The Rust values require the `clickhouse-connect-core` wheel. See [Rust codec](/integrations/language-clients/python/rust-codec). |
 | `rename_response_column` | str or None | `None` | Column renaming strategy: `"remove_prefix"`, `"to_camelcase"`, `"to_camelcase_without_prefix"`, `"to_underscore"`, or `"to_underscore_without_prefix"`. |
 
 Both synchronous and asynchronous HTTP factories convert string values from DSN query parameters or `generic_args` for the following client options: `connect_timeout`, `send_receive_timeout`, `query_limit`, and `query_retries` become the numeric types shown above; `autogenerate_query_id`, `autogenerate_session_id`, `form_encode_query_params`, and `dedicated_pool` become booleans. Invalid string values for these options raise `ProgrammingError`.
@@ -149,6 +149,72 @@ with clickhouse_connect.get_client(interface="chdb") as client:
 ```
 
 The default is an in-memory database. Pass `path="/data/my_chdb"` or use `dsn="chdb:///data/my_chdb"` for persistent storage. The backend allows one engine path per process and does not support `get_async_client` or external data.
+
+### Native TCP interface {#native-tcp-interface}
+
+The synchronous factory can connect over the ClickHouse native TCP protocol instead of HTTP. Select it with `interface="tcp"` or a `tcp://` DSN. The default port is 9000.
+
+```python
+import clickhouse_connect
+
+with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
+    result = client.query("SELECT number FROM numbers(3)")
+    print(result.result_rows)
+    # Output: [(0,), (1,), (2,)]
+
+client = clickhouse_connect.get_client(dsn="tcp://default:password@localhost:9000/default")
+```
+
+The TCP interface needs `clickhouse-connect-core` 0.3.0 or later. Install it with `pip install "clickhouse-connect[tcp]"`. Without a compatible core, client creation raises `ImportError`. TCP clients use the [Rust codec](/integrations/language-clients/python/rust-codec) unless you pass `native_codec="python"`. The `native_codec` common setting and environment variable do not change this default.
+
+<Note>
+The TCP interface is experimental. While it is experimental, these behaviors may change in a minor release: defaults such as compression, `command()` result rendering, error naming, and reconnect behavior.
+</Note>
+
+#### Supported methods and options {#tcp-supported-methods-and-options}
+
+TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
+
+`get_client` accepts these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. `compress` and `compression` are accepted and ignored, so TCP traffic is not compressed. Other arguments, such as `session_id`, `headers`, and `pool_mgr`, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
+
+These features raise `NotSupportedError`:
+
+- TLS, including `secure=True`, `interface="tcps"`, `tcps://` DSNs, and port 9440
+- `get_async_client`
+- `access_token`, `token_provider`, and `set_access_token`
+- the `insert`, `insert_df`, `insert_arrow`, `insert_df_arrow`, and `raw_insert` methods
+- `raw_query`, `raw_stream`, and the Arrow query methods
+- external data and `command` with `data`
+- the `role` setting and a per-call `quota_key` setting
+- `FORMAT` and `INTO OUTFILE` clauses in `command`
+
+The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, and reflection work. Inserts and the async SQLAlchemy engine raise `NotSupportedError`. This path does not have full test coverage yet.
+
+A TCP client has one connection. Calls from other threads wait for the current call to finish. While a streaming result is open, query and command calls on the same client raise `ProgrammingError` and `ping` returns `False`. Consume or close the stream first. Closing a stream before its end closes the connection, and the next call opens a new one.
+
+#### Sessions and reconnects {#tcp-sessions-and-reconnects}
+
+A TCP connection is a server session. `SET` statements and temporary tables persist on it like they do in an HTTP session. As on HTTP, a client `database` is selected again before each call, so a SQL `USE` lasts until the next call. Without a client `database`, a SQL `USE` stays in effect.
+
+- Client settings, including `settings`, `set_client_setting`, DSN settings, and `ch_` arguments, are sent in one `SET` statement each time a connection opens. A changed client setting is sent before the next call. The `readonly` client setting is the exception and goes with each query. An invalid client setting raises `DatabaseError` when the client is created or on the next call, and `ping` returns `False` until it is fixed.
+- Per-call `settings` go with each query.
+- A query that fails with a server error keeps the connection and its session state. The exception is a query that sends settings with the query, meaning per-call settings or the client `readonly` setting, and fails before it returns data. The server then closes the connection, and the session state is lost.
+- Per-call custom settings, such as `SQL_` names, fail. Set them on the client or in a `SETTINGS` clause.
+- When the connection was closed, the next call opens a new one. This happens after a server restart, a network error, an idle timeout on the server, a read, write, or ping timeout, a stream closed before its end, or a change to the `quota_key` client setting. The client logs a warning when it finds that the server closed the connection. A new connection loses `SET` state and temporary tables. Client settings are sent again. Without a client `database`, the last successful `USE` is run again, so the database is kept. If that `USE` fails, the call raises the error and later calls use the client `database`.
+- `close()` forgets the database from `USE`. `close_connections()` keeps it.
+- `USE {db:Identifier}` works with per-call parameters only.
+- Behind a load balancer, a reconnect can reach a different server. Temporary tables and other session state from the earlier server are not there.
+- Switching databases uses `USE`, which needs the `SHOW DATABASES` privilege on the target, also when the client switches back to the user's default database.
+
+Read-only queries, including those sent through `command`, retry up to `query_retries` times after a connection failure that happens before the server responds. Timeouts and writes are not retried.
+
+#### Known differences from HTTP {#tcp-known-differences-from-http}
+
+- Server errors have a numeric `code` and message. The symbolic error name is not available.
+- `command` renders results in the client, so some values are spelled differently from HTTP. `Dynamic` and `Time` values can differ, `DateTime64` fractions always have six digits, and `output_format_*` settings are ignored. Totals and extremes rows are dropped.
+- On servers before 26.7, a query parameter whose name is also a setting name, such as `limit`, fails. Rename the parameter or use HTTP.
+- A `SET session_timezone` statement does not change how the client reads timezone-less `DateTime` values.
+- The `run_query_in_background` client setting is not supported.
 
 ### HTTP retries {#http-retries}
 

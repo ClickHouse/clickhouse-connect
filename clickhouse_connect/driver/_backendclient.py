@@ -51,13 +51,22 @@ class SyncBackendClient(Client):
         )
         execution = self._backend.execute_query(context, runtime, self._prep_query(context))
         if execution.columns is not None:
-            return self._columns_only_result(context, execution.columns)
-        byte_source = RespBuffCls(execution.source)
-        response_tz = self._check_tz_change(execution.response_tz_name)
-        if response_tz is not None:
-            context.set_response_tz(response_tz)
-        query_result = self._transform.parse_response(byte_source, context)
+            result = self._columns_only_result(context, execution.columns)
+            result.summary = execution.summary
+            return result
+        try:
+            byte_source = RespBuffCls(execution.source)
+            response_tz = self._check_tz_change(execution.response_tz_name)
+            if response_tz is not None:
+                context.set_response_tz(response_tz)
+            query_result = self._transform.parse_response(byte_source, context)
+        except BaseException:
+            if context.protocol_revision and execution.source is not None:
+                execution.source.close()
+            raise
         query_result.summary = execution.summary
+        if context.streaming and context.protocol_revision:
+            query_result._interrupt_on_close = True
         return cast(QueryResult, query_result)
 
     def data_insert(self, context: InsertContext) -> QuerySummary:
@@ -142,6 +151,7 @@ class SyncBackendClient(Client):
         runtime = QueryRuntime(
             database=self.database if use_database else None,
             settings=self._validate_settings(settings or {}),
+            retries=self.query_retries,
             retryable=_request_is_read_only(data, {"query": bound_cmd}),
         )
         execution = self._backend.execute_command(bound_cmd, bind_params, data, external_data, runtime, transport_settings)
