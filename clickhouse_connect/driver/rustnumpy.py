@@ -177,7 +177,9 @@ def _join_chunks(chunks: list[Any], dtype: Any) -> Any:
     return chunks[0] if len(chunks) == 1 else options.np.concatenate(chunks)
 
 
-def _make_numeric_buffer_convert(ch_type: ClickHouseType, nullable_alias: bool = False) -> BlockConverter:
+def _make_numeric_buffer_convert(
+    ch_type: ClickHouseType, nullable_alias: bool = False, *, all_null_as_none: bool = False
+) -> BlockConverter:
     dtype = options.np.dtype(ch_type.np_type)
     bool_objects = options.np.array([False, True, None], dtype=object) if nullable_alias and dtype.kind == "b" else None
 
@@ -185,6 +187,8 @@ def _make_numeric_buffer_convert(ch_type: ClickHouseType, nullable_alias: bool =
         columns = col_batch.column_buffers(index)
         if columns is None:
             raise NotImplementedError(f"Unsupported column buffers for {ch_type.name}")
+        if all_null_as_none and all(column.null_count == column.length for column in columns):
+            return [None] * col_batch.num_rows
         chunks = []
         for column in columns:
             values = _buffer_values(column)
@@ -952,6 +956,10 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     # rust core's physical_delegate expansion and the Python codec's delegated read.
     if isinstance(ch_type, SimpleAggregateFunction) and not ch_type.low_card:
         ch_type = ch_type.element_type
+    if isinstance(ch_type, SimpleAggregateFunction) and ch_type.nullable and context.as_pandas:
+        physical_type = _numeric_buffer_type(ch_type)
+        if physical_type is not None and _np_kind(physical_type) in ("i", "u"):
+            return _Converter(False, _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=True))
     _validate_time64_units(ch_type)
     temporal_buffer_type = _temporal_buffer_type(ch_type)
     if temporal_buffer_type is not None:

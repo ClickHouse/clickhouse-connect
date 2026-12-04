@@ -101,3 +101,17 @@ def test_missing_table_reflection_keeps_existing_handlers(reflection_connection,
         assert str(error.value) == f"Table {database}.{name} does not exist"
 
     reflection_connection(check)
+
+
+@pytest.mark.local_only
+def test_parameterized_view_reflects_without_arguments(reflection_connection):
+    name = quote_identifier(f"cc_parameterized_{uuid.uuid4().hex}")
+
+    def check(connection):
+        connection.exec_driver_sql(f"CREATE VIEW {name} AS SELECT {{value:UInt32}} AS n")
+        try:
+            assert sa.inspect(connection).get_columns(name[1:-1]) == []
+        finally:
+            connection.exec_driver_sql(f"DROP VIEW {name}")
+
+    reflection_connection(check)

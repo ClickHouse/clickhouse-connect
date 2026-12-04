@@ -3,12 +3,15 @@ import gc
 import gzip
 import logging
 import queue
+import subprocess
+import sys
 import threading
 import time
 import weakref
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -20,21 +23,24 @@ from clickhouse_connect.driverc.buffer import ResponseBuffer as CResponseBuffer
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver._backend.http_async import SessionLease, _one_shot
 from clickhouse_connect.driver.asyncclient import AsyncClient
+from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL
 from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
 from clickhouse_connect.driver.common import StreamContext
 from clickhouse_connect.driver.compression import _lz4_frame, _zstd_compress
 from clickhouse_connect.driver.exceptions import NotSupportedError, OperationalError, StreamClosedError, StreamFailureError
 from clickhouse_connect.driver.insert import InsertContext
-from clickhouse_connect.driver.query import QueryContext
+from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.streaming import (
+    QueuedStreamSource,
     ReadAheadSource,
     StreamingInsertSource,
     StreamingResponseSource,
     _finalize_read_ahead_off_loop,
     _SyncStreamingInsertSource,
+    _watch_stream,
 )
 from clickhouse_connect.driver.transform import NativeTransform
-from tests.helpers import TAGGED_EXCEPTION_BODY, TAGGED_EXCEPTION_TAG, run_in_new_loop
+from tests.helpers import PROJECT_ROOT_DIR, TAGGED_EXCEPTION_BODY, TAGGED_EXCEPTION_TAG, run_in_new_loop
 
 
 class MockAsyncIterator:
@@ -418,6 +424,123 @@ async def test_sync_close_runs_on_event_loop_thread():
             await source._producer_task
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.parametrize("discard_callback", [False, True])
+def test_abandoned_queued_source_when_loop_closes(discard_callback):
+    closed = threading.Event()
+    released = threading.Event()
+    response = Mock(closed=False, close=closed.set, _lease_release=Mock(side_effect=released.set))
+    source = StreamingResponseSource(response)
+    producer = Mock(done=Mock(return_value=False), cancel=Mock(side_effect=RuntimeError("Event loop is closed")))
+    source._producer_task = producer
+    queued = QueuedStreamSource(source)
+
+    async def watch():
+        source._loop = asyncio.get_running_loop()
+        owner = StreamContext(queued, queued.items())
+        owner._abandon = _watch_stream(owner, queued)
+        return [owner]
+
+    dropped = threading.Event()
+
+    def run_and_close():
+        loop = asyncio.new_event_loop()
+        owners = loop.run_until_complete(watch())
+
+        def drop():
+            with queued.queue._lock:
+                owners.clear()
+            dropped.set()
+
+        if discard_callback:
+            loop.call_soon(drop)
+            loop.call_soon(loop.stop)
+            loop.run_forever()
+            loop.close()
+        else:
+            loop.close()
+            drop()
+
+    threading.Thread(target=run_and_close, daemon=True).start()
+
+    assert dropped.wait(3)
+    assert closed.wait(3)
+    assert released.wait(3)
+    assert queued.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+    assert source.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+    producer.cancel.assert_not_called()
+    response._lease_release.assert_called_once_with()
+
+
+def test_abandoned_queued_source_on_stopped_loop_stops_producers():
+    source = StreamingResponseSource(Mock(closed=True))
+    queued = QueuedStreamSource(source)
+
+    async def watch():
+        source._loop = asyncio.get_running_loop()
+        owner = StreamContext(queued, queued.items())
+        owner._abandon = _watch_stream(owner, queued)
+        return [owner]
+
+    loop = asyncio.new_event_loop()
+    try:
+        owners = loop.run_until_complete(watch())
+        owners.clear()
+        # The loop does not run again.
+        assert queued.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+        assert source.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+    finally:
+        loop.close()
+
+
+def test_abandoned_raw_stream_allows_interpreter_exit():
+    code = dedent("""
+        import asyncio
+        from unittest.mock import Mock
+
+        from clickhouse_connect.driver.asyncclient import AsyncClient
+
+        async def abandon():
+            stream = AsyncClient._raw_stream_context(Mock(), Mock())
+            # Drop the stream in the loop's final iteration.
+            asyncio.get_running_loop().call_soon([stream].clear)
+
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(abandon())
+    """)
+    result = subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT_DIR, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_stream_close_detaches_finalizer_after_read_error(queued):
+    def retain_via_traceback(source, owner):
+        try:
+            raise ValueError("read failed")
+        except ValueError as ex:
+            source._producer_error = ex
+
+    async def close_owner():
+        source = StreamingResponseSource(Mock(closed=True))
+        if queued:
+            output = QueuedStreamSource(source)
+            stream = StreamContext(output, output.items())
+            stream._abandon = _watch_stream(stream, output)
+            retain_via_traceback(source, stream)
+            await stream.__aexit__(None, None, None)
+            return weakref.ref(stream)
+
+        result = QueryResult(source=source)
+        source._watch_owner(result)
+        retain_via_traceback(source, result)
+        await result.aclose()
+        return weakref.ref(result)
+
+    owner = await asyncio.wait_for(close_owner(), 3)
+    gc.collect()
+    assert owner() is None
 
 
 @pytest.mark.asyncio

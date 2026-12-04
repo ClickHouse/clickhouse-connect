@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import struct
 import sys
+import weakref
 from collections.abc import Callable, Generator, Iterator, MutableSequence, Sequence
 from io import IOBase
 from typing import Any, Literal, Protocol
@@ -378,7 +379,7 @@ class StreamContext:
     asynchronous usage.
     """
 
-    __slots__ = "source", "gen", "_in_context", "_row_stream", "_block_lock", "__weakref__"
+    __slots__ = "source", "gen", "_in_context", "_row_stream", "_block_lock", "_abandon", "__weakref__"
 
     def __init__(self, source: Closable | IOBase, gen: Generator, *, row_stream: bool = False):
         self.source = source
@@ -386,6 +387,7 @@ class StreamContext:
         # Both protocols consume the same rows; async fetches whole blocks in the executor.
         self._row_stream = _RowStreamState(gen) if row_stream else None
         self._block_lock: asyncio.Lock | None = None
+        self._abandon: weakref.finalize | None = None
         gen = _iterate_rows(self._row_stream) if self._row_stream is not None else gen
         if getattr(source, "_interrupt_on_close", False):
             gen = self._interruptible(gen, ref(self))
@@ -399,6 +401,9 @@ class StreamContext:
             raise StreamClosedError
 
     def _reset(self) -> None:
+        if self._abandon is not None:
+            self._abandon.detach()
+            self._abandon = None
         # A concurrent next() may already have passed the context check.
         self.gen = _CLOSED_STREAM if getattr(self.source, "_interrupt_on_close", False) else None
         if self._row_stream is not None:
