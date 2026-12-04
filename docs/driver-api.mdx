@@ -71,7 +71,7 @@ The async factory also accepts `connector_limit=100`, `connector_limit_per_host=
 
 ### Settings argument {#settings-argument}
 
-Finally, the `settings` argument to `get_client` is used to pass additional ClickHouse settings to the server for each client request. Note that in most cases, users with *readonly*=*1* access can't alter settings sent with a query, so ClickHouse Connect will drop such settings in the final request and log a warning. The following settings apply only to HTTP queries/sessions used by ClickHouse Connect, and aren't documented as general ClickHouse settings.
+Finally, the `settings` argument to `get_client` is used to pass additional ClickHouse settings to the server for each client request. Settings the server reports as *readonly* for the current user follow the [`invalid_setting_action`](/integrations/language-clients/python/additional-options#global-settings) global setting: the default `"error"` raises a `ProgrammingError`, `"drop"` omits the setting and logs a warning, and `"send"` forwards it to the server. The following settings apply only to HTTP queries/sessions used by ClickHouse Connect, and aren't documented as general ClickHouse settings.
 
 | Setting | Description |
 |---------|-------------|
@@ -449,7 +449,7 @@ A `datetime.time` or `datetime.timedelta` parameter formats as a `[-]HH:MM:SS[.f
 
 All the key ClickHouse Connect Client "insert" and "select" methods accept an optional `settings` keyword argument to pass ClickHouse server [user settings](/reference/settings/session-settings) for the included SQL statement. The `settings` argument should be a dictionary. Each item should be a ClickHouse setting name and its associated value. Note that values will be converted to strings when sent to the server as query parameters.
 
-As with client level settings, ClickHouse Connect will drop any settings that the server marks as *readonly*=*1*, with an associated log message. Settings that apply only to queries via the ClickHouse HTTP interface are always valid. Those settings are described under the `get_client` [API](#settings-argument).
+As with client level settings, settings the server reports as *readonly* follow the [`invalid_setting_action`](/integrations/language-clients/python/additional-options#global-settings) global setting: the default `"error"` raises a `ProgrammingError`, `"drop"` omits the setting and logs a warning, and `"send"` forwards it to the server. Settings that apply only to queries via the ClickHouse HTTP interface are always valid. Those settings are described under the `get_client` [API](#settings-argument).
 
 Example of using ClickHouse settings:
 
