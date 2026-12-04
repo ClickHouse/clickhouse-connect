@@ -165,9 +165,16 @@ def build_http_error(
 
 
 def parse_command_body(body: bytes) -> str | int | Sequence[str]:
-    """Convert a non-empty command response body to the command return value."""
+    """Convert a non-empty command response body to the command return value.
+
+    A text result ends with a line feed. A body that does not is a response that ended inside its row, so raise
+    instead of returning a cut value.
+    """
     try:
-        result = body.decode()[:-1].split("\t")
+        text = body.decode()
+        if not text.endswith("\n"):
+            raise OperationalError("Incomplete command response: the body does not end with a line feed, so the last row is cut")
+        result = text[:-1].split("\t")
         if len(result) == 1:
             try:
                 return int(result[0])
