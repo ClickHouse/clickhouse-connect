@@ -651,7 +651,7 @@ class TimeBase(ClickHouseType, registered=False):
         if fmt == "string":
             return "00:00:00"
         if ctx.use_numpy:
-            return options.np.timedelta64("NaT")
+            return options.np.array(["NaT"], dtype=self.np_type)[0]
 
         return timedelta(0)
 

@@ -1,5 +1,6 @@
 import array
 import unittest
+import warnings
 from datetime import datetime, time, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -10,7 +11,9 @@ import pytest
 
 from clickhouse_connect.datatypes.base import TypeDef
 from clickhouse_connect.datatypes.temporal import DateTime64, Time, Time64
+from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver.exceptions import ProgrammingError
+from clickhouse_connect.driver.query import QueryContext
 
 
 # Helper function used only in these tests
@@ -523,3 +526,19 @@ def test_time64_np_timedelta_out_of_range_raises():
 
 if __name__ == "__main__":
     unittest.main(argv=["first-arg-is-ignored"], exit=False)
+
+
+@pytest.mark.parametrize(
+    "type_name, unit",
+    [("Time", "s"), ("Time64(0)", "s"), ("Time64(3)", "ms"), ("Time64(6)", "us"), ("Time64(9)", "ns")],
+)
+def test_time_numpy_null_keeps_column_unit(type_name, unit):
+    ch_type = get_from_name(type_name)
+    ctx = QueryContext(use_numpy=True, use_none=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        null = ch_type._active_null(ctx)  # pylint: disable=protected-access
+
+    assert np.isnat(null)
+    assert null.dtype == np.dtype(f"timedelta64[{unit}]")
