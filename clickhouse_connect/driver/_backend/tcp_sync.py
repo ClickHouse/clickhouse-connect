@@ -5,6 +5,7 @@ from __future__ import annotations
 import getpass
 import logging
 import socket
+import ssl
 import struct
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -168,7 +169,11 @@ class _Connection:
                 return
             self._closing = True
             with suppress(OSError):
-                self.sock.shutdown(socket.SHUT_RDWR)
+                if isinstance(self.sock, ssl.SSLSocket):
+                    # Wake blocked I/O without clearing the TLS state.
+                    socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
+                else:
+                    self.sock.shutdown(socket.SHUT_RDWR)
             # Keep the descriptor open until the blocked socket call wakes.
             if not self._in_io:
                 with suppress(OSError):
@@ -460,6 +465,8 @@ class TcpSyncBackend:
         send_receive_timeout: float,
         client_name: str | None,
         quota_key: str,
+        ssl_context: ssl.SSLContext | None = None,
+        server_host_name: str | None = None,
     ) -> None:
         core = _ch_core_module()
         if core is None or getattr(core, "TCP_API_VERSION", None) != 1:
@@ -468,6 +475,8 @@ class TcpSyncBackend:
             )
         self._engine = core.TcpConnection
         self._address = (host, port)
+        self._ssl_context = ssl_context
+        self._server_host_name = server_host_name or host
         self._connect_timeout = connect_timeout
         self._io_timeout = send_receive_timeout
         major, minor, *_ = common.version().split(".")
@@ -529,6 +538,8 @@ class TcpSyncBackend:
         try:
             for level, opt, value in _socket_options():
                 sock.setsockopt(level, opt, value)
+            if self._ssl_context is not None:
+                return self._ssl_context.wrap_socket(sock, server_hostname=self._server_host_name)
             return sock
         except BaseException:
             sock.close()
@@ -546,6 +557,10 @@ class TcpSyncBackend:
                     sock.sendall(output)
             except TimeoutError as ex:
                 raise OperationalError(f"TCP write timed out: {ex}") from ex
+            except ssl.SSLEOFError as ex:
+                raise _TransportError(f"TCP write failed: {ex}") from ex
+            except ssl.SSLError as ex:
+                raise OperationalError(f"TCP TLS write failed: {ex}") from ex
             except OSError as ex:
                 raise _TransportError(f"TCP write failed: {ex}") from ex
 
@@ -576,6 +591,8 @@ class TcpSyncBackend:
                     data = sock.recv(_READ_SIZE)
             except TimeoutError as ex:
                 raise OperationalError(f"TCP read timed out: {ex}") from ex
+            except ssl.SSLError as ex:
+                raise OperationalError(f"TCP TLS read failed: {ex}") from ex
             except OSError as ex:
                 raise _TransportError(f"TCP read failed: {ex}") from ex
             try:
@@ -609,7 +626,7 @@ class TcpSyncBackend:
                     data = sock.recv(_READ_SIZE)
                 finally:
                     sock.settimeout(timeout)
-        except BlockingIOError:
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return True
         except OSError:
             return False
@@ -648,6 +665,10 @@ class TcpSyncBackend:
             sock = self._open_socket(connect_timeout)
         except TimeoutError as ex:
             raise OperationalError(f"TCP connect timed out: {ex}") from ex
+        except ssl.SSLEOFError as ex:
+            raise _TransportError(f"TCP connect failed: {ex}") from ex
+        except ssl.SSLError as ex:
+            raise OperationalError(f"TCP TLS handshake failed: {ex}") from ex
         except OSError as ex:
             raise _TransportError(f"TCP connect failed: {ex}") from ex
         conn = _Connection(sock, engine, None, quota_key=str(hello["quota_key"]))

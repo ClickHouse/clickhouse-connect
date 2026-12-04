@@ -1,11 +1,13 @@
+import ssl
 import sys
 from types import SimpleNamespace
 
+import certifi
 import pytest
 
 from clickhouse_connect.driver import create_async_client, create_client
 from clickhouse_connect.driver.buffer import ResponseBuffer
-from clickhouse_connect.driver.exceptions import NotSupportedError
+from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.transform import NativeTransform
 
@@ -17,7 +19,6 @@ from clickhouse_connect.driver.transform import NativeTransform
         ({"interface": "tcp", "port": 19000}, ("localhost", 19000, "default", "", None)),
         ({"interface": "TCP"}, ("localhost", 9000, "default", "", None)),
         ({"interface": "tcp", "host": "[::1]", "password": None}, ("::1", 9000, "default", "", None)),
-        ({"interface": "tcp", "dsn": "tcps://host"}, ("host", 9000, "default", "", None)),
         ({"dsn": "tcp://user_1:p%40ss@host:19000/db%2Dname"}, ("host", 19000, "user_1", "p@ss", "db-name")),
         ({"dsn": "tcp://host?database=db_79"}, ("host", 9000, "default", "", "db_79")),
         ({"dsn": "tcp://host"}, ("host", 9000, "default", "", None)),
@@ -27,26 +28,148 @@ def test_tcp_selection(monkeypatch, options, expected):
     from clickhouse_connect.driver import _tcpclient
 
     class FakeClient:
-        def __init__(self, *args):
+        def __init__(self, *args, secure=False):
             self.args = args
+            assert not secure
 
     monkeypatch.setattr(_tcpclient, "TcpClient", FakeClient)
     assert create_client(**options).args[:5] == expected
 
 
+def test_tcp_rejects_secure_dsn_query_parameter(monkeypatch):
+    from clickhouse_connect.driver import _tcpclient
+
+    def unexpected_client(*_args, **_kwargs):
+        pytest.fail("Unexpected TCP client construction")
+
+    monkeypatch.setattr(_tcpclient, "TcpClient", unexpected_client)
+    with pytest.raises(TypeError, match="secure DSN query parameter"):
+        create_client(dsn="tcp://host?secure=true", secure=False)
+
+
 @pytest.mark.parametrize(
-    "options",
+    "options,port",
     [
-        {"interface": "tcp", "secure": True},
-        {"interface": "tcp", "port": 9440},
-        {"interface": "tcps"},
-        {"dsn": "tcps://localhost"},
-        {"dsn": "tcp://localhost:9440"},
+        ({"interface": "tcp", "secure": True}, 9440),
+        ({"interface": "tcp", "port": 9440}, 9440),
+        ({"interface": "tcp", "port": "9440", "secure": False}, "9440"),
+        ({"interface": "tcps"}, 9440),
+        ({"interface": "tcps", "dsn": "tcp://localhost"}, 9440),
+        ({"dsn": "tcps://localhost:10840"}, 10840),
+        ({"interface": "tcp", "dsn": "tcps://localhost"}, 9440),
+        ({"dsn": "tcp://localhost:9440"}, 9440),
+        ({"interface": "tcp", "generic_args": {"secure": True}}, 9440),
     ],
 )
-def test_tcp_tls_unsupported(options):
-    with pytest.raises(NotSupportedError, match="TLS"):
+def test_tcp_tls_selection(monkeypatch, options, port):
+    from clickhouse_connect.driver import _tcpclient
+
+    backend = SimpleNamespace(connect=lambda: 54460)
+
+    def make_backend(**kwargs):
+        assert kwargs["port"] == port
+        assert isinstance(kwargs["ssl_context"], ssl.SSLContext)
+        return backend
+
+    monkeypatch.setattr(_tcpclient, "TcpSyncBackend", make_backend)
+    monkeypatch.setattr(_tcpclient.TcpClient, "_init_common_settings", lambda *_: None)
+    client = create_client(**options, native_codec="python")
+    assert client.uri == f"tcps://localhost:{port}"
+
+
+def test_tcp_tls_options(monkeypatch, caplog):
+    from clickhouse_connect.driver import _tcpclient
+
+    context = ssl.create_default_context()
+
+    def create_context(verify, ca_cert, client_cert, client_cert_key):
+        assert (verify, ca_cert, client_cert, client_cert_key) == (True, "test-ca", "test-cert", "test-key")
+        return context
+
+    def make_backend(**kwargs):
+        assert kwargs["ssl_context"] is context
+        assert kwargs["server_host_name"] == "server1.clickhouse.test"
+        return SimpleNamespace(connect=lambda: 54460)
+
+    monkeypatch.setattr(_tcpclient, "_create_ssl_context", create_context)
+    monkeypatch.setattr(_tcpclient, "TcpSyncBackend", make_backend)
+    monkeypatch.setattr(_tcpclient.TcpClient, "_init_common_settings", lambda *_: None)
+    client = create_client(
+        interface="tcps",
+        verify="proxy",
+        ca_cert="test-ca",
+        client_cert="test-cert",
+        client_cert_key="test-key",
+        server_host_name="server1.clickhouse.test",
+        tls_mode="strict",
+        native_codec="python",
+    )
+    assert client.server_host_name == "server1.clickhouse.test"
+    assert not any(message.startswith("Ignoring arguments with no TCP meaning") for message in caplog.messages)
+
+
+@pytest.mark.parametrize(
+    "options,raises",
+    [
+        ({}, True),
+        ({"tls_mode": "mutual"}, True),
+        ({"tls_mode": "proxy"}, False),
+        ({"verify": "proxy"}, False),
+        ({"dsn": "tcps://user_1@localhost"}, False),
+    ],
+)
+def test_tcp_client_cert_requires_username(monkeypatch, options, raises):
+    from clickhouse_connect.driver import _tcpclient
+
+    monkeypatch.setattr(_tcpclient, "_create_ssl_context", lambda *_: ssl.create_default_context())
+    monkeypatch.setattr(_tcpclient, "TcpSyncBackend", lambda **_: SimpleNamespace(connect=lambda: 54460))
+    monkeypatch.setattr(_tcpclient.TcpClient, "_init_common_settings", lambda *_: None)
+    options = {"interface": "tcps", "client_cert": "test-cert", "native_codec": "python", **options}
+    if raises:
+        with pytest.raises(ProgrammingError, match="username parameter is required"):
+            create_client(**options)
+    else:
         create_client(**options)
+
+
+def test_plain_tcp_warns_about_tls_options(monkeypatch, caplog):
+    from clickhouse_connect.driver import _tcpclient
+
+    monkeypatch.setattr(_tcpclient, "TcpSyncBackend", lambda **_: SimpleNamespace(connect=lambda: 54460))
+    monkeypatch.setattr(_tcpclient.TcpClient, "_init_common_settings", lambda *_: None)
+    client = create_client(
+        interface="tcp",
+        verify=False,
+        ca_cert="test-ca",
+        client_cert="test-cert",
+        client_cert_key="test-key",
+        server_host_name="server1.clickhouse.test",
+        tls_mode="strict",
+        native_codec="python",
+    )
+    assert client.server_host_name is None
+    assert caplog.messages == [
+        "Ignoring arguments with no TCP meaning: ca_cert, client_cert, client_cert_key, server_host_name, tls_mode, verify"
+    ]
+
+
+@pytest.mark.parametrize(
+    "verify,ca_cert,expected", [(True, "test-ca", True), (True, "certifi", True), ("false", "test-ca", False), (False, "test-ca", False)]
+)
+def test_create_ssl_context(monkeypatch, verify, ca_cert, expected):
+    from clickhouse_connect.driver.httputil import _create_ssl_context
+
+    context = ssl.create_default_context()
+    loaded = []
+    client_chain = []
+    monkeypatch.setattr(ssl, "create_default_context", lambda: context)
+    monkeypatch.setattr(context, "load_verify_locations", loaded.append)
+    monkeypatch.setattr(context, "load_cert_chain", lambda *args: client_chain.append(args))
+    assert _create_ssl_context(verify, ca_cert, "test-cert", "test-key") is context
+    assert context.check_hostname is expected
+    assert context.verify_mode == (ssl.CERT_REQUIRED if expected else ssl.CERT_NONE)
+    assert loaded == ([certifi.where() if ca_cert == "certifi" else ca_cert] if expected else [])
+    assert client_chain == [("test-cert", "test-key")]
 
 
 @pytest.mark.parametrize("auth", [{"access_token": "token"}, {"token_provider": lambda: "token"}])
@@ -73,7 +196,7 @@ def test_tcp_ignored_options_warn_once(monkeypatch, caplog):
     from clickhouse_connect.driver import _tcpclient
 
     class FakeClient:
-        def __init__(self, *args, native_codec=None):
+        def __init__(self, *args, native_codec=None, secure=False):
             self.native_codec = native_codec
 
     monkeypatch.setattr(_tcpclient, "TcpClient", FakeClient)
@@ -120,7 +243,7 @@ def test_tcp_factory_passes_unknown_dsn_and_generic_options_as_settings(monkeypa
     from clickhouse_connect.driver import _tcpclient
 
     class FakeClient:
-        def __init__(self, host, port, username, password, database, settings):
+        def __init__(self, host, port, username, password, database, settings, *, secure=False):
             self.settings = settings
 
     monkeypatch.setattr(_tcpclient, "TcpClient", FakeClient)
