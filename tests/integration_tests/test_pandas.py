@@ -78,6 +78,24 @@ def test_pandas_nulls(param_client: Client, call, table_context: Callable):
         assert df.equals(source_df)
 
 
+def test_pandas_simple_aggregate_function_nulls(param_client: Client, call, table_context: Callable):
+    df = pd.DataFrame({"id": [1, 2], "i": pd.array([7, None], dtype="Int64"), "f": [1.5, None]})
+    with table_context(
+        "test_pandas_saf_nulls",
+        [
+            "id Int32",
+            "i SimpleAggregateFunction(anyLast, Nullable(Int64))",
+            "f SimpleAggregateFunction(max, Nullable(Float64))",
+        ],
+    ):
+        call(param_client.insert_df, "test_pandas_saf_nulls", df)
+        rows = call(
+            param_client.query,
+            "SELECT id, i, f, isNull(i), isNull(f) FROM test_pandas_saf_nulls ORDER BY id",
+        ).result_rows
+        assert rows == [(1, 7, 1.5, 0, 0), (2, None, None, 1, 1)]
+
+
 def test_pandas_all_null_float(param_client: Client, call):
     df = call(param_client.query_df, "SELECT number, cast(NULL, 'Nullable(Float64)') as flt FROM numbers(500)")
     assert df["flt"].dtype.name == "float64"

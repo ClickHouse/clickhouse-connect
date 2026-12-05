@@ -154,11 +154,20 @@ class InsertContext(BaseQueryContext):
         return data_conv.pivot(self._block_rows, block_start, block_end)
 
     def _convert_pandas(self, df):
+        from clickhouse_connect.datatypes.special import SimpleAggregateFunction  # local import avoids cycle
+
         data = []
         for df_col_name, col_name, ch_type in zip(df.columns, self.column_names, self.column_types):
             df_col = df[df_col_name]
             d_type_kind = df_col.dtype.kind
-            if ch_type.base_type == "UUID" and not ch_type.nullable:
+            # SimpleAggregateFunction is an alias for its element type: convert as the element
+            # type, with nullability from either the outer type or the element type, so a
+            # missing value in SimpleAggregateFunction(f, Nullable(T)) becomes NULL
+            nullable = ch_type.nullable
+            while isinstance(ch_type, SimpleAggregateFunction):
+                ch_type = ch_type.element_type
+                nullable = nullable or ch_type.nullable
+            if ch_type.base_type == "UUID" and not nullable:
                 data.append(df_col.to_numpy(dtype=object, na_value=None))
                 continue
             if ch_type.base_type in ("Enum8", "Enum16") and (d_type_kind in ("f", "O") or df_col.hasnans):
@@ -166,7 +175,7 @@ class InsertContext(BaseQueryContext):
                 enum_values = []
                 for row, value in enumerate(df_col):
                     if options.pd.isna(value):
-                        enum_values.append(None if ch_type.nullable else 0)
+                        enum_values.append(None if nullable else 0)
                     elif isinstance(value, (float, options.np.floating)):
                         if not options.np.isfinite(value):
                             raise DataError(
@@ -191,10 +200,10 @@ class InsertContext(BaseQueryContext):
                 # Time64 scales with no NumPy equivalent insert through the object path
                 np_type = "O"
             if ch_type.python_type is int:
-                if not ch_type.nullable and ch_type.byte_size <= 8 and d_type_kind in ("f", "i", "u") and df_col.hasnans:
+                if not nullable and ch_type.byte_size <= 8 and d_type_kind in ("f", "i", "u") and df_col.hasnans:
                     df_col = df_col.fillna(0)
                 elif (
-                    not ch_type.nullable
+                    not nullable
                     and ch_type.byte_size <= 8
                     and d_type_kind == "O"
                     and isinstance(df_col.iloc[0], float)
@@ -207,7 +216,7 @@ class InsertContext(BaseQueryContext):
                 elif d_type_kind in ("i", "u") and not df_col.hasnans:
                     data.append(df_col.to_list())
                     continue
-            elif d_type_kind == "m" and df_col.hasnans and ch_type.nullable:
+            elif d_type_kind == "m" and df_col.hasnans and nullable:
                 # to_numpy na_value does not replace NaT in timedelta64 columns
                 nat_mask = options.pd.isnull(df_col).to_numpy()
                 obj_col = df_col.to_numpy(dtype=object)
@@ -224,7 +233,7 @@ class InsertContext(BaseQueryContext):
                     data.append(int_col.tolist())
                 self.column_formats[col_name] = "int"
                 continue
-            if ch_type.nullable:
+            if nullable:
                 if d_type_kind == "O" or np_type == "O":
                     data.append(df_col.to_numpy(dtype=object, na_value=None))
                     continue
