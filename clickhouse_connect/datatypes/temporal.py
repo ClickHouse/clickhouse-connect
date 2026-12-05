@@ -335,12 +335,13 @@ class DateTime(DateTimeBase):
 class DateTime64(DateTimeBase):
     __slots__ = "scale", "prec", "unit"
     byte_size = 8
-    _type_args = _TypeArgs(1, 2, integer_bounds=((0, 0, 9),))
+    _type_args = _TypeArgs(0, 2, integer_bounds=((0, 0, 9),))
 
     def __init__(self, type_def: TypeDef):
         super().__init__(type_def)
-        self._name_suffix = type_def.arg_str
-        self.scale = type_def.values[0]
+        # Like the server, read DateTime64 with no precision as DateTime64(3)
+        self._name_suffix = type_def.arg_str or "(3)"
+        self.scale = type_def.values[0] if type_def.values else 3
         self.prec = 10**self.scale
         self.unit = np_date_types.get(self.scale)
         if len(type_def.values) > 1:
@@ -818,12 +819,13 @@ class Time64(TimeBase):
     scale: int
     precision: int
     unit: str | None
-    _type_args = _TypeArgs(1, 1, integer_bounds=((0, 0, 9),))
+    _type_args = _TypeArgs(0, 1, integer_bounds=((0, 0, 9),))
 
     def __init__(self, type_def):
         super().__init__(type_def)
-        self._name_suffix = type_def.arg_str
-        scale = type_def.values[0]
+        # Like the server, read Time64 with no precision as Time64(3)
+        self._name_suffix = type_def.arg_str or "(3)"
+        scale = type_def.values[0] if type_def.values else 3
         if not isinstance(scale, int) or scale < 0 or scale > 9:
             raise ProgrammingError(f"Unsupported Time64 scale {scale}; expected a value from 0 through 9.")
         self.scale = scale

@@ -422,14 +422,15 @@ class Decimal(ClickHouseType):
     __slots__ = "prec", "scale", "_mult", "_zeros", "byte_size", "_array_type"
     python_type = decimal.Decimal
     dec_size = 0
-    _type_args = _TypeArgs(2, 2, integer_bounds=((0, 1, 76), (1, 0, 76)))
+    _type_args = _TypeArgs(0, 2, integer_bounds=((0, 1, 76), (1, 0, 76)))
 
     @classmethod
     def build(cls: type["Decimal"], type_def: TypeDef):
         size = cls.dec_size
         if size == 0:
-            prec = type_def.values[0]
-            scale = type_def.values[1]
+            # Like the server, read Decimal as Decimal(10, 0) and Decimal(P) as Decimal(P, 0)
+            prec = type_def.values[0] if type_def.values else 10
+            scale = type_def.values[1] if len(type_def.values) > 1 else 0
             size = decimal_size(prec)
         else:
             prec = decimal_prec[size]
