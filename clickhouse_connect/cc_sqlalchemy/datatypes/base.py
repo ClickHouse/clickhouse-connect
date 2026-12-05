@@ -1,11 +1,14 @@
 import logging
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone, tzinfo
-from typing import Any, TypeAlias
+from enum import Enum
+from numbers import Integral
+from typing import Any, Literal, TypeAlias
 
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.exc import CompileError
-from sqlalchemy.sql.sqltypes import ARRAY, TypeDecorator, TypeEngine
+from sqlalchemy.sql import sqltypes
+from sqlalchemy.sql.sqltypes import ARRAY, TupleType, TypeDecorator, TypeEngine
 
 from clickhouse_connect import common
 from clickhouse_connect.datatypes.base import EMPTY_TYPE_DEF, ClickHouseType, TypeDef
@@ -20,11 +23,115 @@ from clickhouse_connect.driver.binding import (
     _named_tuple_values,
     str_query_value,
 )
+from clickhouse_connect.driver.exceptions import DataError
 
 logger = logging.getLogger(__name__)
 _QueryValueSignature: TypeAlias = (
     bool | tuple[str, tuple["_QueryValueSignature", ...]] | tuple[str, tuple["_QueryValueSignature", ...], tuple[str, ...]]
 )
+_IntValidationSpec: TypeAlias = (
+    tuple[Literal["int"], str]
+    | tuple[Literal["array"], "_IntValidationSpec"]
+    | tuple[Literal["tuple"], tuple["_IntValidationSpec | None", ...]]
+    | tuple[Literal["named_tuple"], tuple["_IntValidationSpec | None", ...], tuple[str, ...]]
+    | tuple[Literal["map"], "_IntValidationSpec | None", "_IntValidationSpec | None"]
+)
+
+_CH_INT_BOUNDS: dict[str, tuple[int, int]] = {}
+for _bits in (8, 16, 32, 64, 128, 256):
+    _CH_INT_BOUNDS[f"Int{_bits}"] = (-(1 << (_bits - 1)), (1 << (_bits - 1)) - 1)
+    _CH_INT_BOUNDS[f"UInt{_bits}"] = (0, (1 << _bits) - 1)
+
+
+def _ch_int_validation_spec(ch_type: ClickHouseType | None) -> _IntValidationSpec | None:
+    """Build a structural integer bounds spec for a ClickHouseType."""
+    if ch_type is None:
+        return None
+    if ch_type.base_type in _CH_INT_BOUNDS:
+        return ("int", ch_type.base_type)
+    if isinstance(ch_type, Array):
+        child = _ch_int_validation_spec(ch_type.element_type)
+        return ("array", child) if child is not None else None
+    if isinstance(ch_type, Tuple):
+        children = tuple(_ch_int_validation_spec(element) for element in ch_type.element_types)
+        if not any(children):
+            return None
+        if ch_type.element_names:
+            return ("named_tuple", children, ch_type.element_names)
+        return ("tuple", children)
+    if isinstance(ch_type, Map):
+        key_spec = _ch_int_validation_spec(ch_type.key_type)
+        value_spec = _ch_int_validation_spec(ch_type.value_type)
+        if key_spec is None and value_spec is None:
+            return None
+        return ("map", key_spec, value_spec)
+    return None
+
+
+def _bind_int_validation_spec(sqla_type: TypeEngine[Any]) -> _IntValidationSpec | None:
+    """Build a structural integer bounds spec matching ChStatementCompiler placeholder mapping."""
+    if isinstance(sqla_type, ChSqlaType):
+        return _ch_int_validation_spec(sqla_type.ch_type)
+    if isinstance(sqla_type, TupleType):
+        children = tuple(_bind_int_validation_spec(element) for element in sqla_type.types)
+        return ("tuple", children) if any(children) else None
+    # Subtypes must be checked before Integer, matching _ch_type_name.
+    if isinstance(sqla_type, sqltypes.SmallInteger):
+        return ("int", "Int16")
+    if isinstance(sqla_type, sqltypes.BigInteger):
+        return ("int", "Int64")
+    if isinstance(sqla_type, sqltypes.Integer):
+        return ("int", "Int32")
+    return None
+
+
+def _validate_int_spec(spec: _IntValidationSpec, value: Any, param_name: str) -> None:
+    """Reject integers outside their target ClickHouse fixed-width type bounds before server binding."""
+    if value is None:
+        return
+    if spec[0] == "int":
+        type_name = spec[1]
+        if isinstance(value, Enum):
+            value = value.value
+        if isinstance(value, Integral):
+            int_val = int(value)
+            min_val, max_val = _CH_INT_BOUNDS[type_name]
+            if int_val < min_val or int_val > max_val:
+                raise DataError(f"Parameter {param_name!r} value {int_val} is out of range for {type_name} [{min_val}, {max_val}]")
+        return
+    if spec[0] == "array":
+        if isinstance(value, (list, tuple)):
+            elem_spec = spec[1]
+            for item in value:
+                _validate_int_spec(elem_spec, item, param_name)
+        return
+    if spec[0] == "named_tuple":
+        children, names = spec[1], spec[2]
+        if isinstance(value, Mapping):
+            for name, field_spec in zip(names, children):
+                if field_spec is not None and name in value:
+                    _validate_int_spec(field_spec, value[name], param_name)
+            return
+        if isinstance(value, tuple) and len(value) == len(children):
+            for field_spec, item in zip(children, value):
+                if field_spec is not None:
+                    _validate_int_spec(field_spec, item, param_name)
+        return
+    if spec[0] == "tuple":
+        children = spec[1]
+        if isinstance(value, tuple) and len(value) == len(children):
+            for field_spec, item in zip(children, value):
+                if field_spec is not None:
+                    _validate_int_spec(field_spec, item, param_name)
+        return
+    if spec[0] == "map":
+        key_spec, value_spec = spec[1], spec[2]
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                if key_spec is not None:
+                    _validate_int_spec(key_spec, key, param_name)
+                if value_spec is not None:
+                    _validate_int_spec(value_spec, item, param_name)
 
 
 class _DateTime64QueryParam(DT64Param):
