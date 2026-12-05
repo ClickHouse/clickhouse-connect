@@ -11,6 +11,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Type names `Decimal(P)`, bare `Decimal`, bare `DateTime64` and bare `Time64`, which the server reads as `Decimal(P, 0)`, `Decimal(10, 0)`, `DateTime64(3)` and `Time64(3)`, now work in `column_type_names`, `create_insert_context` and `typed_variant`, also inside `Nullable`, `Array`, `Map` and `Tuple`. Before, they raised `IndexError: tuple index out of range`. Closes [#1327](https://github.com/ClickHouse/clickhouse-connect/issues/1327) and [#1331](https://github.com/ClickHouse/clickhouse-connect/issues/1331).
 - SQLAlchemy reflection returns an empty column list for a parameterized view when ClickHouse cannot infer columns without arguments. Previously, the server error could also abort Alembic autogenerate.
 - With the Rust codec, `query_df` and `query_df_stream` now read columns such as `SimpleAggregateFunction(f, Nullable(SimpleAggregateFunction(g, Int32)))`, including integer and interval values. Before, these queries could raise `TypeError: data type 'SimpleAggregateFunction' not understood`. With `use_extended_dtypes=False`, blocks with no NULLs keep their integer width, as with the Python codec. Deeper alias chains need `clickhouse-connect-core` 0.3.0 or later.
 - An async stream that is dropped before it is fully read now closes its response and releases its connection. Before, `AsyncClient.close()` could hang, and so could interpreter exit for Arrow streams.

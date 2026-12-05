@@ -28,8 +28,8 @@ def test_type_argument_metadata():
         "AggregateFunction": _TypeArgs(1, None, variadic_nested=1),
         "Array": _TypeArgs(1, 1, nested=(0,)),
         "DateTime": _TypeArgs(0, 1),
-        "DateTime64": _TypeArgs(1, 2, integer_bounds=((0, 0, 9),)),
-        "Decimal": _TypeArgs(2, 2, integer_bounds=((0, 1, 76), (1, 0, 76))),
+        "DateTime64": _TypeArgs(0, 2, integer_bounds=((0, 0, 9),)),
+        "Decimal": _TypeArgs(0, 2, integer_bounds=((0, 1, 76), (1, 0, 76))),
         "Decimal32": _TypeArgs(1, 1, integer_bounds=((0, 0, 9),)),
         "Decimal64": _TypeArgs(1, 1, integer_bounds=((0, 0, 18),)),
         "Decimal128": _TypeArgs(1, 1, integer_bounds=((0, 0, 38),)),
@@ -48,7 +48,7 @@ def test_type_argument_metadata():
         "Nested": _TypeArgs(1, None, variadic_nested=0),
         "QBit": _TypeArgs(2, 2, nested=(0,), integer_bounds=((1, 1, None),)),
         "SimpleAggregateFunction": _TypeArgs(2, 2, nested=(1,)),
-        "Time64": _TypeArgs(1, 1, integer_bounds=((0, 0, 9),)),
+        "Time64": _TypeArgs(0, 1, integer_bounds=((0, 0, 9),)),
         "Tuple": _TypeArgs(0, None, variadic_nested=0),
         "Variant": _TypeArgs(1, None, variadic_nested=0),
     }
@@ -80,6 +80,35 @@ def test_names():
     assert array_type.name == "Array(Nullable(FixedString(50)))"
     array_type = gfn("Array(Enum8('user_name' = 1, 'ip_address' = -2, 'forwarded_ip_address' = 3, 'client_key' = 4))")
     assert array_type.name == ("Array(Enum8('ip_address' = -2, 'user_name' = 1, 'forwarded_ip_address' = 3, 'client_key' = 4))")
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("Decimal(9)", "Decimal(9, 0)"),
+        ("Decimal(38)", "Decimal(38, 0)"),
+        ("Decimal", "Decimal(10, 0)"),
+        ("Nullable(Decimal(9))", "Nullable(Decimal(9, 0))"),
+        ("Array(Decimal)", "Array(Decimal(10, 0))"),
+        ("DateTime64", "DateTime64(3)"),
+        ("Nullable(DateTime64)", "Nullable(DateTime64(3))"),
+        ("Time64", "Time64(3)"),
+        ("Array(Time64)", "Array(Time64(3))"),
+    ],
+)
+def test_short_type_names(name, expected):
+    # The server reads Decimal(P) as Decimal(P, 0), Decimal as Decimal(10, 0),
+    # and DateTime64 and Time64 with no precision as precision 3
+    assert gfn(name).name == expected
+
+
+def test_short_type_names_scale():
+    assert (gfn("Decimal(9)").prec, gfn("Decimal(9)").scale) == (9, 0)
+    assert (gfn("Decimal").prec, gfn("Decimal").scale) == (10, 0)
+    assert gfn("DateTime64").scale == 3
+    assert gfn("Time64").scale == 3
+    for name in ("Map(String, Decimal(18))", "Tuple(Decimal(9), Int8)", "Tuple(DateTime64, Int8)", "Map(String, Time64)"):
+        gfn(name)
 
 
 def test_nested_parse():
