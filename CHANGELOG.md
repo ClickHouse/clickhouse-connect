@@ -11,6 +11,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- SQLAlchemy `values()` now back quotes a column name that is not a plain identifier, such as `test id`, `a,b`, `f(x)` or a name with a non-ASCII letter, in the structure argument of the ClickHouse `VALUES` table function. Before, the server could not parse the structure, so the query failed or returned the structure string as an extra row. Plain names such as `id` are written as before. Closes [#1295](https://github.com/ClickHouse/clickhouse-connect/issues/1295).
 - SQLAlchemy reflection returns an empty column list for a parameterized view when ClickHouse cannot infer columns without arguments. Previously, the server error could also abort Alembic autogenerate.
 - With the Rust codec, `query_df` and `query_df_stream` now read columns such as `SimpleAggregateFunction(f, Nullable(SimpleAggregateFunction(g, Int32)))`, including integer and interval values. Before, these queries could raise `TypeError: data type 'SimpleAggregateFunction' not understood`. With `use_extended_dtypes=False`, blocks with no NULLs keep their integer width, as with the Python codec. Deeper alias chains need `clickhouse-connect-core` 0.3.0 or later.
 - An async stream that is dropped before it is fully read now closes its response and releases its connection. Before, `AsyncClient.close()` could hang, and so could interpreter exit for Arrow streams.

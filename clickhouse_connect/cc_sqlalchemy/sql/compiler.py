@@ -1,3 +1,5 @@
+import re
+
 from sqlalchemy import util
 from sqlalchemy.exc import ArgumentError, CompileError
 from sqlalchemy.sql import elements, sqltypes
@@ -7,7 +9,7 @@ from sqlalchemy.util import memoized_property
 
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import ChSqlaType, _unwrap_dialect_type
 from clickhouse_connect.cc_sqlalchemy.sql import format_table
-from clickhouse_connect.driver.binding import _is_binary_bind_name, _is_valid_bind_name, format_str
+from clickhouse_connect.driver.binding import _format_identifier, _is_binary_bind_name, _is_valid_bind_name, format_str
 
 
 def _find_outermost_marker(text, markers):
@@ -94,6 +96,14 @@ def _is_ch_literal_type(sqla_type, dialect):
     if isinstance(effective_type, sqltypes.ARRAY):
         return _is_ch_literal_type(effective_type.item_type, dialect)
     return False
+
+
+_PLAIN_COLUMN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _values_column_name(name: str) -> str:
+    """Back quote a VALUES structure column name unless it is a plain identifier."""
+    return name if _PLAIN_COLUMN_NAME.match(name) else _format_identifier(name)
 
 
 class ChStatementCompiler(SQLCompiler):
@@ -223,7 +233,7 @@ class ChStatementCompiler(SQLCompiler):
         if getattr(element, "_independent_ctes", None):
             self._dispatch_independent_ctes(element, kw)
 
-        structure = ", ".join(f"{col.name} {_resolve_ch_type_name(col.type)}" for col in element.columns)
+        structure = ", ".join(f"{_values_column_name(col.name)} {_resolve_ch_type_name(col.type)}" for col in element.columns)
 
         kw.setdefault("literal_binds", element.literal_binds)
         tuples = ", ".join(
