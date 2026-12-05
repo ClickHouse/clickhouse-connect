@@ -1,4 +1,5 @@
 use super::*;
+use pyo3::exceptions::PyAttributeError;
 
 #[derive(Clone, Copy)]
 enum NumpyByteOrder {
@@ -760,9 +761,76 @@ impl_fast_temporal!(
     |value: i64, _ch_type: &ChType, fast_limit: i64| { value.unsigned_abs() <= fast_limit as u64 }
 );
 
-pub(super) fn date_days(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<i64> {
+enum DateInputMode {
+    Date,
+    DateTime,
+    LowCardinalityDateTime(Py<PyAny>),
+}
+
+#[derive(Default)]
+pub(super) struct DateScalarProbe {
+    mode: Option<DateInputMode>,
+    epoch: Option<Py<PyAny>>,
+}
+
+impl DateScalarProbe {
+    pub(super) fn new(ch_type: &ChType) -> Option<Self> {
+        matches!(ch_type, ChType::Date | ChType::Date32).then(Self::default)
+    }
+
+    pub(super) fn convert_low_cardinality(
+        &mut self,
+        ch_type: &ChType,
+        value: &Bound<'_, PyAny>,
+        column: &str,
+        row: usize,
+    ) -> PyResult<Scalar> {
+        if self.mode.is_none() && value.is_instance_of::<PyDateTime>() {
+            self.mode = Some(DateInputMode::LowCardinalityDateTime(
+                value.clone().unbind(),
+            ));
+        }
+        self.convert(ch_type, value, column, row)
+    }
+
+    #[inline(never)]
+    pub(super) fn convert(
+        &mut self,
+        ch_type: &ChType,
+        value: &Bound<'_, PyAny>,
+        column: &str,
+        row: usize,
+    ) -> PyResult<Scalar> {
+        let days = date_days(value, &mut self.mode, &mut self.epoch, column, row)?;
+        date_scalar(ch_type, days, column, row)
+    }
+}
+
+fn date_scalar(ch_type: &ChType, days: i64, column: &str, row: usize) -> PyResult<Scalar> {
+    match ch_type {
+        ChType::Date => u16::try_from(days).map(Scalar::Date).map_err(|_| {
+            PyValueError::new_err(format!(
+                "column {column:?} row {row} Date value {days} is outside UInt16 range"
+            ))
+        }),
+        ChType::Date32 => i32::try_from(days).map(Scalar::Date32).map_err(|_| {
+            PyValueError::new_err(format!(
+                "column {column:?} row {row} Date32 value {days} is outside Int32 range"
+            ))
+        }),
+        _ => Err(PyValueError::new_err("internal Date scalar type mismatch")),
+    }
+}
+
+fn date_days(
+    value: &Bound<'_, PyAny>,
+    mode: &mut Option<DateInputMode>,
+    epoch: &mut Option<Py<PyAny>>,
+    column: &str,
+    row: usize,
+) -> PyResult<i64> {
     // Precedence: int (incl. subclasses) -> date/datetime instance -> duck
-    // tail (__index__, then toordinal). Cheap type checks avoid constructing
+    // tail (__index__, then toordinal, then value - epoch). Cheap type checks avoid constructing
     // a TypeError per value; an object that is both a date instance and
     // int-convertible resolves as a date here. PyDate_Check also matches
     // datetime, a date subclass, like the tail's toordinal call.
@@ -774,21 +842,71 @@ pub(super) fn date_days(value: &Bound<'_, PyAny>, column: &str, row: usize) -> P
             .map_err(|_| conversion_error(column, row, "Date"));
     }
     if value.is_instance_of::<PyDate>() {
+        mode.get_or_insert_with(|| {
+            if value.is_instance_of::<PyDateTime>() {
+                DateInputMode::DateTime
+            } else {
+                DateInputMode::Date
+            }
+        });
         let ordinal = value
-            .call_method0("toordinal")
+            .call_method0(intern!(value.py(), "toordinal"))
             .and_then(|o| o.extract::<i64>())
             .map_err(|_| conversion_error(column, row, "Date"))?;
-        return Ok(ordinal - EPOCH_DATE_ORDINAL);
+        return ordinal
+            .checked_sub(EPOCH_DATE_ORDINAL)
+            .ok_or_else(|| conversion_error(column, row, "Date"));
     }
     // Duck-typed tail, e.g. numpy ints via __index__.
-    if let Ok(days) = value.extract::<i64>() {
-        return Ok(days);
+    // SAFETY: value is a valid object pointer.
+    if unsafe { ffi::PyIndex_Check(value.as_ptr()) } != 0 {
+        if let Ok(days) = value.extract::<i64>() {
+            return Ok(days);
+        }
     }
-    let ordinal = value
-        .call_method0("toordinal")
-        .and_then(|o| o.extract::<i64>())
+    let mode = mode.get_or_insert(DateInputMode::Date);
+    let method = value
+        .getattr_opt(intern!(value.py(), "toordinal"))
         .map_err(|_| conversion_error(column, row, "Date"))?;
-    Ok(ordinal - EPOCH_DATE_ORDINAL)
+    if let Some(method) = method {
+        match method.call0().and_then(|ordinal| ordinal.extract::<i64>()) {
+            Ok(ordinal) => {
+                return ordinal
+                    .checked_sub(EPOCH_DATE_ORDINAL)
+                    .ok_or_else(|| conversion_error(column, row, "Date"));
+            }
+            Err(error)
+                if error.is_instance_of::<PyAttributeError>(value.py())
+                    || error.is_instance_of::<PyValueError>(value.py()) => {}
+            Err(_) => return Err(conversion_error(column, row, "Date")),
+        }
+    }
+    let py = value.py();
+    let epoch = match epoch {
+        Some(epoch) => epoch,
+        cached => {
+            let datetime_epoch = match mode {
+                DateInputMode::DateTime => true,
+                DateInputMode::LowCardinalityDateTime(first) => {
+                    let first = first.bind(py);
+                    first.getattr(intern!(py, "tzinfo"))?.is_none()
+                        || first.call_method0(intern!(py, "utcoffset"))?.is_none()
+                }
+                DateInputMode::Date => false,
+            };
+            let epoch = if datetime_epoch {
+                PyDateTime::new(py, 1970, 1, 1, 0, 0, 0, 0, None)?.into_any()
+            } else {
+                PyDate::new(py, 1970, 1, 1)?.into_any()
+            };
+            cached.insert(epoch.unbind())
+        }
+    };
+    value
+        .sub(epoch.bind(py))
+        .and_then(|delta| delta.getattr(intern!(py, "days")))
+        .and_then(|days| days.extract::<i64>())
+        .map_err(|_| conversion_error(column, row, "Date"))
 }
 
 pub(super) fn datetime_seconds(
@@ -842,16 +960,15 @@ pub(super) fn datetime64_ticks(
             .map_err(|_| conversion_error(column, row, "DateTime64"));
     }
     if value.is_instance_of::<PyDateTime>() {
-        let secs = dt64_timestamp_secs(value, column, row)?;
         // is_instance_of imported the datetime C API, so the raw exact check
         // and struct accessor are safe. A subclass may override the
         // microsecond attribute, so only an exact datetime skips the getattr.
-        let micros = if unsafe { ffi::PyDateTime_CheckExact(value.as_ptr()) } != 0 {
-            i64::from(unsafe { ffi::PyDateTime_DATE_GET_MICROSECOND(value.as_ptr()) })
-        } else {
-            dt64_microsecond(value, column, row)?
-        };
-        return dt64_ticks_math(secs, micros, precision, column, row);
+        if unsafe { ffi::PyDateTime_CheckExact(value.as_ptr()) } != 0 {
+            let secs = dt64_timestamp_secs(value, column, row)?;
+            let micros = i64::from(unsafe { ffi::PyDateTime_DATE_GET_MICROSECOND(value.as_ptr()) });
+            return dt64_ticks_math(secs, micros, 0, precision, column, row);
+        }
+        return dt64_fractional_ticks(value, precision, column, row);
     }
 
     if let Ok(ticks) = value.extract::<i64>() {
@@ -868,30 +985,65 @@ pub(super) fn datetime64_ticks(
         }
     }
 
-    let value = if let Ok(s) = value.cast::<PyString>() {
-        py.import("datetime")?
+    if let Ok(s) = value.cast::<PyString>() {
+        let value = py
+            .import("datetime")?
             .getattr("datetime")?
-            .call_method1("fromisoformat", (s.to_str()?,))?
-    } else {
-        value.clone()
-    };
+            .call_method1("fromisoformat", (s.to_str()?,))?;
+        let secs = dt64_timestamp_secs(&value, column, row)?;
+        let micros = dt64_microsecond(&value, column, row)?;
+        return dt64_ticks_math(secs, micros, 0, precision, column, row);
+    }
 
-    let secs = dt64_timestamp_secs(&value, column, row)?;
-    let micros = dt64_microsecond(&value, column, row)?;
-    dt64_ticks_math(secs, micros, precision, column, row)
+    dt64_fractional_ticks(value, precision, column, row)
+}
+
+fn dt64_fractional_ticks(
+    value: &Bound<'_, PyAny>,
+    precision: u8,
+    column: &str,
+    row: usize,
+) -> PyResult<i64> {
+    let timestamp = dt64_timestamp(value, column, row)?;
+    let micros = dt64_microsecond(value, column, row)?;
+    let nanos = value
+        .getattr_opt(intern!(value.py(), "nanosecond"))
+        .and_then(|nanos| nanos.map(|nanos| nanos.extract::<i64>()).transpose())
+        .map_err(|_| conversion_error(column, row, "DateTime64"))?;
+    let secs = match nanos {
+        Some(nanos) => {
+            let fraction = i128::from(micros) * 1_000 + i128::from(nanos);
+            finite_trunc_to_i64(
+                (timestamp - fraction as f64 / 1_000_000_000.0).round_ties_even(),
+                column,
+                row,
+                "DateTime64",
+            )?
+        }
+        None => finite_floor_to_i64(timestamp, column, row, "DateTime64")?,
+    };
+    dt64_ticks_math(secs, micros, nanos.unwrap_or(0), precision, column, row)
+}
+
+fn dt64_timestamp(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<f64> {
+    value
+        .call_method0(intern!(value.py(), "timestamp"))
+        .and_then(|o| o.extract::<f64>())
+        .map_err(|_| conversion_error(column, row, "DateTime64"))
 }
 
 fn dt64_timestamp_secs(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<i64> {
-    let secs = value
-        .call_method0("timestamp")
-        .and_then(|o| o.extract::<f64>())
-        .map_err(|_| conversion_error(column, row, "DateTime64"))?;
-    finite_floor_to_i64(secs, column, row, "DateTime64")
+    finite_floor_to_i64(
+        dt64_timestamp(value, column, row)?,
+        column,
+        row,
+        "DateTime64",
+    )
 }
 
 fn dt64_microsecond(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<i64> {
     value
-        .getattr("microsecond")
+        .getattr(intern!(value.py(), "microsecond"))
         .and_then(|o| o.extract::<i64>())
         .map_err(|_| conversion_error(column, row, "DateTime64"))
 }
@@ -899,6 +1051,7 @@ fn dt64_microsecond(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyRes
 fn dt64_ticks_math(
     secs: i64,
     micros: i64,
+    nanos: i64,
     precision: u8,
     column: &str,
     row: usize,
@@ -909,22 +1062,22 @@ fn dt64_ticks_math(
         )));
     }
     let scale = 10i128.pow(u32::from(precision));
-    let total_micros = i128::from(secs)
-        .checked_mul(1_000_000)
-        .and_then(|v| v.checked_add(i128::from(micros)))
+    let total_nanos = i128::from(secs)
+        .checked_mul(1_000_000_000)
+        .and_then(|v| v.checked_add(i128::from(micros) * 1_000 + i128::from(nanos)))
         .ok_or_else(|| {
             PyValueError::new_err(format!(
                 "column {column:?} row {row} DateTime64 value overflows"
             ))
         })?;
-    let ticks = total_micros
+    let ticks = total_nanos
         .checked_mul(scale)
         .ok_or_else(|| {
             PyValueError::new_err(format!(
                 "column {column:?} row {row} DateTime64 value overflows"
             ))
         })?
-        .div_euclid(1_000_000);
+        .div_euclid(1_000_000_000);
     i64::try_from(ticks).map_err(|_| {
         PyValueError::new_err(format!(
             "column {column:?} row {row} DateTime64 value {ticks} is outside Int64 range"

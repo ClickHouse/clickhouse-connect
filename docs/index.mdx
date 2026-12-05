@@ -25,7 +25,7 @@ ClickHouse Connect is a core database driver providing interoperability with a w
 If you are upgrading from 0.15.x or earlier, see the [1.0 migration guide](https://github.com/ClickHouse/clickhouse-connect/blob/main/MIGRATION.md).
 
 <Note>
-The standard ClickHouse Connect clients use the HTTP interface. This supports HTTP load balancers, proxies, and common enterprise network controls. ClickHouse Connect also has an experimental in-process [chDB](#embedded-chdb-backend) backend.
+The standard ClickHouse Connect clients use the HTTP interface. This supports HTTP load balancers, proxies, and common enterprise network controls. ClickHouse Connect also has an experimental in-process [chDB](#embedded-chdb-backend) backend and an experimental [native TCP interface](#native-tcp-interface).
 </Note>
 
 ## Requirements and compatibility {#requirements-and-compatibility}
@@ -62,6 +62,7 @@ pip install "clickhouse-connect[sqlalchemy-async]" # Async SQLAlchemy dialect
 pip install "clickhouse-connect[alembic]"    # SQLAlchemy and Alembic
 pip install "clickhouse-connect[chdb]"       # Embedded chDB backend
 pip install "clickhouse-connect[rust]"       # Experimental Rust codec
+pip install "clickhouse-connect[tcp]"        # Experimental native TCP interface
 pip install "clickhouse-connect[lz4]"        # lz4 compression on Python 3.14+
 pip install "clickhouse-connect[tzdata]"     # IANA time zones on minimal systems
 ```
@@ -189,3 +190,18 @@ with clickhouse_connect.get_client(interface="chdb") as client:
 ```
 
 The default database is in memory. Pass `path="/data/my_chdb"` or use `dsn="chdb:///data/my_chdb"` for persistent storage. chDB allows one engine path per process. It does not support the async client or external data.
+
+## Native TCP interface {#native-tcp-interface}
+
+The experimental native TCP interface connects to the ClickHouse native protocol port, 9000 by default, instead of the HTTP port. Install the `tcp` extra, which needs `clickhouse-connect-core` 0.3.0 or later, then select the interface with `interface="tcp"` or a `tcp://` DSN:
+
+```python
+import clickhouse_connect
+
+with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
+    result = client.query("SELECT number FROM numbers(3)")
+    print(result.result_rows)
+    # Output: [(0,), (1,), (2,)]
+```
+
+Only the synchronous client supports TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression, inserts through the insert methods, raw and Arrow methods, and external data are not available yet. Defaults and some behaviors may still change while the interface is experimental. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.

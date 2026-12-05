@@ -18,6 +18,8 @@ For local development, you can also start ClickHouse with the included [Docker C
 ClickHouse Connect uses the ClickHouse HTTP interface for maximum compatibility. An experimental
 [chDB](https://clickhouse.com/docs/chdb) backend is also available for running queries against an embedded
 in-process engine with `get_client(interface='chdb')`. Install it with `pip install clickhouse-connect[chdb]`.
+An experimental native TCP interface is available with `get_client(interface='tcp')`. It needs
+`clickhouse-connect-core` 0.3.0 or later, which `pip install clickhouse-connect[tcp]` installs.
 
 ### Installation
 

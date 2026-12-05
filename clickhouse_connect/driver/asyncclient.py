@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import ssl
 import sys
 import uuid
 from base64 import b64encode
@@ -37,7 +37,6 @@ from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_NAMES, _HTTP
 from clickhouse_connect.driver.common import (
     ShowClickHouseErrors,
     StreamContext,
-    coerce_bool,
     coerce_show_clickhouse_errors,
     dict_copy,  # noqa: F401  (compatibility re-export)
     format_uri_host,
@@ -52,7 +51,13 @@ from clickhouse_connect.driver.query import (
     TzSource,
 )
 from clickhouse_connect.driver.rustcodec import NativeCodec, _make_native_transform
-from clickhouse_connect.driver.streaming import StreamingResponseSource, _drain_buffered_chunks, start_streaming_response
+from clickhouse_connect.driver.streaming import (
+    StreamingResponseSource,
+    _drain_buffered_chunks,
+    _run_on_loop,
+    _watch_stream,
+    start_streaming_response,
+)
 from clickhouse_connect.driver.summary import QuerySummary  # noqa: F401  (compatibility re-export)
 from clickhouse_connect.driver.transform import NativeTransform
 from clickhouse_connect.driver.types import Closable
@@ -153,9 +158,7 @@ class AsyncClient(AsyncBackendClient):
         self.headers = {}
 
         if interface == "https":
-            if isinstance(verify, str) and verify.lower() == "proxy":
-                verify = True
-                tls_mode = tls_mode or "proxy"
+            verify, tls_mode = httputil._normalize_tls_options(verify, tls_mode)
 
         # The initial token from token_provider is resolved in _initialize()
 
@@ -211,15 +214,7 @@ class AsyncClient(AsyncBackendClient):
 
         ssl_context = None
         if interface == "https":
-            ssl_context = ssl.create_default_context()
-            ssl_verify = verify if isinstance(verify, bool) else coerce_bool(verify)
-            if not ssl_verify:
-                ssl_context.check_hostname = False
-                ssl_context.verify_mode = ssl.CERT_NONE
-            elif ca_cert:
-                ssl_context.load_verify_locations(httputil.resolve_ca_cert(ca_cert))
-            if client_cert:
-                ssl_context.load_cert_chain(client_cert, client_cert_key)
+            ssl_context = httputil._create_ssl_context(verify, ca_cert, client_cert, client_cert_key)
 
         connector_kwargs: dict[str, Any] = {
             "limit": connector_limit,
@@ -396,6 +391,7 @@ class AsyncClient(AsyncBackendClient):
 
     def _raw_stream_context(self, result: object) -> StreamContext:
         response = cast(aiohttp.ClientResponse, result)
+        loop = asyncio.get_running_loop()
 
         async def byte_iterator():
             try:
@@ -407,13 +403,21 @@ class AsyncClient(AsyncBackendClient):
                 raise
 
         class _RawStreamSource(Closable):
-            def close(self):
-                try:
-                    response.close()
-                finally:
-                    release_lease(response)
+            def close(self) -> None:
+                def cleanup() -> None:
+                    try:
+                        if not response.closed:
+                            response.close()
+                    finally:
+                        release_lease(response)
 
-        return StreamContext(_RawStreamSource(), byte_iterator())
+                if not _run_on_loop(loop, cleanup):
+                    cleanup()
+
+        source = _RawStreamSource()
+        stream = StreamContext(source, byte_iterator())
+        stream._abandon = _watch_stream(stream, source)
+        return stream
 
     async def _open_arrow_stream(
         self,

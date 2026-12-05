@@ -8,7 +8,7 @@ license: Apache-2.0
 repository: https://github.com/ClickHouse/clickhouse-connect
 packageRegistry: pypi
 slug: /integrations/python
-transports: [HTTP]
+transports: [HTTP, Native TCP]
 formats: [Native, RowBinary, Arrow, Parquet, JSONEachRow, CSV, TSV]
 ecosystem: [Apache Arrow, Pandas, SQLAlchemy, Alembic, Superset]
 install:

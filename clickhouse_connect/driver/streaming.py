@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import queue
+import sys
 import threading
 import weakref
 import zlib
@@ -30,6 +31,58 @@ if "br" in available_compression:
     import brotli
 else:
     brotli = None
+
+
+def _run_on_loop(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) -> bool:
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is loop:
+        callback()
+        return True
+    try:
+        loop.call_soon_threadsafe(callback)
+    except RuntimeError:
+        return False
+    return True
+
+
+class _AbandonedStreamClose:
+    def __init__(self, source: Closable):
+        self.source: Closable | None = source
+
+    def __call__(self) -> None:
+        source, self.source = self.source, None
+        try:
+            if source is not None:
+                source.close()
+        except Exception:
+            logger.debug("Error closing an abandoned stream", exc_info=True)
+
+    def __del__(self) -> None:
+        # A closing loop can discard the scheduled callback.
+        if self.source is not None and not sys.is_finalizing():
+            try:
+                threading.Thread(target=self, daemon=True).start()
+            except RuntimeError:
+                pass
+
+
+def _close_abandoned_stream(loop: asyncio.AbstractEventLoop, source: Closable) -> None:
+    close = _AbandonedStreamClose(source)
+    try:
+        # GC can invoke this callback while the current thread holds a queue lock.
+        if loop.is_running():
+            loop.call_soon_threadsafe(close)
+    except RuntimeError:
+        pass
+
+
+def _watch_stream(owner: object, source: Closable) -> weakref.finalize:
+    finalizer = weakref.finalize(owner, _close_abandoned_stream, asyncio.get_running_loop(), source)
+    finalizer.atexit = False  # type: ignore[misc]  # Mypy misses this writable property on the slotted class.
+    return finalizer
 
 
 def _drain_buffered_chunks(response: object) -> list[bytes]:
@@ -78,31 +131,27 @@ class StreamingResponseSource(Closable):
         self._producer_completed = False
         self._lease_lock = threading.Lock()
         self._lease_released = False
+        self._abandon: weakref.finalize | None = None
+
+    def _watch_owner(self, owner: object) -> None:
+        with self._lease_lock:
+            if not self._lease_released:
+                self._abandon = _watch_stream(owner, self)
 
     def _release_lease(self):
         with self._lease_lock:
             if self._lease_released:
                 return
             self._lease_released = True
+            finalizer, self._abandon = self._abandon, None
+        if finalizer is not None:
+            finalizer.detach()
         release = getattr(self.response, "_lease_release", None)
         if release is None:
             return
         loop = self._loop
-        if loop is not None and not loop.is_closed():
-            try:
-                current_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                current_loop = None
-            if current_loop is loop:
-                release()
-                return
-            try:
-                loop.call_soon_threadsafe(release)
-            except RuntimeError:
-                pass
-            else:
-                return
-        release()
+        if loop is None or not _run_on_loop(loop, release):
+            release()
 
     @staticmethod
     def _retrieve_producer_task_result(task: asyncio.Task) -> None:
@@ -269,9 +318,10 @@ class StreamingResponseSource(Closable):
 
     def close(self):
         """Synchronous cleanup resources"""
+        loop = self._loop
 
         def cleanup():
-            if self._producer_task and not self._producer_task.done():
+            if loop is not None and not loop.is_closed() and self._producer_task and not self._producer_task.done():
                 self._producer_task.cancel()
             if self.response and not self.response.closed:
                 if not self._producer_completed:
@@ -283,9 +333,9 @@ class StreamingResponseSource(Closable):
             finally:
                 # Task cancellation and aiohttp response teardown must run on the event
                 # loop thread. close() is normally called from an executor thread.
-                if self._loop is not None and not self._loop.is_closed():
+                if loop is not None and not loop.is_closed():
                     try:
-                        self._loop.call_soon_threadsafe(cleanup)
+                        loop.call_soon_threadsafe(cleanup)
                     except RuntimeError:
                         cleanup()
                 else:
@@ -674,8 +724,9 @@ class ReadAheadSource(Closable):
     consumer thread.
     """
 
-    def __init__(self, source: ByteSource, maxsize: int = 16):
+    def __init__(self, source: ByteSource, maxsize: int = 16, *, close_source_first: bool = False):
         self.source: ByteSource | None = source
+        self._close_source_first = close_source_first
         self.exception_tag: str | None = getattr(source, "exception_tag", None)
         self.queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=maxsize)
         self._stop_event = threading.Event()
@@ -716,7 +767,18 @@ class ReadAheadSource(Closable):
             source = self.source
             if source is None:
                 raise RuntimeError("ReadAheadSource is closed")
-            self._gen_cache = _read_ahead_stream(weakref.ref(self), source, self.queue, self._stop_event)
+            chunks = _read_ahead_stream(weakref.ref(self), source, self.queue, self._stop_event)
+            if self._close_source_first:
+                stop_event = self._stop_event
+
+                def interruptible_chunks() -> Iterator[bytes]:
+                    yield from chunks
+                    if stop_event.is_set():
+                        raise OperationalError("The stream was closed")
+
+                self._gen_cache = interruptible_chunks()
+            else:
+                self._gen_cache = chunks
         return self._gen_cache
 
     def _drain(self):
@@ -733,6 +795,10 @@ class ReadAheadSource(Closable):
         self._stop_event.set()
         with self._release_lock:
             thread = self._thread
+        if self._close_source_first:
+            source = self._take_source()
+            if source is not None:
+                source.close()
         # A finalizer on the producer thread may run inside Queue.put while it holds the queue mutex.
         on_producer = thread is threading.current_thread()
         if thread is not None and not on_producer and thread.is_alive():

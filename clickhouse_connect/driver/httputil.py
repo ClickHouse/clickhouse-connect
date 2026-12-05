@@ -4,6 +4,7 @@ import http.client
 import logging
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ from urllib3.poolmanager import PoolManager, ProxyManager
 from urllib3.response import HTTPResponse
 
 from clickhouse_connect import common
+from clickhouse_connect.driver.common import coerce_bool
 from clickhouse_connect.driver.compression import _lz4_decompressor, _zstd_decompress, _zstd_decompressor, _ZstdError
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 
@@ -69,6 +71,47 @@ def resolve_ca_cert(ca_cert: str | None) -> str | None:
     return ca_cert
 
 
+def _normalize_tls_options(verify: bool | str, tls_mode: str | None) -> tuple[bool | str, str | None]:
+    if isinstance(verify, str) and verify.lower() == "proxy":
+        return True, tls_mode or "proxy"
+    return verify, tls_mode
+
+
+def _create_ssl_context(
+    verify: bool | str,
+    ca_cert: str | None,
+    client_cert: str | None,
+    client_cert_key: str | None,
+) -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    ssl_verify = verify if isinstance(verify, bool) else coerce_bool(verify)
+    if not ssl_verify:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    elif ca_cert:
+        context.load_verify_locations(resolve_ca_cert(ca_cert))
+    if client_cert:
+        context.load_cert_chain(client_cert, client_cert_key)
+    return context
+
+
+def _socket_options(
+    keep_interval: int = DEFAULT_KEEP_INTERVAL,
+    keep_count: int = DEFAULT_KEEP_COUNT,
+    keep_idle: int = DEFAULT_KEEP_IDLE,
+) -> list[tuple[int, int, int]]:
+    socket_options = core_socket_options.copy()
+    if getattr(socket, "TCP_KEEPINTVL", None) is not None:
+        socket_options.append((SOCKET_TCP, socket.TCP_KEEPINTVL, keep_interval))
+    if getattr(socket, "TCP_KEEPCNT", None) is not None:
+        socket_options.append((SOCKET_TCP, socket.TCP_KEEPCNT, keep_count))
+    if getattr(socket, "TCP_KEEPIDLE", None) is not None:
+        socket_options.append((SOCKET_TCP, socket.TCP_KEEPIDLE, keep_idle))  # type: ignore[attr-defined]
+    if sys.platform == "darwin":
+        socket_options.append((SOCKET_TCP, getattr(socket, "TCP_KEEPALIVE", 0x10), keep_interval))
+    return socket_options
+
+
 def get_pool_manager_options(
     keep_interval: int = DEFAULT_KEEP_INTERVAL,
     keep_count: int = DEFAULT_KEEP_COUNT,
@@ -79,15 +122,7 @@ def get_pool_manager_options(
     client_cert_key: str | None = None,
     **options,
 ) -> dict[str, Any]:
-    socket_options = core_socket_options.copy()
-    if getattr(socket, "TCP_KEEPINTVL", None) is not None:
-        socket_options.append((SOCKET_TCP, socket.TCP_KEEPINTVL, keep_interval))
-    if getattr(socket, "TCP_KEEPCNT", None) is not None:
-        socket_options.append((SOCKET_TCP, socket.TCP_KEEPCNT, keep_count))
-    if getattr(socket, "TCP_KEEPIDLE", None) is not None:
-        socket_options.append((SOCKET_TCP, socket.TCP_KEEPIDLE, keep_idle))  # type: ignore[attr-defined]
-    if sys.platform == "darwin":
-        socket_options.append((SOCKET_TCP, getattr(socket, "TCP_KEEPALIVE", 0x10), keep_interval))
+    socket_options = _socket_options(keep_interval, keep_count, keep_idle)
     options["maxsize"] = options.get("maxsize", 8)
     options["retries"] = options.get("retries", 1)
     ca_cert = resolve_ca_cert(ca_cert)
