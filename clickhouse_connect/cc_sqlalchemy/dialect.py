@@ -1,4 +1,4 @@
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from functools import partial
 from types import MethodType
 from typing import Any, cast
@@ -22,10 +22,13 @@ from clickhouse_connect.cc_sqlalchemy import dialect_name, ischema_names
 from clickhouse_connect.cc_sqlalchemy._schema import COLUMN_OPTIONS, TABLE_OPTIONS
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import (
     ChSqlaType,
+    _bind_int_validation_spec,
+    _IntValidationSpec,
     _positional_signature,
     _query_bind_signature,
     _QueryValueSignature,
     _typed_query_value,
+    _validate_int_spec,
 )
 from clickhouse_connect.cc_sqlalchemy.ddl.index import ClickHouseIndex
 from clickhouse_connect.cc_sqlalchemy.ddl.projection import ClickHouseProjection
@@ -413,10 +416,49 @@ class ClickHouseDialect(DefaultDialect):
                 result[key] = value
         return result
 
+    @staticmethod
+    def _ch_server_side_int_bounds_plan(context: Any) -> dict[str, list[_IntValidationSpec]]:
+        compiled = getattr(context, "compiled", None)
+        bind_names = getattr(compiled, "bind_names", None)
+        if compiled is None or not bind_names or not getattr(compiled.dialect, "server_side_params", False):
+            return {}
+        escaped_names = compiled.escaped_bind_names or {}
+        expanded = getattr(context, "_expanded_parameters", {})
+        literal_execute_params = getattr(compiled, "literal_execute_params", None) or ()
+        plan: dict[str, list[_IntValidationSpec]] = {}
+        for bind, name in bind_names.items():
+            if bind in literal_execute_params or getattr(bind, "literal_execute", False):
+                continue
+            spec = _bind_int_validation_spec(bind.type)
+            if spec is None:
+                continue
+            names = expanded.get(name)
+            if names is None:
+                names = (escaped_names.get(name, name),)
+                if getattr(bind, "expanding", False):
+                    spec = ("array", spec)
+            for key in names:
+                plan.setdefault(key, []).append(spec)
+        return plan
+
+    @staticmethod
+    def _ch_validate_server_side_ints(parameters: Any, plan: dict[str, list[_IntValidationSpec]]) -> None:
+        if not plan or not isinstance(parameters, Mapping):
+            return
+        for key, specs in plan.items():
+            if key not in parameters:
+                continue
+            value = parameters[key]
+            for spec in specs:
+                _validate_int_spec(spec, value, key)
+
     def do_execute(self, cursor, statement, parameters, context=None):
         ch_cursor = cast(Cursor, cursor)
         if parameters:
             parameters = self._ch_typed_parameters(parameters, self._ch_typed_parameter_plan(context))
+            bounds_plan = self._ch_server_side_int_bounds_plan(context)
+            if bounds_plan:
+                self._ch_validate_server_side_ints(parameters, bounds_plan)
         internal = self._ch_internal_query(context)
         result_columns = self._ch_result_column_provider(ch_cursor, statement, context)
         if internal or result_columns is not None:
@@ -451,6 +493,11 @@ class ClickHouseDialect(DefaultDialect):
         typed_plan = self._ch_typed_parameter_plan(context)
         if typed_plan:
             parameters = [self._ch_typed_parameters(row, typed_plan) for row in parameters]
+        bounds_plan = self._ch_server_side_int_bounds_plan(context)
+        if bounds_plan:
+            parameters = list(parameters)
+            for row in parameters:
+                self._ch_validate_server_side_ints(row, bounds_plan)
         ch_cursor.executemany(
             statement,
             parameters,
