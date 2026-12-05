@@ -285,6 +285,15 @@ class DateTime(DateTimeBase):
     byte_size = 4
     _type_args = _TypeArgs(0, 1)
 
+    @classmethod
+    def build(cls: type[DateTime], type_def: TypeDef):
+        # Like the server, read DateTime(P[, tz]) as DateTime64(P[, tz]) when P > 0, and DateTime(0[, tz]) as DateTime([tz])
+        if type_def.values and isinstance(type_def.values[0], int):
+            if type_def.values[0] > 0:
+                return DateTime64(type_def)
+            type_def = TypeDef(type_def.wrappers, type_def.keys, type_def.values[1:])
+        return cls(type_def)
+
     def __init__(self, type_def: TypeDef):
         super().__init__(type_def)
         self._name_suffix = type_def.arg_str
@@ -745,6 +754,15 @@ class Time(TimeBase):
     _array_type = "i"
     byte_size = 4
     np_type = "timedelta64[s]"
+
+    @classmethod
+    def build(cls: type[Time], type_def: TypeDef):
+        # Like the server, read Time(P) as Time64(P) when P > 0, and Time(0) as Time
+        if type_def.values and isinstance(type_def.values[0], int):
+            if type_def.values[0] > 0:
+                return Time64(type_def)
+            type_def = TypeDef(type_def.wrappers, type_def.keys, type_def.values[1:])
+        return cls(type_def)
 
     @property
     def max_ticks(self) -> int:
