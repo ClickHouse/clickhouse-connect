@@ -82,6 +82,26 @@ def test_names():
     assert array_type.name == ("Array(Enum8('ip_address' = -2, 'user_name' = 1, 'forwarded_ip_address' = 3, 'client_key' = 4))")
 
 
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("Time(1)", "Time64(1)"),
+        ("Nullable(Time(3))", "Nullable(Time64(3))"),
+        ("Array(Time(6))", "Array(Time64(6))"),
+        ("Time(0)", "Time"),
+        ("DateTime(3)", "DateTime64(3)"),
+        ("DateTime(3, 'UTC')", "DateTime64(3, 'UTC')"),
+        ("Nullable(DateTime(6))", "Nullable(DateTime64(6))"),
+        ("DateTime(0)", "DateTime"),
+        ("DateTime(0, 'UTC')", "DateTime('UTC')"),
+        ("DateTime('UTC')", "DateTime('UTC')"),
+    ],
+)
+def test_time_and_datetime_with_precision(name, expected):
+    # The server reads Time(P) and DateTime(P[, tz]) with P > 0 as Time64(P) and DateTime64(P[, tz])
+    assert gfn(name).name == expected
+
+
 def test_nested_parse():
     nested_type = gfn("Nested(str1 String, int32 UInt32)")
     assert nested_type.name == "Nested(str1 String, int32 UInt32)"
