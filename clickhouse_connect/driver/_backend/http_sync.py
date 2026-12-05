@@ -323,17 +323,16 @@ class HttpSyncBackend:
         headers = dict_copy(self.headers, headers)
         attempts = 0
         auth_retried = False
-        final_params = {}
+        final_params = dict_copy(self.params)
         if server_wait:
             final_params["wait_end_of_query"] = "1"
         # We can't actually read the progress headers, but we enable them so ClickHouse sends something
         # to keep the connection alive when waiting for long-running queries and (2) to get summary information
         # if not streaming
         if self.send_progress:
-            final_params["send_progress_in_http_headers"] = "1"
+            final_params.setdefault("send_progress_in_http_headers", "1")
         if self.progress_interval:
-            final_params["http_headers_progress_interval_ms"] = self.progress_interval
-        final_params = dict_copy(self.params, final_params)
+            final_params.setdefault("http_headers_progress_interval_ms", self.progress_interval)
         final_params = dict_copy(final_params, params)
         if retryable is None:
             retryable = _request_is_read_only(data, final_params, fields)
