@@ -18,6 +18,7 @@ pub(super) fn plain_scalar_column<'py, R: RowAccess<'py>>(
     row_count: usize,
 ) -> PyResult<Column> {
     let mut scalars = Vec::with_capacity(row_count);
+    let mut date_probe = DateScalarProbe::new(ch_type);
     for row in 0..row_count {
         let value = rows.value(row)?;
         if value.is_none() {
@@ -25,7 +26,10 @@ pub(super) fn plain_scalar_column<'py, R: RowAccess<'py>>(
                 "column {name:?} row {row} is None but {ch_type} is not Nullable"
             )));
         }
-        scalars.push(convert_scalar(py, ch_type, &value, name, row)?);
+        scalars.push(match date_probe.as_mut() {
+            Some(probe) => probe.convert(ch_type, &value, name, row)?,
+            None => convert_scalar(py, ch_type, &value, name, row)?,
+        });
     }
     column_from_scalars(ch_type, scalars, None)
 }
@@ -347,6 +351,7 @@ pub(super) fn nullable_scalar_column<'py, R: RowAccess<'py>>(
     let mut null_map = Vec::with_capacity(row_count);
     let mut scalars = Vec::with_capacity(row_count);
     let mut time_probe = TemporalScalarProbe::new(inner);
+    let mut date_probe = DateScalarProbe::new(inner);
     for row in 0..row_count {
         let value = rows.value(row)?;
         if value.is_none() {
@@ -375,7 +380,10 @@ pub(super) fn nullable_scalar_column<'py, R: RowAccess<'py>>(
             continue;
         }
         null_map.push(0);
-        scalars.push(convert_scalar(py, inner, &value, name, row)?);
+        scalars.push(match date_probe.as_mut() {
+            Some(probe) => probe.convert(inner, &value, name, row)?,
+            None => convert_scalar(py, inner, &value, name, row)?,
+        });
     }
     column_from_scalars(inner, scalars, Some(Bitmap::from_ch_null_map(&null_map)))
 }
@@ -1154,6 +1162,7 @@ fn seq_values<T: FastValue, S: FastSeq>(
     let mut null_map = nullable.then(|| Vec::with_capacity(row_count));
     let mut time_probe = TemporalScalarProbe::new(ch_type)
         .filter(|_| nullable || matches!(ch_type, ChType::Time | ChType::Time64 { .. }));
+    let mut date_probe = DateScalarProbe::new(ch_type);
     let fast_limit = match ch_type {
         ChType::Time => MAX_TIME_SECONDS,
         ChType::Time64 { precision } => max_time64_ticks(*precision),
@@ -1209,7 +1218,10 @@ fn seq_values<T: FastValue, S: FastSeq>(
                         continue;
                     }
                 }
-                let scalar = convert_scalar(py, ch_type, &obj, name, row)?;
+                let scalar = match date_probe.as_mut() {
+                    Some(probe) => probe.convert(ch_type, &obj, name, row)?,
+                    None => convert_scalar(py, ch_type, &obj, name, row)?,
+                };
                 values.push(T::from_scalar(scalar)?);
                 drop(obj);
                 check_not_resized(seq, name, row_count)?;

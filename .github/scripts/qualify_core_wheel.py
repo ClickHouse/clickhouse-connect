@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 
-def check_install(profile: str, output: Path, allow_source_lz4: bool = False) -> None:
+def check_install(profile: str, output: Path, allow_source_lz4: bool = False, unreleased_tcp: bool = False) -> None:
     # These imports must run inside the fresh qualification environment.
     import _ch_core
     from packaging.requirements import Requirement
@@ -34,8 +34,24 @@ def check_install(profile: str, output: Path, allow_source_lz4: bool = False) ->
         if requirement.name == "clickhouse-connect-core"
     ]
     assert core_specs, "clickhouse-connect declares no clickhouse-connect-core requirement"
+    driver_extras = importlib.metadata.metadata("clickhouse-connect").get_all("Provides-Extra") or []
+    tcp_capable = hasattr(_ch_core, "TCP_API_VERSION")
+    skipped_tcp = False
     for requirement in core_specs:
-        assert requirement.specifier.contains(core.version, prereleases=True), (str(requirement), core.version)
+        marker = requirement.marker
+        extras = {extra for extra in driver_extras if marker is not None and marker.evaluate({"extra": extra})}
+        satisfied = requirement.specifier.contains(core.version, prereleases=True)
+        if extras == {"tcp"}:
+            # A TCP core keeps its pre-release version until release prep.
+            if unreleased_tcp and tcp_capable and not satisfied:
+                skipped_tcp = True
+                print("unreleased TCP core, skipping:", requirement, core.version, flush=True)
+                continue
+            assert satisfied == tcp_capable, (str(requirement), core.version, tcp_capable)
+        else:
+            assert extras <= {"rust"}, (str(requirement), sorted(extras))
+            assert satisfied, (str(requirement), core.version)
+    assert not tcp_capable or "tcp" in driver_extras, "TCP core but clickhouse-connect has no tcp extra"
     wheel_tags = [line.split(":", 1)[1].strip() for line in (core.read_text("WHEEL") or "").splitlines() if line.startswith("Tag:")]
     assert rustcodec.resolve_native_codec("rust_strict") == "rust_strict"
     assert _ch_core.BINDING_API_VERSION >= rustcodec.REQUIRED_BINDING_API_VERSION
@@ -73,6 +89,8 @@ def check_install(profile: str, output: Path, allow_source_lz4: bool = False) ->
         "byteorder": sys.byteorder,
         "free_threaded": free_threaded,
         "source_builds": ["lz4"] if allow_source_lz4 else [],
+        "tcp_api": getattr(_ch_core, "TCP_API_VERSION", None),
+        "skipped_requirements": ["tcp"] if skipped_tcp else [],
         "binding_api": _ch_core.BINDING_API_VERSION,
         "column_buffer_api": _ch_core.COLUMN_BUFFER_API_VERSION,
         "default_timezone_api": _ch_core.DEFAULT_TIMEZONE_API_VERSION,
@@ -146,13 +164,15 @@ def qualify(args: argparse.Namespace) -> None:
         shutil.copy2(repo / "tests/unit_tests/test_driver" / name, tests / name)
     checker = output / "qualify_core_wheel.py"
     shutil.copy2(__file__, checker)
-    source_flags = ("--allow-source-lz4",) if args.allow_source_lz4 else ()
+    check_flags = [
+        flag for flag, enabled in (("--allow-source-lz4", args.allow_source_lz4), ("--unreleased-tcp", args.unreleased_tcp)) if enabled
+    ]
     for profile, packages in (("bare", ()), ("numpy", ("numpy",)), ("pandas", ("pandas>=2,<4",)), ("arrow", ("pyarrow",))):
         if profile == "arrow" and not args.arrow:
             break
         if packages:
             run(*install, *packages)
-        run(python, str(checker), "--check-installed", profile, "--output", str(output / f"{profile}.json"), *source_flags)
+        run(python, str(checker), "--check-installed", profile, "--output", str(output / f"{profile}.json"), *check_flags)
         if profile == "bare":
             check_provenance(output / "bare.json", wheels)
         else:
@@ -171,10 +191,15 @@ def main() -> None:
         action="store_true",
         help="Build lz4 from source for musllinux, free-threaded, or CPython 3.15",
     )
+    parser.add_argument(
+        "--unreleased-tcp",
+        action="store_true",
+        help="Accept a TCP core whose version is below the tcp extra, for builds that are not published",
+    )
     parser.add_argument("--check-installed", choices=("bare", "numpy", "pandas", "arrow"))
     args = parser.parse_args()
     if args.check_installed:
-        check_install(args.check_installed, args.output, args.allow_source_lz4)
+        check_install(args.check_installed, args.output, args.allow_source_lz4, args.unreleased_tcp)
     else:
         if args.core_wheels is None or args.driver_wheel is None:
             parser.error("--core-wheels and --driver-wheel are required")
