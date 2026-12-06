@@ -1,11 +1,13 @@
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from clickhouse_connect.datatypes.base import _TypeArgs, type_map
 from clickhouse_connect.datatypes.container import Nested
+from clickhouse_connect.datatypes.dynamic import typed_variant
 from clickhouse_connect.datatypes.registry import _WRAPPER_TYPE_ARGS
 from clickhouse_connect.datatypes.registry import get_from_name as gfn
+from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.models import ColumnDef
 from clickhouse_connect.driver.query import QueryContext
 
@@ -153,3 +155,56 @@ def test_nullable_interval_finalizes_to_pandas_int64():
         result = gfn(f"Nullable({type_name})")._finalize_column([-13, None, 79], ctx)
         assert str(result.dtype) == "Int64"
         assert list(result) == [-13, pd.NA, 79]
+
+
+@pytest.mark.parametrize(
+    "type_name, expected_name",
+    [
+        ("DateTime64", "DateTime64(3)"),
+        ("DateTime64()", "DateTime64(3)"),
+        ("Time64", "Time64(3)"),
+        ("Time64()", "Time64(3)"),
+        ("Nullable(DateTime64)", "Nullable(DateTime64(3))"),
+        ("Nullable(Time64)", "Nullable(Time64(3))"),
+        ("Array(DateTime64)", "Array(DateTime64(3))"),
+        ("Array(Time64)", "Array(Time64(3))"),
+        ("Variant(DateTime64, Time64)", "Variant(DateTime64(3), Time64(3))"),
+    ],
+)
+def test_bare_datetime64_and_time64_default_precision(type_name, expected_name):
+    ch_type = gfn(type_name)
+    assert ch_type.name == expected_name
+    if type_name in ("DateTime64", "DateTime64()"):
+        assert ch_type.scale == 3
+        assert ch_type.prec == 1000
+        assert ch_type.unit == "[ms]"
+        assert ch_type.tzinfo is None
+    elif type_name in ("Time64", "Time64()"):
+        assert ch_type.scale == 3
+        assert ch_type.precision == 1000
+        assert ch_type.unit == "[ms]"
+
+
+@pytest.mark.parametrize(
+    "type_name, expected_insert_name",
+    [
+        ("Map(String, Time64)", "Map(String, Time64(3))"),
+        ("Tuple(DateTime64, Time64)", "Tuple(DateTime64(3), Time64(3))"),
+        ("Array(Tuple(DateTime64, Int8))", "Array(Tuple(DateTime64(3), Int8))"),
+    ],
+)
+def test_bare_datetime64_and_time64_in_containers(type_name, expected_insert_name):
+    ch_type = gfn(type_name)
+    assert ch_type.insert_name == expected_insert_name
+
+
+def test_bare_datetime64_and_time64_typed_variant():
+    dt_variant = typed_variant(datetime(2026, 12, 5, 13, 0, 0, 79000), "DateTime64")
+    assert dt_variant.type_name == "DateTime64(3)"
+    t_variant = typed_variant(timedelta(hours=13), "Time64")
+    assert t_variant.type_name == "Time64(3)"
+
+
+def test_time64_invalid_scale_still_raises():
+    with pytest.raises(ProgrammingError):
+        gfn("Time64(10)")
