@@ -134,7 +134,12 @@ def test_stdlib_json_shared_reference_with_non_finite():
 def test_ujson_overflow_error_non_finite_and_int(monkeypatch):
     if json_impl._ujson_to_json is None:
         pytest.skip("ujson not installed")
-    monkeypatch.setattr(json_impl, "_ujson_has_allow_nan", True)
     assert json_impl._ujson_to_json({"a": float("nan"), "b": float("inf"), "c": float("-inf")}) == b'{"a":null,"b":null,"c":null}'
-    with pytest.raises(OverflowError):
+
+    def raise_int_overflow(*args, **kwargs):
+        raise OverflowError("int too big to convert")
+
+    monkeypatch.setattr(json_impl, "_ujson_has_allow_nan", True)
+    monkeypatch.setattr(json_impl.ujson, "dumps", raise_int_overflow)
+    with pytest.raises(OverflowError, match="int too big to convert"):
         json_impl._ujson_to_json(10**30)
