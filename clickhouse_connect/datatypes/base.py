@@ -135,6 +135,16 @@ class ClickHouseType(ABC):  # noqa: B024
         return name
 
     @property
+    def server_name(self) -> str:
+        """The name the server gives this type. The server sorts the members of a Variant by this name"""
+        return self.name
+
+    def _wrap_server_name(self, name: str) -> str:
+        for wrapper in reversed(self.wrappers):
+            name = f"{wrapper}({name})"
+        return name
+
+    @property
     def insert_name(self):
         return self.name
 

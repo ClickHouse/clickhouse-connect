@@ -226,6 +226,51 @@ def test_variant_non_canonical_type_names(param_client: Client, call, table_cont
         assert result[3][2] == "None"
 
 
+def test_variant_named_tuple_member_order(param_client: Client, call, table_context: Callable):
+    # The server sorts these members as Tuple(a Int64), Tuple(a_b Float64)
+    type_name = "Variant(Tuple(a Int64), Tuple(a_b Float64))"
+    with table_context("variant_named_tuples", ["id UInt8", f"v {type_name}"]):
+        call(
+            param_client.command,
+            "INSERT INTO variant_named_tuples VALUES (1, CAST(tuple(7), 'Tuple(a Int64)')), (2, CAST(tuple(2.5), 'Tuple(a_b Float64)'))",
+        )
+        assert call(param_client.query, "SELECT id, v FROM variant_named_tuples ORDER BY id").result_rows == [
+            (1, {"a": 7}),
+            (2, {"a_b": 2.5}),
+        ]
+        dynamic_rows = call(
+            param_client.query,
+            "SELECT CAST(tuple(7), 'Tuple(a Int64)')::Dynamic, CAST(tuple(2.5), 'Tuple(a_b Float64)')::Dynamic",
+        ).result_rows
+        assert dynamic_rows == [({"a": 7}, {"a_b": 2.5})]
+
+        call(param_client.command, "TRUNCATE TABLE variant_named_tuples")
+        rows = [[1, typed_variant({"a": 7}, "Tuple(a Int64)")], [2, typed_variant({"a_b": 2.5}, "Tuple(a_b Float64)")]]
+        call(param_client.insert, "variant_named_tuples", rows, column_names=["id", "v"])
+        result = call(param_client.query, "SELECT id, toString(v), variantType(v) FROM variant_named_tuples ORDER BY id").result_rows
+        assert result == [(1, "(7)", "Tuple(a Int64)"), (2, "(2.5)", "Tuple(a_b Float64)")]
+
+
+def test_variant_enum_member_order(param_client: Client, call, table_context: Callable):
+    # The server sorts Enum labels by value, so the type text order of the labels must not drive the member order
+    za = "Tuple(Enum8('z' = 2, 'a' = 1))"
+    mn = "Tuple(Enum8('m' = 1, 'n' = 2), UInt64)"
+    with table_context("variant_enum_members", ["id UInt8", f"v Variant({za}, {mn})"]):
+        rows = [[1, typed_variant(("z",), za)], [2, typed_variant(("m", 5), mn)]]
+        call(
+            param_client.insert,
+            "variant_enum_members",
+            rows,
+            column_names=["id", "v"],
+            column_type_names=["UInt8", f"Variant({za}, {mn})"],
+        )
+        result = call(
+            param_client.query, "SELECT id, toString(v), toString(variantType(v)) FROM variant_enum_members ORDER BY id"
+        ).result_rows
+        assert result == [(1, "('z')", "Tuple(Enum8('a' = 1, 'z' = 2))"), (2, "('m',5)", "Tuple(Enum8('m' = 1, 'n' = 2), UInt64)")]
+        assert call(param_client.query, "SELECT id, v FROM variant_enum_members ORDER BY id").result_rows == [(1, ("z",)), (2, ("m", 5))]
+
+
 def test_dynamic_nested(param_client: Client, call, table_context: Callable):
     with table_context("nested_dynamics", ["m2 Map(String, Dynamic)"], order_by="()"):
         data = [({"k4": "string8", "k5": 5000},)]

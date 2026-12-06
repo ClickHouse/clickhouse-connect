@@ -47,6 +47,58 @@ def test_variant_canonical_order_drives_discriminators():
     assert v_type.read_column_data(source, 3, QueryContext(), state) == ["user_1", 13, None]
 
 
+@pytest.mark.parametrize(
+    "type_names, server_order",
+    [
+        # The server sorts by its own names: `a` and `a_b` are written without backquotes, and Enum labels are sorted by value
+        (["Tuple(a_b Float64)", "Tuple(a Int64)"], ["Tuple(`a` Int64)", "Tuple(`a_b` Float64)"]),
+        (["Tuple(x2 Int8)", "Tuple(x Int8)"], ["Tuple(`x` Int8)", "Tuple(`x2` Int8)"]),
+        (["Tuple(idX Int8)", "Tuple(id Int8)"], ["Tuple(`id` Int8)", "Tuple(`idX` Int8)"]),
+        (["Tuple(Float64)", "Tuple(Count UInt64)"], ["Tuple(`Count` UInt64)", "Tuple(Float64)"]),
+        (["Tuple(`a b` Int8)", "Tuple(a Int8)"], ["Tuple(`a b` Int8)", "Tuple(`a` Int8)"]),
+        (
+            ["Tuple(Enum8('z' = 2, 'a' = 1))", "Tuple(Enum8('m' = 1, 'n' = 2), UInt64)"],
+            ["Tuple(Enum8('z' = 2, 'a' = 1))", "Tuple(Enum8('m' = 1, 'n' = 2), UInt64)"],
+        ),
+        (
+            ["Map(String, Enum8('z' = 2, 'a' = 1))", "Map(String, Enum8('b' = 1, 'c' = 3))"],
+            ["Map(String, Enum8('z' = 2, 'a' = 1))", "Map(String, Enum8('b' = 1, 'c' = 3))"],
+        ),
+    ],
+)
+def test_variant_member_order_follows_server_names(type_names, server_order):
+    expected = [get_from_name(name).name for name in server_order]
+    reordered = get_from_name(f"Variant({', '.join(type_names)})")
+    assert [element.name for element in reordered.element_types] == expected
+    assert get_from_name(f"Variant({', '.join(reversed(type_names))})").element_types == reordered.element_types
+
+
+def test_variant_named_tuple_members_use_the_server_order():
+    # Variant(Tuple(a Int64), Tuple(a_b Float64)) as the server sends it: discriminator 0 is Tuple(a Int64)
+    v_type = get_from_name("Variant(Tuple(a Int64), Tuple(a_b Float64))")
+    source = ByteArraySource(b"\x00\x01" + (7).to_bytes(8, "little") + bytes.fromhex("0000000000000440"))
+    state = dynamic.VariantState(0, [[None], [None]])
+    assert v_type.read_column_data(source, 2, QueryContext(), state) == [{"a": 7}, {"a_b": 2.5}]
+
+    dest = bytearray()
+    rows = [typed_variant({"a": 7}, "Tuple(a Int64)"), typed_variant({"a_b": 2.5}, "Tuple(a_b Float64)")]
+    v_type.write_column_data(rows, dest, InsertContext("", [], []))
+    assert dest == b"\x00\x01" + (7).to_bytes(8, "little") + bytes.fromhex("0000000000000440")
+
+
+def test_dynamic_prefix_sorts_by_server_names():
+    prefix = (
+        b"\x01\x00\x00\x00\x00\x00\x00\x00"  # struct_version = 1
+        b"\x01"  # max_dynamic_types
+        b"\x02"  # num_variants
+        b"\x12Tuple(a_b Float64)"
+        b"\x0eTuple(a Int64)"
+        b"\x00\x00\x00\x00\x00\x00\x00\x00"  # discriminator_format = 0
+    )
+    state = read_dynamic_prefix(None, ByteArraySource(prefix), QueryContext())
+    assert [t.name for t in state.variant_types] == ["SharedVariant", "Tuple(`a` Int64)", "Tuple(`a_b` Float64)"]
+
+
 def _json_insert_prefix(ch_type) -> bytes:
     prefix = bytearray()
     ch_type.write_column_prefix(prefix)
