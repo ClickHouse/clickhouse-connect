@@ -1,5 +1,6 @@
 import logging
 import sys
+import threading
 import zoneinfo
 from datetime import timezone
 from typing import Any
@@ -275,6 +276,52 @@ class TestHttpClientInsert:
             assert exc.value is expected_error
         assert context.insert_exception is None
 
+    def test_late_producer_error_does_not_fail_next_insert(self):
+        context = _MockInsertContext({})
+        release = threading.Event()
+        written = threading.Event()
+        builds = []
+
+        class SlowTransform:
+            threaded_insert = True
+
+            @staticmethod
+            def build_insert(context, error_handler=None):
+                builds.append(1)
+                first = len(builds) == 1
+
+                def gen():
+                    if first:
+                        release.wait(1.2)
+                        context.insert_exception = DataError("late error from the first insert")
+                        written.set()
+                        return
+                    yield b"body"
+
+                return gen()
+
+        def execute_data_insert(context, runtime, body, retry_body):
+            if len(builds) == 1:
+                raise OperationalError("Error executing HTTP request")
+            release.set()
+            written.wait(1.0)
+            list(body)
+            return {}
+
+        client = object.__new__(HttpClient)
+        client.database = None
+        client.write_compression = None
+        client._transform = SlowTransform()
+        client._validate_settings = Mock(return_value={})
+        client._backend = Mock()
+        client._backend.execute_data_insert.side_effect = execute_data_insert
+
+        with pytest.raises(OperationalError):
+            client.data_insert(context)
+        context.data = [(79,)]
+        assert isinstance(client.data_insert(context), QuerySummary)
+        assert context.insert_exception is None
+
     def test_rust_retry_closes_active_source_before_rewind(self):
         context = _MockInsertContext({})
         close_events = []
@@ -315,7 +362,7 @@ class TestHttpClientInsert:
 
         assert init_events == [(1, 0, 0), (2, 0, 0)]
         assert close_events[0] == (1, None, 13, 1)
-        assert close_events[-1] == (2, 1.0, 13, 1)
+        assert close_events[-1] == (2, None, 13, 1)
         assert context.data is None
 
 

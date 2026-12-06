@@ -113,7 +113,7 @@ class SyncBackendClient(Client):
             summary = self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen)
         finally:
             if active_source is not None:
-                active_source.close()
+                active_source.close(timeout=None)
             context.data = None
             serializer_error = context.insert_exception
             context.insert_exception = None
