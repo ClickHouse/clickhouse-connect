@@ -11,6 +11,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- JSON serialization without `orjson` now writes `null` for `NaN`, `Inf`, and `-Inf` float values, matching `orjson` and the ClickHouse server default. Previously, the standard-library `json` and `ujson` encoders wrote `NaN`, `Infinity`, and `-Infinity`, which caused `JSON` inserts to fail with server error 117 and the `string` read format to return invalid JSON. Closes [#1346](https://github.com/ClickHouse/clickhouse-connect/issues/1346).
 - SQLAlchemy reflection returns an empty column list for a parameterized view when ClickHouse cannot infer columns without arguments. Previously, the server error could also abort Alembic autogenerate.
 - With the Rust codec, `query_df` and `query_df_stream` now read columns such as `SimpleAggregateFunction(f, Nullable(SimpleAggregateFunction(g, Int32)))`, including integer and interval values. Before, these queries could raise `TypeError: data type 'SimpleAggregateFunction' not understood`. With `use_extended_dtypes=False`, blocks with no NULLs keep their integer width, as with the Python codec. Deeper alias chains need `clickhouse-connect-core` 0.3.0 or later.
 - An async stream that is dropped before it is fully read now closes its response and releases its connection. Before, `AsyncClient.close()` could hang, and so could interpreter exit for Arrow streams.
