@@ -171,6 +171,79 @@ def test_convert_pandas_object_integer_keeps_rejected_missing(values):
         ch_type.write_column(ctx._block_columns[0], bytearray(), ctx)
 
 
+@pytest.mark.parametrize(
+    "type_name, dtype, values, expected",
+    [
+        ("SimpleAggregateFunction(anyLast, Nullable(Int64))", "Int64", [13, None, 79], [13, None, 79]),
+        ("SimpleAggregateFunction(anyLast, Nullable(Int32))", "Int64", [13, None, 79], [13, None, 79]),
+        ("SimpleAggregateFunction(anyLast, Nullable(UInt8))", "Int64", [13, None, 79], [13, None, 79]),
+        ("SimpleAggregateFunction(max, Nullable(Float64))", "float64", [1.5, None, 2.5], [1.5, None, 2.5]),
+        ("SimpleAggregateFunction(max, Nullable(Float64))", "Float64", [13, None, 79], [13, None, 79]),
+        (
+            "SimpleAggregateFunction(anyLast, Nullable(FixedString(3)))",
+            object,
+            ["abc", None, "def"],
+            ["abc", None, "def"],
+        ),
+        ("Nullable(SimpleAggregateFunction(anyLast, Int64))", "Int64", [13, None, 79], [13, None, 79]),
+    ],
+)
+def test_convert_pandas_simple_aggregate_function_missing_values(type_name, dtype, values, expected):
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"value": pd.Series(values, dtype=dtype)})
+    original = source.copy(deep=True)
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("fake_table", ["value"], [ch_type], source)
+
+    assert list(ctx._block_columns[0]) == expected
+    dest = bytearray()
+    ch_type.write_column(ctx._block_columns[0], dest, ctx)
+    expected_dest = bytearray()
+    ch_type.write_column(expected, expected_dest, ctx)
+    assert dest == expected_dest
+    pd.testing.assert_frame_equal(source, original)
+
+
+@pytest.mark.parametrize("type_name", ["SimpleAggregateFunction(sum, Int64)", "SimpleAggregateFunction(sum, UInt64)"])
+def test_convert_pandas_simple_aggregate_function_non_nullable_fills_zero(type_name):
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"value": pd.Series([13.0, float("nan"), 79.0], dtype="float64")})
+    original = source.copy(deep=True)
+    ctx = InsertContext("fake_table", ["value"], [get_from_name(type_name)], source)
+
+    assert list(ctx._block_columns[0]) == [13, 0, 79]
+    pd.testing.assert_frame_equal(source, original)
+
+
+def test_convert_pandas_simple_aggregate_function_float_to_int():
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"value": pd.Series([13.0, 79.0], dtype="float64")})
+    original = source.copy(deep=True)
+    ctx = InsertContext(
+        "fake_table",
+        ["value"],
+        [get_from_name("SimpleAggregateFunction(anyLast, Nullable(Int64))")],
+        source,
+    )
+
+    assert list(ctx._block_columns[0]) == [13, 79]
+    pd.testing.assert_frame_equal(source, original)
+
+
+def test_convert_pandas_simple_aggregate_function_datetime_matches_nullable():
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"value": pd.to_datetime(["2026-01-01", None])})
+    saf_ctx = InsertContext(
+        "fake_table",
+        ["value"],
+        [get_from_name("SimpleAggregateFunction(anyLast, Nullable(DateTime))")],
+        source,
+    )
+    plain_ctx = InsertContext("fake_table", ["value"], [get_from_name("Nullable(DateTime)")], source)
+
+    assert list(saf_ctx._block_columns[0]) == list(plain_ctx._block_columns[0])
+
+
 @pytest.mark.parametrize("column_oriented", [False, True])
 def test_convert_numpy_datetime64_2d_keeps_orientation(column_oriented):
     np = pytest.importorskip("numpy")
