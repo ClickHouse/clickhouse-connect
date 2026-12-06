@@ -453,7 +453,7 @@ class HttpAsyncBackend:
             response = await self.request(
                 plan.body,
                 plan.params,
-                plan.headers,
+                dict_copy(plan.headers, context.transport_settings),
                 files=files,
                 retries=runtime.retries,
                 retryable=_read_request_retryable(runtime.retryable, plan.body, plan.params, self.client_settings, files),
