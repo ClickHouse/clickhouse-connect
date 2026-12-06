@@ -110,5 +110,31 @@ def test_json_numpy_non_finite_floats(library):
 def test_stdlib_json_circular_reference():
     circular = []
     circular.append(circular)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Circular reference"):
         json_impl._pyjson_to_json(circular)
+
+
+def test_stdlib_json_circular_reference_with_non_finite():
+    circular_list = [float("nan")]
+    circular_list.append(circular_list)
+    with pytest.raises(ValueError, match="Circular reference"):
+        json_impl._pyjson_to_json(circular_list)
+
+    circular_dict = {"a": float("inf")}
+    circular_dict["self"] = circular_dict
+    with pytest.raises(ValueError, match="Circular reference"):
+        json_impl._pyjson_to_json(circular_dict)
+
+
+def test_stdlib_json_shared_reference_with_non_finite():
+    shared = [float("nan"), 1.5]
+    assert json_impl._pyjson_to_json([shared, shared]) == b"[[null,1.5],[null,1.5]]"
+
+
+def test_ujson_overflow_error_non_finite_and_int(monkeypatch):
+    if json_impl._ujson_to_json is None:
+        pytest.skip("ujson not installed")
+    monkeypatch.setattr(json_impl, "_ujson_has_allow_nan", True)
+    assert json_impl._ujson_to_json({"a": float("nan"), "b": float("inf"), "c": float("-inf")}) == b'{"a":null,"b":null,"c":null}'
+    with pytest.raises(OverflowError):
+        json_impl._ujson_to_json(10**30)

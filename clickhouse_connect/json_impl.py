@@ -25,20 +25,30 @@ def _numpy_json_default(obj: Any) -> Any:
     raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
 
 
-def _sanitize_non_finite(obj: Any) -> Any:
+def _sanitize_non_finite(obj: Any, _seen: set[int] | None = None) -> Any:
     if isinstance(obj, float):
         return obj if isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _sanitize_non_finite(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_sanitize_non_finite(v) for v in obj]
+    if isinstance(obj, (dict, list, tuple)):
+        obj_id = id(obj)
+        if _seen is None:
+            _seen = {obj_id}
+        elif obj_id in _seen:
+            raise ValueError("Circular reference detected")
+        else:
+            _seen.add(obj_id)
+        try:
+            if isinstance(obj, dict):
+                return {k: _sanitize_non_finite(v, _seen) for k, v in obj.items()}
+            return [_sanitize_non_finite(v, _seen) for v in obj]
+        finally:
+            _seen.remove(obj_id)
     np = options.np
     if np is not None:
         if isinstance(obj, np.floating):
             val = float(obj)
             return val if isfinite(val) else None
         if isinstance(obj, np.ndarray) and obj.dtype.kind in "biufUO":
-            return _sanitize_non_finite(obj.tolist())
+            return _sanitize_non_finite(obj.tolist(), _seen)
     return obj
 
 
@@ -72,6 +82,10 @@ try:
             return _ujson_dumps(_sanitize_non_finite(obj))
         try:
             return _ujson_dumps(obj)
+        except OverflowError as ex:
+            if "double" not in str(ex).lower() and "float" not in str(ex).lower():
+                raise
+            return _ujson_dumps(_sanitize_non_finite(obj))
         except ValueError as ex:
             if "Out of range float" not in str(ex):
                 raise
