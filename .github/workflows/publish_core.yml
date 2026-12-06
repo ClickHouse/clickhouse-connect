@@ -236,9 +236,10 @@ jobs:
         env:
           QUALIFICATION_IMAGE: ${{ matrix.image }}
           QUALIFICATION_LIBC: ${{ matrix.libc }}
+          QUALIFICATION_PUBLISH_TYPE: ${{ inputs.publish_type }}
         run: |
           mkdir -p "$RUNNER_TEMP/core-qualification"
-          docker run --rm -e QUALIFICATION_LIBC \
+          docker run --rm -e QUALIFICATION_LIBC -e QUALIFICATION_PUBLISH_TYPE \
             -v "$GITHUB_WORKSPACE:/work:ro" -v "$RUNNER_TEMP/core-qualification:/results" \
             "quay.io/pypa/$QUALIFICATION_IMAGE" bash -euc '
               /opt/python/cp312-cp312/bin/python -m pip install --only-binary=:all: uv
@@ -246,6 +247,11 @@ jobs:
               for tag in cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp314-cp314t cp315-cp315 cp315-cp315t; do
                 arrow=()
                 source=()
+                unreleased=()
+                # Build-only runs qualify a TCP core before release prep sets 0.3.0.
+                if [ "$QUALIFICATION_PUBLISH_TYPE" = build ]; then
+                  unreleased=(--unreleased-tcp)
+                fi
                 # lz4 publishes no musllinux, free-threaded, or CPython 3.15 wheels.
                 if [ "$QUALIFICATION_LIBC" = musllinux ] || [ "${tag%t}" != "$tag" ] || [ "${tag%%-*}" = cp315 ]; then
                   source=(--allow-source-lz4)
@@ -256,7 +262,7 @@ jobs:
                 /opt/python/$tag/bin/python /work/.github/scripts/qualify_core_wheel.py \
                   --uv /opt/python/cp312-cp312/bin/uv \
                   --core-wheels /work/core-wheelhouse --driver-wheel /work/qualification-driver/*.whl \
-                  --output /results/$tag "${arrow[@]}" "${source[@]}" || status=1
+                  --output /results/$tag "${arrow[@]}" "${source[@]}" "${unreleased[@]}" || status=1
               done
               exit "$status"
             '
@@ -309,9 +315,15 @@ jobs:
         env:
           QUALIFICATION_PLATFORM: ${{ matrix.platform }}
           QUALIFICATION_PYTHON: ${{ matrix.python-version }}
+          QUALIFICATION_PUBLISH_TYPE: ${{ inputs.publish_type }}
         run: |
           arrow=()
           source=()
+          unreleased=()
+          # Build-only runs qualify a TCP core before release prep sets 0.3.0.
+          if [ "$QUALIFICATION_PUBLISH_TYPE" = build ]; then
+            unreleased=(--unreleased-tcp)
+          fi
           if [ "$QUALIFICATION_PLATFORM" != windows-arm64 ] && [ "$QUALIFICATION_PYTHON" = 3.12 ]; then
             arrow=(--arrow)
           fi
@@ -321,7 +333,7 @@ jobs:
           fi
           python .github/scripts/qualify_core_wheel.py \
             --core-wheels core-wheelhouse --driver-wheel qualification-driver/*.whl \
-            --output "$RUNNER_TEMP/core-qualification" "${arrow[@]}" "${source[@]}"
+            --output "$RUNNER_TEMP/core-qualification" "${arrow[@]}" "${source[@]}" "${unreleased[@]}"
       - name: Upload qualification records
         if: always()
         uses: actions/upload-artifact@v7

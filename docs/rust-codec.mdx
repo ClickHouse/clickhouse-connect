@@ -9,7 +9,7 @@ doc_type: 'reference'
 
 ClickHouse Connect can decode query results and encode inserts with a compiled Rust codec instead of the default Python and Cython implementation. The Rust codec applies only to client-managed `FORMAT Native` traffic, which covers `query`, `query_np`, `query_df`, their block and row streaming variants, and inserts including `insert_df`. The Arrow methods use `FORMAT Arrow` and are unaffected, as are raw queries, raw inserts, and non-Native formats.
 
-The codec is experimental and opt in. The Python codec remains the default.
+The codec is experimental and opt in. The Python codec remains the default for HTTP clients. The experimental [native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) needs the `clickhouse-connect-core` wheel and uses the Rust codec by default.
 
 ## Installation {#installation}
 
@@ -37,15 +37,15 @@ The codec, its packaging, and its dependency set are experimental. Direct buffer
 
 Arrays of Time/Time64, including nested arrays and nullable leaves, and LowCardinality(Time), including nullable values, also use direct buffers. Their nesting, duration units, and null representations stay unchanged. LowCardinality(Time64) remains unsupported by the Rust core.
 
-Numeric and Bool LowCardinality columns, including `LowCardinality(Nullable(T))` and their SimpleAggregateFunction wrappers, use direct buffers too. `query_np`, `query_df`, and their streams return the same dtypes and cell types as the Python codec for these columns. Extended Pandas output for nullable integers uses the nullable integer dtypes.
+Numeric and Bool LowCardinality columns, including `LowCardinality(Nullable(T))` and their SimpleAggregateFunction wrappers, use direct buffers too. `query_np`, `query_df`, and their streams return the same dtypes and cell types as the Python codec for these columns. Extended Pandas output for nullable integers uses the nullable integer dtypes. Integer and Interval columns declared as `SimpleAggregateFunction(f, Nullable(SimpleAggregateFunction(g, T)))` also get the Python codec's dtypes in `query_df` and `query_df_stream`.
 
-For direct nullable date and datetime columns and their single SimpleAggregateFunction wrappers, `query_df` and `query_df_stream` match the Python codec's dtypes. Extended output keeps declared timezones across all-NULL blocks. With extended output, Date and Date32 use second units, while DateTime and DateTime64 retain their declared precision, including all nine fractional digits for DateTime64(9). Non-extended output follows each Pandas version's dtype inference, including object dtype for all-NULL blocks. If a named timezone would put a nanosecond value outside Pandas' range, that column keeps its previous object conversion and range behavior. Nested SimpleAggregateFunction wrappers retain their existing dtype behavior.
+For direct nullable date and datetime columns and their single SimpleAggregateFunction wrappers, `query_df` and `query_df_stream` match the Python codec's dtypes. Extended output keeps declared timezones across all-NULL blocks. With extended output, Date and Date32 use second units, while DateTime and DateTime64 retain their declared precision, including all nine fractional digits for DateTime64(9). Non-extended output follows each Pandas version's dtype inference, including object dtype for all-NULL blocks. If a named timezone would put a nanosecond value outside Pandas' range, that column keeps its previous object conversion and range behavior. Date and datetime columns under nested SimpleAggregateFunction wrappers retain their existing dtype behavior.
 
 For these columns, `query_np` and `query_np_stream` object fields contain `numpy.datetime64` cells instead of Python `date` or `datetime` cells, with `None` for SQL NULL. Date and Date32 use day units. DateTime and DateTime64 retain their declared precision. Named-zone values use UTC ticks without timezone metadata, matching the Python codec. This preserves nanoseconds without requiring Pandas. Use `query_df` if you need timezone-aware timestamps. Date32 values in year 0000 also work in NumPy and Pandas output. LowCardinality columns and nullable dates or datetimes nested inside containers retain their existing conversion paths.
 
 Scalar DateTime64 NumPy and Pandas queries reject precisions other than 0, 3, 6, and 9 with `ProgrammingError`, including nullable columns and SimpleAggregateFunction aliases.
 
-If a Rust codec is selected and the compiled module is not installed, client creation raises a `NotSupportedError` naming this install command.
+If a Rust codec is selected and the compiled module is not installed, client creation raises a `NotSupportedError` naming this install command. TCP clients need core 0.3.0 or later with any codec and raise `ImportError` without it.
 
 ## Enabling the codec {#enabling-the-codec}
 
@@ -61,13 +61,13 @@ Accepted values:
 
 | Value | Behavior |
 |---|---|
-| `python` | Default. The existing Python and Cython codec. |
+| `python` | Default for HTTP clients. The existing Python and Cython codec. |
 | `rust` | Prefer the Rust codec. Queries with unsupported options and inserts with unsupported types route to the Python codec. |
 | `rust_strict` | Require the Rust codec. Unsupported options and types raise instead of routing. |
 
 The default can also be seeded with the `native_codec` common setting or the `CLICKHOUSE_CONNECT_NATIVE_CODEC` environment variable. Precedence is the client keyword argument, then the common setting, then the environment variable.
 
-The option is ignored for `interface="chdb"` clients, which always use the Python codec.
+The option is ignored for `interface="chdb"` clients, which always use the Python codec. `interface="tcp"` clients default to `rust` and do not use the common setting or the environment variable.
 
 ## When to use the Rust codec {#when-to-use-the-rust-codec}
 
@@ -97,7 +97,7 @@ Malformed Native payloads detected by the Rust codec raise `DataError`.
 
 ## Versioning {#versioning}
 
-`clickhouse-connect-core` versions independently of `clickhouse-connect`. The `rust` extra requires `clickhouse-connect-core>=0.2.1,<0.3`. The driver checks both the binding API version and the column-buffer capability when a Rust codec is selected. The published core 0.2.0 wheel lacks the column-buffer capability. If the installed wheel is incompatible, client creation raises a `NotSupportedError` for both `rust` and `rust_strict`, with this upgrade command:
+`clickhouse-connect-core` versions independently of `clickhouse-connect`. The `rust` extra requires `clickhouse-connect-core>=0.2.1,<0.4`. The `tcp` extra requires `clickhouse-connect-core>=0.3.0,<0.4`, because the native TCP interface needs the TCP binding added in core 0.3.0. The driver checks both the binding API version and the column-buffer capability when a Rust codec is selected. The published core 0.2.0 wheel lacks the column-buffer capability. If the installed wheel is incompatible, client creation raises a `NotSupportedError` for both `rust` and `rust_strict`, with this upgrade command:
 
 ```bash
 pip install --upgrade clickhouse-connect-core
@@ -108,6 +108,8 @@ Fixes and performance improvements in the compiled codec ship as `clickhouse-con
 Rust support for Python row and column queries in non-UTC ambient timezones requires `clickhouse-connect>=1.11.0` and `clickhouse-connect-core>=0.2.3`. Upgrade both packages to enable it. Older compatible cores retain the existing Python fallback in `rust` mode and rejection in `rust_strict` mode.
 
 Rust support for NumPy `datetime64` scalars in `DateTime` and `DateTime64` row inserts requires `clickhouse-connect>=1.14.0` and `clickhouse-connect-core>=0.2.4`. Upgrade both packages to enable it. With an older core, these inserts raise an error in `rust` and `rust_strict` mode. The Python codec accepts them with any core.
+
+Rust support for deeper `SimpleAggregateFunction` alias chains requires `clickhouse-connect-core>=0.3.0`. This covers `query_df` and `query_df_stream` for columns such as `SimpleAggregateFunction(f, Nullable(SimpleAggregateFunction(g, SimpleAggregateFunction(h, UInt64))))`, and inserts of `SimpleAggregateFunction(f, Nullable(T))` inside Array, Tuple, Map, and Nested columns. With an older core, these queries raise `NotSupportedError` and these inserts raise `ValueError` in `rust` and `rust_strict` mode. The Python codec handles them with any core.
 
 ## Known behavior differences {#known-behavior-differences}
 

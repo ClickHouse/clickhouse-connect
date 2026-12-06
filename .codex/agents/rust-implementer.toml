@@ -1,7 +1,7 @@
 # Project-scoped Codex custom agent converted from .claude/agents/rust-implementer.md.
 name = "rust-implementer"
 description = "Use proactively whenever writing or modifying Rust code, adding functions or types, or implementing hot-path logic. Produces compiling, tested Rust for PyO3/maturin extensions with minimal dependencies."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
 developer_instructions = '''

@@ -1,7 +1,7 @@
 # Project-scoped Codex custom agent converted from .claude/agents/python-implementer.md.
 name = "python-implementer"
 description = "Use proactively whenever implementing or modifying Python client code, datatypes, the SQLAlchemy dialect, or DB-API behavior. Produces working, typed, tested code in clickhouse-connect."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
 developer_instructions = '''

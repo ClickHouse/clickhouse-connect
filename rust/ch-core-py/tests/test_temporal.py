@@ -16,6 +16,13 @@ from helpers import (
     sys,
 )
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+NUMPY_SCALAR_DATE_SUB = np is not None and np.lib.NumpyVersion(np.__version__) >= "2.1.0"
+
 
 class TestTemporalInsertFastPath:
     def _encode(self, type_name, vals, n=None):
@@ -71,6 +78,234 @@ class TestTemporalInsertFastPath:
         assert fast == self._encode("Date32", _NdarrayLikeColumn([-100, 0, 100]), 3)
         decoded = list(_ch_core.ColBatch.decode_native(fast).column_data(0))
         assert decoded == [dt.date(1969, 9, 23), dt.date(1970, 1, 1), dt.date(1970, 4, 11)]
+
+    @pytest.mark.parametrize(
+        "precision,expected",
+        [
+            (0, [-1, 1704164645, 1704164645, -315521755]),
+            (1, [-1, 17041646459, 17041646459, -3155217541]),
+            (2, [-1, 170416464599, 170416464599, -31552175401]),
+            (3, [-1, 1704164645999, 1704164645999, -315521754001]),
+            (4, [-1, 17041646459999, 17041646459999, -3155217540001]),
+            (5, [-1, 170416464599999, 170416464599999, -31552175400001]),
+            (6, [-1, 1704164645999999, 1704164645999999, -315521754000001]),
+            (7, [-1, 17041646459999999, 17041646459999994, -3155217540000001]),
+            (8, [-1, 170416464599999999, 170416464599999949, -31552175400000001]),
+            (9, [-1, 1704164645999999999, 1704164645999999499, -315521754000000001]),
+        ],
+    )
+    def test_pandas_timestamp_datetime64_ticks(self, precision, expected):
+        pd = pytest.importorskip("pandas")
+        values = [
+            pd.Timestamp("1969-12-31 23:59:59.999999999"),
+            pd.Timestamp("2024-01-02 03:04:05.999999999"),
+            pd.Timestamp("2024-01-02 03:04:05.999999499"),
+            pd.Timestamp("1960-01-02 03:04:05.999999999"),
+        ]
+        type_name = f"DateTime64({precision})"
+        assert self._encode(type_name, values) == build_native_block([("t", type_name, expected)])
+
+    def test_datetime64_nanosecond_protocol(self):
+        class NanosecondDatetime(dt.datetime):
+            nanosecond = 789
+
+        class PlainDatetime(dt.datetime):
+            pass
+
+        class InstanceNanosecondDatetime(dt.datetime):
+            pass
+
+        class GetattrNanosecondDatetime(dt.datetime):
+            def __getattr__(self, name):
+                if name == "nanosecond":
+                    return 789
+                raise AttributeError(name)
+
+        class TimestampValue:
+            microsecond = 123456
+            nanosecond = 789
+
+            def timestamp(self):
+                return 5.123456
+
+        instance_nanos = InstanceNanosecondDatetime(1970, 1, 1, 0, 0, 5, 123456, tzinfo=dt.timezone.utc)
+        instance_nanos.nanosecond = 789
+        values = [
+            NanosecondDatetime(1970, 1, 1, 0, 0, 5, 123456, tzinfo=dt.timezone.utc),
+            TimestampValue(),
+            PlainDatetime(1970, 1, 1, 0, 0, 5, 123456, tzinfo=dt.timezone.utc),
+            instance_nanos,
+            GetattrNanosecondDatetime(1970, 1, 1, 0, 0, 5, 123456, tzinfo=dt.timezone.utc),
+        ]
+        assert self._encode("DateTime64(9)", values) == build_native_block(
+            [("t", "DateTime64(9)", [5123456789, 5123456789, 5123456000, 5123456789, 5123456789])]
+        )
+
+    def test_datetime64_legacy_timestamp_protocol(self):
+        class TimestampValue:
+            microsecond = 750000
+
+            def timestamp(self):
+                return 13
+
+        class UnreadableNanosecond(TimestampValue):
+            @property
+            def nanosecond(self):
+                raise RuntimeError("nanosecond unavailable")
+
+        assert self._encode("DateTime64(9)", [TimestampValue()]) == build_native_block([("t", "DateTime64(9)", [13_750_000_000])])
+
+        with pytest.raises(ValueError, match="cannot be converted to DateTime64"):
+            self._encode("DateTime64(9)", [UnreadableNanosecond()])
+        for nanos in (None, 1.5, 2**63):
+            value = TimestampValue()
+            value.nanosecond = nanos
+            with pytest.raises(ValueError, match="cannot be converted to DateTime64"):
+                self._encode("DateTime64(9)", [value])
+
+    @pytest.mark.parametrize("base_type", ["Date", "Date32"])
+    @pytest.mark.parametrize("wrapper", ["{}", "Nullable({})", "Array({})"])
+    @pytest.mark.parametrize("container", [list, tuple, _NdarrayLikeColumn])
+    def test_numpy_datetime64_day_scalars(self, base_type, wrapper, container):
+        np = pytest.importorskip("numpy")
+        values = [
+            np.datetime64("1969-12-31" if base_type == "Date32" else "1970-01-01", "D"),
+            np.datetime64("2024-01-02", "D"),
+        ]
+        expected = [-1 if base_type == "Date32" else 0, 19724]
+        if wrapper == "Nullable({})":
+            values.insert(0, None)
+            expected.insert(0, None)
+        elif wrapper == "Array({})":
+            values = [[], values]
+            expected = [[], expected]
+        type_name = wrapper.format(base_type)
+        if not NUMPY_SCALAR_DATE_SUB:
+            if (base_type, wrapper, container) != ("Date", "{}", list):
+                pytest.skip("NumPy 2.1 or later is required for date subtraction")
+            with pytest.raises(ValueError, match="cannot be converted to Date"):
+                self._encode(type_name, container(values), len(values))
+            return
+        assert self._encode(type_name, container(values), len(values)) == build_native_block([("t", type_name, expected)])
+
+    def test_numpy_datetime64_day_scalars_after_null_tuple(self):
+        np = pytest.importorskip("numpy")
+        if not NUMPY_SCALAR_DATE_SUB:
+            pytest.skip("NumPy 2.1 or later is required for date subtraction")
+        day = np.datetime64("2024-01-02", "D")
+        type_name = "Nullable(Tuple(Date, Date32))"
+        assert self._encode(type_name, [None, (day, day)]) == build_native_block([("t", type_name, [None, (19724, 19724)])])
+
+    @pytest.mark.parametrize("base_type", ["Date", "Date32"])
+    @pytest.mark.parametrize("nullable", [False, True])
+    @pytest.mark.parametrize(
+        "unit,aware,accepted",
+        [
+            ("D", False, False),
+            ("s", False, True),
+            ("ms", False, True),
+            ("us", False, True),
+            ("ns", False, False),
+            ("D", True, True),
+            ("s", True, False),
+        ],
+    )
+    def test_low_cardinality_numpy_date_after_datetime(self, base_type, nullable, unit, aware, accepted):
+        np = pytest.importorskip("numpy")
+        if not NUMPY_SCALAR_DATE_SUB:
+            if (base_type, nullable, unit, aware) != ("Date", False, "D", True):
+                pytest.skip("NumPy 2.1 or later is required for date subtraction")
+            accepted = False
+        inner = f"Nullable({base_type})" if nullable else base_type
+        type_name = f"LowCardinality({inner})"
+        tz = dt.timezone(dt.timedelta(hours=5, minutes=30)) if aware else None
+        values = [dt.datetime(2024, 1, 2, tzinfo=tz), np.datetime64("2024-01-04", unit)]
+        if nullable:
+            values.insert(0, None)
+        if not accepted:
+            with pytest.raises(ValueError, match="cannot be converted to Date"):
+                self._encode(type_name, values)
+            return
+        expected = [dt.date(2024, 1, 2), dt.date(2024, 1, 4)]
+        if nullable:
+            expected.insert(0, None)
+        encoded = self._encode(type_name, values)
+        assert list(_ch_core.ColBatch.decode_native(encoded).column_data(0)) == expected
+
+    def test_low_cardinality_date_ordinal_without_utcoffset(self):
+        class OrdinalDatetime(dt.datetime):
+            def utcoffset(self):
+                raise RuntimeError("offset unavailable")
+
+        value = OrdinalDatetime(2024, 1, 2, tzinfo=dt.timezone.utc)
+        encoded = self._encode("LowCardinality(Date)", [value])
+        assert list(_ch_core.ColBatch.decode_native(encoded).column_data(0)) == [dt.date(2024, 1, 2)]
+
+    @pytest.mark.parametrize("base_type", ["Date", "Date32"])
+    @pytest.mark.parametrize("wrapper", ["{}", "Nullable({})", "LowCardinality({})", "LowCardinality(Nullable({}))"])
+    @pytest.mark.parametrize("container", [list, tuple, _NdarrayLikeColumn])
+    def test_numpy_datetime64_day_scalar_after_integer(self, base_type, wrapper, container):
+        np = pytest.importorskip("numpy")
+        type_name = wrapper.format(base_type)
+        values = [13, np.datetime64("2024-01-02", "D")]
+        expected = [13, 19724]
+        if "Nullable" in wrapper:
+            values.insert(0, None)
+            expected.insert(0, None)
+        if not NUMPY_SCALAR_DATE_SUB:
+            if (base_type, wrapper, container) != ("Date", "{}", list):
+                pytest.skip("NumPy 2.1 or later is required for date subtraction")
+            with pytest.raises(ValueError, match="cannot be converted to Date"):
+                self._encode(type_name, container(values), len(values))
+            return
+        assert self._encode(type_name, container(values), len(values)) == build_native_block([("t", type_name, expected)])
+
+    @pytest.mark.parametrize("type_name", ["Date", "Date32"])
+    @pytest.mark.parametrize(
+        "error,lookup,accepted",
+        [
+            (AttributeError, False, True),
+            (ValueError, False, True),
+            (RuntimeError, False, False),
+            (TypeError, False, False),
+            (ValueError, True, False),
+        ],
+    )
+    def test_date_subtraction_respects_toordinal_error(self, type_name, error, lookup, accepted):
+        class DateValue:
+            def toordinal(self):
+                raise error("conversion failed")
+
+            def __sub__(self, other):
+                return dt.timedelta(days=13)
+
+        if lookup:
+            DateValue.toordinal = property(DateValue.toordinal)
+        if not accepted:
+            with pytest.raises(ValueError, match="cannot be converted to Date"):
+                self._encode(type_name, [DateValue()])
+            return
+        assert self._encode(type_name, [DateValue()]) == build_native_block([("t", type_name, [13])])
+
+    def test_date_subtraction_after_null_tuple_and_integer(self):
+        class DateValue:
+            def __sub__(self, other):
+                return dt.timedelta(days=13)
+
+        value = DateValue()
+        tuple_type = "Nullable(Tuple(Date, Date32))"
+        assert self._encode(tuple_type, [None, (value, value)]) == build_native_block([("t", tuple_type, [None, (13, 13)])])
+        assert self._encode("Date", [79, value]) == build_native_block([("t", "Date", [79, 13])])
+
+    def test_date_rejects_none_toordinal(self):
+        class DateValue:
+            toordinal = None
+
+            def __sub__(self, other):
+                return dt.timedelta(days=13)
+
+        with pytest.raises(ValueError, match="cannot be converted to Date"):
+            self._encode("Date", [DateValue()])
 
 
 class TestTimeInsert:
