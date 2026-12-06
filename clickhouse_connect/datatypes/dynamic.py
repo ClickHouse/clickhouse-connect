@@ -112,11 +112,15 @@ class Variant(ClickHouseType):
 
     def __init__(self, type_def: TypeDef):
         elements_by_name = {ch_type.name: ch_type for ch_type in (get_from_name(name) for name in type_def.values)}
-        self.element_types: list[ClickHouseType] = sorted(elements_by_name.values(), key=lambda ch_type: ch_type.name)
+        self.element_types: list[ClickHouseType] = sorted(elements_by_name.values(), key=lambda ch_type: ch_type.server_name)
         canonical_type_def = TypeDef(type_def.wrappers, type_def.keys, tuple(ch_type.name for ch_type in self.element_types))
         super().__init__(canonical_type_def)
         self._name_suffix = f"({', '.join(ch_type.name for ch_type in self.element_types)})"
         self._build_dispatch()
+
+    @property
+    def server_name(self) -> str:
+        return self._wrap_server_name(f"Variant({', '.join(ch_type.server_name for ch_type in self.element_types)})")
 
     def _build_dispatch(self):
         seen = {}
@@ -268,7 +272,7 @@ def read_dynamic_prefix(_, source: ByteSource, ctx: QueryContext) -> DynamicStat
     variant_types = [get_from_name(source.read_leb128_str()) for _ in range(num_variants)]
     variant_types.append(SHARED_VARIANT_TYPE)  # noqa: F821 (undefined-name)
     # replicate the sort after appending SharedVariant
-    variant_types.sort(key=lambda t: t.name)
+    variant_types.sort(key=lambda t: t.server_name)
     if source.read_uint64() != 0:  # discriminator format, currently only 0 is recognized
         raise DataError("Unexpected discriminator format in Variant column prefix")
     variant_states = [e_type.read_column_prefix(source, ctx) for e_type in variant_types]

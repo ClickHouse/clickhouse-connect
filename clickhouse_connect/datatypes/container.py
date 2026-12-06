@@ -29,6 +29,14 @@ def _contains_dynamic(ch_type: ClickHouseType) -> bool:
     return any(_contains_dynamic(element) for element in getattr(ch_type, "element_types", ()))
 
 
+def _server_identifier(name: str) -> str:
+    """The server backquotes a tuple element name only when it is not a plain identifier"""
+    if name and ("A" <= name[0] <= "Z" or "a" <= name[0] <= "z" or name[0] == "_"):
+        if all("A" <= char <= "Z" or "a" <= char <= "z" or "0" <= char <= "9" or char == "_" for char in name[1:]):
+            return name
+    return _format_identifier(name)
+
+
 def _nested_identifier(name: str) -> str:
     if name and ("A" <= name[0] <= "Z" or "a" <= name[0] <= "z" or name[0] == "_"):
         if all("A" <= char <= "Z" or "a" <= char <= "z" or "0" <= char <= "9" or char in "_$" for char in name[1:]):
@@ -51,6 +59,10 @@ class Array(ClickHouseType):
         super().__init__(TypeDef(type_def.wrappers, type_def.keys, (element_name,)) if element_name != type_def.values[0] else type_def)
         self._name_suffix = f"({self.element_type.name})"
         self._insert_name = f"Array({self.element_type.insert_name})"
+
+    @property
+    def server_name(self) -> str:
+        return self._wrap_server_name(f"Array({self.element_type.server_name})")
 
     def read_column_prefix(self, source: ByteSource, ctx: QueryContext):
         return self.element_type.read_column_prefix(source, ctx)
@@ -152,6 +164,14 @@ class Tuple(ClickHouseType):
             self._insert_name = f"Tuple({', '.join(v.insert_name for v in self.element_types)})"
         else:
             self._insert_name = "Tuple()"
+
+    @property
+    def server_name(self) -> str:
+        if self.element_names:
+            elements = ", ".join(f"{_server_identifier(k)} {t.server_name}" for k, t in zip(self.element_names, self.element_types))
+        else:
+            elements = ", ".join(t.server_name for t in self.element_types)
+        return self._wrap_server_name(f"Tuple({elements})")
 
     def _data_size(self, sample: Collection) -> int:
         if not self.element_types:
@@ -300,6 +320,10 @@ class Map(ClickHouseType):
         super().__init__(TypeDef(type_def.wrappers, type_def.keys, element_values) if element_values != type_def.values else type_def)
         self._name_suffix = f"({', '.join(element_values)})"
         self._insert_name = f"Map({self.key_type.insert_name}, {self.value_type.insert_name})"
+
+    @property
+    def server_name(self) -> str:
+        return self._wrap_server_name(f"Map({self.key_type.server_name}, {self.value_type.server_name})")
 
     def _check_dict_values(self, column: Collection) -> None:
         for value in column:

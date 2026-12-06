@@ -358,7 +358,7 @@ class Boolean(Bool):
 
 
 class Enum(ClickHouseType):
-    __slots__ = "_name_map", "_int_map", "_write_name_map"
+    __slots__ = "_name_map", "_int_map", "_write_name_map", "_server_suffix"
     _array_type = "b"
     valid_formats = "native", "int"
     python_type = str
@@ -372,6 +372,13 @@ class Enum(ClickHouseType):
         self._int_map = dict(zip(type_def.values, type_def.keys))
         val_str = ", ".join(f"'{key}' = {value}" for key, value in zip(escaped_keys, type_def.values))
         self._name_suffix = f"({val_str})"
+        by_value = sorted(zip(escaped_keys, type_def.values), key=lambda item: item[1])
+        server_val_str = ", ".join(f"'{key}' = {value}" for key, value in by_value)
+        self._server_suffix = f"({server_val_str})"
+
+    @property
+    def server_name(self) -> str:
+        return self._wrap_server_name(f"{self.base_type}{self._server_suffix}")
 
     def _read_column_binary(self, source: ByteSource, num_rows: int, ctx: QueryContext, _read_state: Any):
         column = source.read_array(self._array_type, num_rows)
