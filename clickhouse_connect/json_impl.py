@@ -1,6 +1,7 @@
 import json as py_json
 import logging
 from collections import OrderedDict
+from math import isfinite
 from typing import Any
 
 from clickhouse_connect.driver import options
@@ -12,7 +13,8 @@ def _numpy_json_default(obj: Any) -> Any:
         if isinstance(obj, np.integer) and obj.dtype.kind in "iu":
             return int(obj)
         if isinstance(obj, np.floating):
-            return float(obj)
+            val = float(obj)
+            return val if isfinite(val) else None
         if isinstance(obj, np.bool_):
             return bool(obj)
         if isinstance(obj, np.ndarray) and obj.dtype.kind in "biufUO":
@@ -21,6 +23,23 @@ def _numpy_json_default(obj: Any) -> Any:
     if pd is not None and obj is pd.NA:
         return None
     raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
+
+
+def _sanitize_non_finite(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_non_finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_non_finite(v) for v in obj]
+    np = options.np
+    if np is not None:
+        if isinstance(obj, np.floating):
+            val = float(obj)
+            return val if isfinite(val) else None
+        if isinstance(obj, np.ndarray) and obj.dtype.kind in "biufUO":
+            return _sanitize_non_finite(obj.tolist())
+    return obj
 
 
 try:
@@ -35,21 +54,43 @@ except ImportError:
 try:
     import ujson
 
-    def _ujson_to_json(obj: Any) -> bytes:
+    try:
+        ujson.dumps(0.0, allow_nan=False)
+        _ujson_has_allow_nan = True
+    except TypeError:
+        _ujson_has_allow_nan = False
+
+    def _ujson_dumps(obj: Any) -> bytes:
+        kwargs: dict[str, Any] = {"allow_nan": False} if _ujson_has_allow_nan else {}
         try:
-            return ujson.dumps(obj).encode()
+            return ujson.dumps(obj, **kwargs).encode()
         except TypeError:
-            return ujson.dumps(obj, default=_numpy_json_default).encode()
+            return ujson.dumps(obj, **kwargs, default=_numpy_json_default).encode()
+
+    def _ujson_to_json(obj: Any) -> bytes:
+        if not _ujson_has_allow_nan:
+            return _ujson_dumps(_sanitize_non_finite(obj))
+        try:
+            return _ujson_dumps(obj)
+        except ValueError as ex:
+            if "Out of range float" not in str(ex):
+                raise
+            return _ujson_dumps(_sanitize_non_finite(obj))
 except ImportError:
     ujson = None
     _ujson_to_json = None
 
 
-_json_encoder = py_json.JSONEncoder(separators=(",", ":"), default=_numpy_json_default)
+_json_encoder = py_json.JSONEncoder(separators=(",", ":"), allow_nan=False, default=_numpy_json_default)
 
 
 def _pyjson_to_json(obj: Any) -> bytes:
-    return _json_encoder.encode(obj).encode()
+    try:
+        return _json_encoder.encode(obj).encode()
+    except ValueError as ex:
+        if "Out of range float" not in str(ex):
+            raise
+        return _json_encoder.encode(_sanitize_non_finite(obj)).encode()
 
 
 logger = logging.getLogger(__name__)
