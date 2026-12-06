@@ -21,7 +21,7 @@ have different spelling. DateTime64 fractions always print six digits, so
 DateTime64(3) prints .120000. Rendering ignores output_format_* settings.
 Command rejects FORMAT and INTO OUTFILE clauses and drops totals and extremes rows.
 Per-call custom settings fail. Set them on the client or in a SETTINGS clause.
-Raw, Arrow, file and data inserts, and external data are unsupported.
+Raw, Arrow and file inserts, and external data are unsupported.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     import pyarrow
 
     from clickhouse_connect.driver.external import ExternalData
+    from clickhouse_connect.driver.insert import InsertContext
     from clickhouse_connect.driver.types import Matrix
 
 
@@ -141,6 +142,9 @@ class TcpClient(SyncBackendClient):
 
         result._block_gen = buffered_blocks()
         return result
+
+    def _prepare_insert_context(self, context: InsertContext) -> None:
+        context.protocol_revision = self.protocol_version
 
     def query_arrow(
         self,

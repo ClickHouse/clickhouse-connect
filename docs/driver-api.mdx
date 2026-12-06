@@ -173,7 +173,7 @@ The TCP interface is experimental. While it is experimental, these behaviors may
 
 #### Supported methods and options {#tcp-supported-methods-and-options}
 
-TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
+TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `insert`, `insert_df`, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
 
 `get_client` accepts these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. `compress` and `compression` are accepted and ignored, so TCP traffic is not compressed. Other arguments, such as `session_id`, `headers`, and `pool_mgr`, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
 
@@ -185,13 +185,13 @@ These features raise `NotSupportedError`:
 
 - `get_async_client`
 - `access_token`, `token_provider`, and `set_access_token`
-- the `insert`, `insert_df`, `insert_arrow`, `insert_df_arrow`, and `raw_insert` methods
+- the `insert_arrow`, `insert_df_arrow`, and `raw_insert` methods, and `insert_file`
 - `raw_query`, `raw_stream`, and the Arrow query methods
 - external data and `command` with `data`
 - the `role` setting and a per-call `quota_key` setting
 - `FORMAT` and `INTO OUTFILE` clauses in `command`
 
-The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, and reflection work. Inserts and the async SQLAlchemy engine raise `NotSupportedError`. This path does not have full test coverage yet.
+The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy engine raises `NotSupportedError`. This path does not have full test coverage yet.
 
 A TCP client has one connection. Calls from other threads wait for the current call to finish. While a streaming result is open, query and command calls on the same client raise `ProgrammingError` and `ping` returns `False`. Consume or close the stream first. Closing a stream before its end closes the connection, and the next call opens a new one.
 

@@ -1,5 +1,4 @@
 import os
-import socket
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,11 +10,16 @@ from pandas.testing import assert_frame_equal
 
 from clickhouse_connect import get_client
 from clickhouse_connect.datatypes.format import set_default_formats
-from clickhouse_connect.driver._backend.tcpinsert import insert_statement, validate_insert_schema
 from clickhouse_connect.driver.common import coerce_bool
-from clickhouse_connect.driver.exceptions import DatabaseError, NotSupportedError, OperationalError, ProgrammingError, StreamFailureError
+from clickhouse_connect.driver.exceptions import (
+    DatabaseError,
+    DataError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    StreamFailureError,
+)
 from clickhouse_connect.driver.external import ExternalData
-from clickhouse_connect.driver.rustcodec import _make_native_transform
 from clickhouse_connect.driver.summary import QuerySummary
 from tests.helpers import PROJECT_ROOT_DIR
 from tests.integration_tests.conftest import make_client_config
@@ -486,7 +490,6 @@ def test_tcp_ddl_and_insert_text(tcp_factory, test_client):
         ("raw_query", ("SELECT 13",), {}),
         ("raw_stream", ("SELECT 13",), {}),
         ("raw_insert", (), {}),
-        ("insert", ("unused", [[13]]), {"column_names": ["n"], "column_type_names": ["UInt8"]}),
         ("query", ("SELECT 13",), {"external_data": ExternalData(data=b"13", file_name="data", structure="n UInt8")}),
         ("command", ("SELECT 13",), {"data": b""}),
         ("set_access_token", ("token",), {}),
@@ -547,49 +550,103 @@ def test_tcp_command_spelling_limits(tcp_factory, test_client, sql, tcp_value, h
     assert test_client.command(sql) == http_value
 
 
+@pytest.fixture
+def tcp_insert_table(table_context):
+    table = f"tcp_insert_{uuid4().hex}"
+    with table_context(table, ["id", "label"], ["UInt64", "String"]):
+        yield table
+
+
 @pytest.mark.local_only
-@pytest.mark.parametrize("codec", ["python", "rust_strict"])
-def test_upload_native_transform_blocks(codec, test_config, test_client, table_context):
-    core = pytest.importorskip("_ch_core")
-    if getattr(core, "TCP_API_VERSION", None) != 1:
-        pytest.skip("Requires TCP binding API 1")
-    with socket.create_connection((test_config.host, 9000), timeout=5) as sock:
-        sock.settimeout(30)
-        conn = core.TcpConnection("tcp-insert-codecs", test_config.username, test_config.password, test_config.test_database)
+def test_tcp_insert_blocks(tcp, tcp_insert_table):
+    rows = [(13, "user_1"), (17, "user_2"), (79, "user_3")]
+    query_id = str(uuid4())
+    context = tcp.create_insert_context(tcp_insert_table, data=rows, settings={"query_id": query_id})
+    context.block_row_count = 2
 
-        def receive(expected):
-            while True:
-                data = sock.recv(65536)
-                assert data, f"Socket closed before {expected}"
-                events, error = conn.feed(data)
-                assert error is None, (events, error)
-                for kind, payload in events:
-                    assert kind != "Exception", payload
-                    if kind == expected:
-                        return payload
-                    assert kind != "EndOfStream", f"Insert ended before {expected}"
+    summary = tcp.insert(context=context)
 
-        sock.sendall(conn.take_output())
-        receive("ServerHello")
-        sock.sendall(conn.take_output())
-        assert conn.revision == 54460
+    assert summary.written_rows == len(rows)
+    assert summary.query_id() == query_id
+    assert summary.summary == {"written_rows": str(len(rows)), "query_id": query_id}
+    assert tcp.query(f"SELECT id, label FROM {tcp_insert_table} ORDER BY id").result_rows == rows
 
-        name = f"tcp_insert_codec_{uuid4().hex}"
-        rows = [(13, "first"), (17, "second"), (79, "third")]
-        with table_context(name, ["id", "label"], ["UInt64", "String"]):
-            context = test_client.create_insert_context(name, data=rows)
-            context.protocol_revision = conn.revision
-            context.block_row_count = 2
 
-            conn.insert(insert_statement(context))
-            sock.sendall(conn.take_output())
-            _, schema = receive("InsertSchema")
-            validate_insert_schema(context, schema)
-            for block in _make_native_transform(codec).build_insert(context):
-                conn.insert_data(block)
-                sock.sendall(conn.take_output())
-            assert context.insert_exception is None
-            conn.finish_insert()
-            sock.sendall(conn.take_output())
-            receive("EndOfStream")
-            assert test_client.query(f"SELECT id, label FROM {name} ORDER BY id").result_rows == rows
+@pytest.mark.local_only
+def test_tcp_insert_serialization_failure(tcp, tcp_insert_table):
+    context = tcp.create_insert_context(tcp_insert_table, data=[(13, "user_1"), (None, "invalid")])
+    context.block_row_count = 1
+
+    with pytest.raises(DataError):
+        tcp.insert(context=context)
+
+    assert context.insert_exception is None
+    if tcp.min_version("26.8"):
+        assert tcp.command(f"SELECT count() FROM {tcp_insert_table}") == 0
+    assert tcp.insert(data=[(79, "user_2")], context=context).written_rows == 1
+    assert tcp.query(f"SELECT label FROM {tcp_insert_table} WHERE id = 79").result_rows == [("user_2",)]
+
+
+@pytest.mark.local_only
+def test_tcp_insert_schema_mismatch(tcp_factory, tcp_insert_table):
+    tcp = tcp_factory()
+    # The schema packet names the column id, without its SQL quotes.
+    with pytest.raises(ProgrammingError, match="Insert schema mismatch"):
+        tcp.insert(tcp_insert_table, [(13,)], column_names=["`id`"], column_type_names=["UInt64"])
+
+    assert tcp.command(f"SELECT count() FROM {tcp_insert_table}") == 0
+
+
+@pytest.mark.local_only
+def test_tcp_insert_server_exception(tcp_factory, tcp_insert_table):
+    tcp = tcp_factory()
+    context = tcp.create_insert_context(
+        tcp_insert_table,
+        column_names=["id"],
+        column_type_names=["String"],
+        data=[("13",), ("invalid",), ("79",)],
+    )
+    context.block_row_count = 1
+
+    with pytest.raises(DatabaseError) as error:
+        tcp.insert(context=context)
+
+    assert error.value.code == 6
+    assert tcp.command("SELECT 79") == 79
+
+
+@pytest.mark.local_only
+def test_tcp_insert_pre_schema_error_keeps_temporary_table(tcp_factory):
+    tcp = tcp_factory()
+    tcp.command("CREATE TEMPORARY TABLE insert_session_data ENGINE = Memory AS SELECT 13 AS n")
+
+    with pytest.raises(DatabaseError) as error:
+        tcp.insert(f"missing_{uuid4().hex}", [(79,)], column_names=["n"], column_type_names=["UInt8"])
+
+    assert error.value.code == 60
+    assert tcp.command("SELECT n FROM insert_session_data") == 13
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("tcp_first", [False, True], ids=["http-first", "tcp-first"])
+def test_tcp_insert_reuses_context_across_transports(tcp_factory, tcp_insert_table, client_factory, call, tcp_first):
+    tcp = tcp_factory()
+    http = client_factory(compress="lz4")
+    context = tcp.create_insert_context(tcp_insert_table)
+    if tcp_first:
+        context.compression = "zstd"
+    tcp_insert = tcp.insert
+
+    def http_insert(**kwargs):
+        return call(http.insert, **kwargs)
+
+    rows = [(13, "user_1"), (79, "user_2")]
+    first, second = (tcp_insert, http_insert) if tcp_first else (http_insert, tcp_insert)
+    first(data=rows[:1], context=context)
+    context.insert_exception = DataError("stale serialization error")
+    second(data=rows[1:], context=context)
+
+    assert context.protocol_revision == (0 if tcp_first else tcp.protocol_version)
+    assert context.compression == ("zstd" if tcp_first else "lz4")
+    assert context.insert_exception is None
+    assert tcp.query(f"SELECT id, label FROM {tcp_insert_table} ORDER BY id").result_rows == rows
