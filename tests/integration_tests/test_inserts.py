@@ -506,6 +506,19 @@ def test_bad_data_insert(param_client: Client, call, table_context: Callable):
             call(param_client.insert, "test_bad_insert", data)
 
 
+@pytest.mark.parametrize("value", [0, False, {}, 5])
+def test_non_string_values_in_string_column(param_client: Client, call, table_context: Callable, value):
+    with table_context("test_non_string_values", ["id UInt32", "s String", "ns Nullable(String)", "lc LowCardinality(String)"]):
+        for name in ("s", "ns", "lc"):
+            row = {"id": 1, "s": "a", "ns": "a", "lc": "a"}
+            row[name] = value
+            with pytest.raises(DataError, match=f"column name: `{name}`"):
+                call(param_client.insert, "test_non_string_values", [list(row.values())], column_names=list(row))
+        assert call(param_client.command, "SELECT count() FROM test_non_string_values") == 0
+        call(param_client.insert, "test_non_string_values", [[1, "a", None, ""], [2, "", "b", "c"]], column_names=["id", "s", "ns", "lc"])
+        assert call(param_client.command, "SELECT count() FROM test_non_string_values") == 2
+
+
 def test_bad_strings(param_client: Client, call, table_context: Callable):
     with table_context("test_bad_strings", "key Int32, fs FixedString(6), nsf Nullable(FixedString(4))"):
         try:

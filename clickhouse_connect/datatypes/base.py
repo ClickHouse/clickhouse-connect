@@ -140,7 +140,10 @@ class ClickHouseType(ABC):  # noqa: B024
 
     def data_size(self, sample: Collection) -> int:
         if self.low_card:
-            values = set(sample)
+            try:
+                values = set(sample)
+            except TypeError:  # unhashable values are rejected when the column is written
+                values = sample
             d_size = self._data_size(values) + 2
         else:
             d_size = self._data_size(sample)
