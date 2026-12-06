@@ -11,6 +11,7 @@ from clickhouse_connect.driver.common import ShowClickHouseErrors, write_leb128
 from clickhouse_connect.driver.compression import get_compressor
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
+    NotSupportedError,
     OperationalError,
     StreamCompleteException,
     StreamFailureError,
@@ -24,6 +25,7 @@ from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.types import ByteSource
 
 _EMPTY_CTX = QueryContext()
+_BLOCK_INFO = b"\x01\x00\x02\xff\xff\xff\xff\x00"
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -53,6 +55,7 @@ class NativeTransform:
         preserve_object_rows = False
         renamer = context.column_renamer
         show_clickhouse_errors = context.show_clickhouse_errors
+        custom_serialization_flag = context.protocol_revision >= 54454
 
         def stream_failure(error_msg: str) -> StreamFailureError:
             name = error_name_from_body(error_msg) if show_clickhouse_errors else None
@@ -93,6 +96,8 @@ class NativeTransform:
                 for col_num in range(num_cols):
                     orig_name = source.read_leb128_str()
                     type_name = source.read_leb128_str()
+                    if custom_serialization_flag and source.read_byte():
+                        raise NotSupportedError(f"Native custom serialization is not supported for column {orig_name!r}")
                     if block_num == 0:
                         disp_name = renamer(orig_name) if renamer is not None else orig_name
                         names.append(disp_name)
@@ -124,7 +129,7 @@ class NativeTransform:
                 # ClientPayloadError from aiohttp. ClickHouse may have written the real error into the
                 # response body before the connection dropped, so prefer that over the transport error.
                 # Without an error marker the buffered bytes are ordinary result data, not an error message.
-                if isinstance(ex, OperationalError) or ex.__class__.__name__ == "ClientPayloadError":
+                if not context.protocol_revision and (isinstance(ex, OperationalError) or ex.__class__.__name__ == "ClientPayloadError"):
                     error_msg = extract_source_error(require_error_code=True)
                     if error_msg:
                         raise stream_failure(error_msg) from None
@@ -156,13 +161,17 @@ class NativeTransform:
         context: InsertContext,
         error_handler: Callable[[Exception], None] | None = None,
     ) -> Generator[bytes, None, None]:
-        compression = context.compression if isinstance(context.compression, str) else None
+        revision = context.protocol_revision
+        if revision > 54460:
+            raise NotSupportedError(f"The Python codec cannot write Native blocks at protocol revision {revision}")
+        compression = context.compression if not revision and isinstance(context.compression, str) else None
         compressor = get_compressor(compression)
+        compress_block = bytes if revision else compressor.compress_block
+        serialization_flag = b"\x00" if revision >= 54454 else b""
 
         def chunk_gen():
             for block in context.next_block():
-                output = bytearray()
-                output += block.prefix
+                output = bytearray(_BLOCK_INFO if revision else block.prefix)
                 write_leb128(block.column_count, output)
                 write_leb128(block.row_count, output)
                 for col_name, col_type, data in zip(block.column_names, block.column_types, block.column_data):
@@ -171,23 +180,21 @@ class NativeTransform:
                     output += col_enc
                     col_enc = col_type.insert_name.encode()
                     write_leb128(len(col_enc), output)
-                    output += col_enc
+                    output += col_enc + serialization_flag
                     context.start_column(col_name)
                     try:
                         col_type.write_column(data, output, context)
                     except Exception as ex:
-                        # This is hideous, but some low level serializations can fail while streaming
-                        # the insert if the user has included bad data in the column.  We need to ensure that the
-                        # insert fails (using garbage data) to avoid a partial insert, and use the context to
-                        # propagate the correct exception to the user
                         logger.error("Error serializing column `%s` into data type `%s`", col_name, col_type.name, exc_info=True)
                         if error_handler is None:
                             context.insert_exception = ex
                         else:
                             error_handler(ex)
-                        yield b"INTERNAL EXCEPTION WHILE SERIALIZING"
+                        if not revision:
+                            # Send invalid data to reject the streamed HTTP insert.
+                            yield b"INTERNAL EXCEPTION WHILE SERIALIZING"
                         return
-                yield compressor.compress_block(output)
+                yield compress_block(output)
             footer = compressor.flush()
             if footer:
                 yield footer

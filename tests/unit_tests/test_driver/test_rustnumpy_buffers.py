@@ -361,11 +361,25 @@ def test_numeric_alias_buffers_preserve_chunk_promotion(core, monkeypatch, type_
     np.testing.assert_array_equal(result, expected)
 
 
-def test_nested_nullable_integer_alias_preserves_dtype_error():
-    pytest.importorskip("pandas")
-    declared = "SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, Int32)))"
-    with pytest.raises(TypeError, match="data type 'SimpleAggregateFunction' not understood"):
-        rustnumpy._build_converter(get_from_name(declared), QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
+@pytest.mark.parametrize(
+    "leaf,extended,chunks,dtype",
+    [
+        pytest.param("Int32", False, [[13, 79]], "int32", id="plain-int32"),
+        pytest.param("Int32", True, [[13, None]], "float64", id="extended-int32"),
+        pytest.param("Int32", True, [[None, None]], "object", id="all-null"),
+        pytest.param("Int32", True, [[None, None], [13, 79]], "object", id="all-null-then-valid"),
+        pytest.param("IntervalSecond", True, [[13, None]], "float64", id="extended-interval"),
+    ],
+)
+def test_nested_nullable_integer_alias_dataframe(core, leaf, extended, chunks, dtype):
+    pd = pytest.importorskip("pandas")
+    declared = f"SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, {leaf})))"
+    ch_type = get_from_name(declared)
+    converter = rustnumpy._build_converter(ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended))
+    blocks = (rustnumpy._convert_block(_batch(core, [declared], [chunk]), [converter]) for chunk in chunks)
+    frame = NumpyResult(blocks, ("c0",), (ch_type,)).df_result
+    values = [value for chunk in chunks for value in chunk]
+    pd.testing.assert_frame_equal(frame, pd.DataFrame({"c0": pd.Series(values, dtype=dtype)}), check_exact=True)
 
 
 @pytest.mark.parametrize("block_count", [1, 2])

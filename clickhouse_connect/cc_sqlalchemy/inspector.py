@@ -8,7 +8,7 @@ import sqlalchemy.schema as sa_schema
 from sqlalchemy import String, bindparam, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.reflection import Inspector
-from sqlalchemy.exc import InvalidRequestError, NoResultFound, NoSuchTableError
+from sqlalchemy.exc import DBAPIError, InvalidRequestError, NoResultFound, NoSuchTableError
 from sqlalchemy.sql.elements import TextClause
 
 from clickhouse_connect.cc_sqlalchemy._schema import COLUMN_OPTIONS, TABLE_OPTIONS, canonical_schema_kwargs
@@ -23,6 +23,7 @@ from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import (
     split_top_level,
 )
 from clickhouse_connect.driver.client import _INTERNAL_QUERY_FORMATS
+from clickhouse_connect.driver.exceptions import Error
 
 if TYPE_CHECKING:
     from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
@@ -274,7 +275,18 @@ def get_columns(connection, table_name: str, schema: str | None = None) -> list[
     if table_metadata.engine == "Dictionary":
         return get_dictionary_columns(connection, table_name, schema)
     table_id = full_table(table_name, schema)
-    result_set = connection.execute(with_internal_query_formats(text(f"DESCRIBE TABLE {table_id}")))
+    try:
+        result_set = connection.execute(with_internal_query_formats(text(f"DESCRIBE TABLE {table_id}")))
+    except DBAPIError as ex:
+        if (
+            table_metadata.engine == "View"
+            and isinstance(ex.orig, Error)
+            and ex.orig.code == 1
+            and "Cannot infer table schema for the parameterized view" in str(ex.orig)
+        ):
+            # ClickHouse 26.8+ can raise where 26.3 returns no columns.
+            return []
+        raise
     if not result_set:
         raise NoResultFound(f"Table {table_id} does not exist")
     columns = []
