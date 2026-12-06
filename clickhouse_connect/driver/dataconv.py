@@ -7,7 +7,7 @@ from uuid import UUID, SafeUUID
 
 from clickhouse_connect.driver import options, tzutil
 from clickhouse_connect.driver.common import int_size, must_swap, write_array
-from clickhouse_connect.driver.errors import NONE_IN_NULLABLE_COLUMN
+from clickhouse_connect.driver.errors import INVALID_STRING_VALUE, NONE_IN_NULLABLE_COLUMN
 from clickhouse_connect.driver.types import ByteSource
 
 MONTH_DAYS = (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365)
@@ -183,14 +183,18 @@ def build_map_rows(keys: list, values: list, offsets: Sequence[int], map_type: t
 def write_str_col(column: Sequence, nullable: bool, encoding: str | None, dest: bytearray) -> int:
     app = dest.append
     for x in column:
-        if not x:
-            if not nullable and x is None:
+        if x is None:
+            if not nullable:
                 return NONE_IN_NULLABLE_COLUMN
             app(0)
         else:
             if encoding:
+                if not isinstance(x, str):
+                    return INVALID_STRING_VALUE
                 x = x.encode(encoding)
             else:
+                if not isinstance(x, (bytes, bytearray)):
+                    return INVALID_STRING_VALUE
                 x = bytes(x)
             sz = len(x)
             while True:

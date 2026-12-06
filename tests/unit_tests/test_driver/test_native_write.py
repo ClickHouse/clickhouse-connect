@@ -8,6 +8,7 @@ import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import options
+from clickhouse_connect.driver.errors import INVALID_STRING_VALUE
 from clickhouse_connect.driver.exceptions import DataError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
@@ -913,3 +914,50 @@ def test_datetime_sample_then_numpy_nat_writes_null(type_name):
     dest = bytearray(b"prefix")
     ch_type.write_column(with_nat, dest, ctx)
     assert dest == expected
+
+
+@pytest.fixture(params=["clickhouse_connect.driver.dataconv", "clickhouse_connect.driverc.dataconv"], ids=["python", "cython"])
+def str_writer(request):
+    return pytest.importorskip(request.param).write_str_col
+
+
+@pytest.mark.parametrize("value", [0, 0.0, False, [], {}, 5, {"c": 2}])
+@pytest.mark.parametrize("nullable", [False, True])
+@pytest.mark.parametrize("encoding", ["utf-8", None])
+def test_write_str_col_rejects_non_string_values(str_writer, value, nullable, encoding):
+    first = "a" if encoding else b"a"
+    dest = bytearray()
+    assert str_writer([first, value], nullable, encoding, dest) == INVALID_STRING_VALUE
+
+
+@pytest.mark.parametrize(
+    ("column", "encoding", "expected"),
+    [
+        (["a", "", "bc"], "utf-8", b"\x01a\x00\x02bc"),
+        ([b"a", b"", bytearray(b"bc")], None, b"\x01a\x00\x02bc"),
+    ],
+)
+def test_write_str_col_accepts_str_and_bytes(str_writer, column, encoding, expected):
+    dest = bytearray()
+    assert str_writer(column, False, encoding, dest) == 0
+    assert dest == expected
+
+
+@pytest.mark.parametrize("value", [0, False, {}, 5])
+@pytest.mark.parametrize("type_name", ["String", "Nullable(String)", "LowCardinality(String)"])
+def test_string_insert_rejects_non_string_values(value, type_name):
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("t", ["v"], [ch_type])
+    ctx.start_column("v")
+    with pytest.raises(DataError, match="column name: `v`"):
+        ch_type.write_column_data(["a", value], bytearray(), ctx)
+
+
+@pytest.mark.parametrize("value", [{"c": 2}, {}])
+@pytest.mark.parametrize("type_name", ["JSON", "Nullable(JSON)"])
+def test_json_string_mode_rejects_non_string_values(value, type_name):
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("t", ["v"], [ch_type])
+    ctx.start_column("v")
+    with pytest.raises(DataError, match="column name: `v`"):
+        ch_type.write_column_data(['{"a": 1}', value], bytearray(), ctx)

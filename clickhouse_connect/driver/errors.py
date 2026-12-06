@@ -4,8 +4,12 @@ from clickhouse_connect.driver.exceptions import DataError
 #  Error codes used in the Cython API
 NO_ERROR = 0
 NONE_IN_NULLABLE_COLUMN = 1
+INVALID_STRING_VALUE = 2
 
-error_messages = {NONE_IN_NULLABLE_COLUMN: "Invalid None value in non-Nullable column"}
+error_messages = {
+    NONE_IN_NULLABLE_COLUMN: "Invalid None value in non-Nullable column",
+    INVALID_STRING_VALUE: "Invalid value in string column, expected str or bytes",
+}
 
 
 def handle_error(error_num: int, ctx: BaseQueryContext):

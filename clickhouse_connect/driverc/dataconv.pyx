@@ -24,7 +24,7 @@ from datetime import tzinfo
 
 from clickhouse_connect.driver import tzutil, options
 from clickhouse_connect.driver.common import _native_array_error, must_swap
-from clickhouse_connect.driver.errors import NONE_IN_NULLABLE_COLUMN
+from clickhouse_connect.driver.errors import INVALID_STRING_VALUE, NONE_IN_NULLABLE_COLUMN
 
 # Initialize datetime C API for direct object construction
 import_datetime()
@@ -475,8 +475,8 @@ def write_str_col(column: Sequence, nullable: bool, encoding: Optional[str], des
     cdef char * data
     try:
         for x in column:
-            if not x:
-                if not nullable and x is None:
+            if x is None:
+                if not nullable:
                     return NONE_IN_NULLABLE_COLUMN
                 temp_buff[buff_loc] = 0
                 buff_loc += 1
@@ -486,9 +486,13 @@ def write_str_col(column: Sequence, nullable: bool, encoding: Optional[str], des
                     buff_loc = 0
             else:
                 if not encoding:
+                    if not isinstance(x, (bytes, bytearray)):
+                        return INVALID_STRING_VALUE
                     data = x
                     dsz = len(x)
                 else:
+                    if not isinstance(x, str):
+                        return INVALID_STRING_VALUE
                     encoded = x.encode(encoding)
                     dsz = len(encoded)
                     data = encoded

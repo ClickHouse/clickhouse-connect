@@ -5,7 +5,7 @@ from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs
 from clickhouse_connect.driver import options
 from clickhouse_connect.driver.common import first_value
 from clickhouse_connect.driver.ctypes import data_conv
-from clickhouse_connect.driver.errors import handle_error
+from clickhouse_connect.driver.errors import INVALID_STRING_VALUE, handle_error
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.types import ByteSource
@@ -49,6 +49,13 @@ class String(ClickHouseType):
         if not isinstance(first_value(column, self.nullable), bytes):
             encoding = ctx.encoding or self.encoding
         handle_error(data_conv.write_str_col(column, self.nullable, encoding, dest), ctx)
+
+    def _build_lc_dictionary(self, column: Sequence, ctx: InsertContext) -> tuple[list[Any], list[int]]:
+        # Reject non-string values before they are hashed, so an unhashable value gives a DataError
+        for value in column:
+            if value is not None and not isinstance(value, (str, bytes)):
+                handle_error(INVALID_STRING_VALUE, ctx)
+        return super()._build_lc_dictionary(column, ctx)
 
     def _write_masked_column_data(
         self,
