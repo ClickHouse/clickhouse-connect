@@ -74,3 +74,41 @@ def test_set_json_library(library):
         assert json_impl.any_to_json is json_impl._to_json[library]
     finally:
         json_impl.any_to_json = previous
+
+
+@pytest.mark.parametrize("library", ["python", "orjson", "ujson"])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (float("nan"), b"null"),
+        ({"x": float("nan")}, b'{"x":null}'),
+        ({"x": float("inf"), "y": float("-inf"), "z": 1.5}, b'{"x":null,"y":null,"z":1.5}'),
+        ([float("nan"), float("inf"), float("-inf"), 1.5], b"[null,null,null,1.5]"),
+        ((float("nan"), 1.5), b"[null,1.5]"),
+        ({"nested": [{"arr": (float("inf"), 1.5)}]}, b'{"nested":[{"arr":[null,1.5]}]}'),
+    ],
+)
+def test_json_non_finite_floats(library, value, expected):
+    if library != "python":
+        pytest.importorskip(library)
+    serialize = json_impl._to_json[library]
+    assert serialize(value) == expected
+
+
+@pytest.mark.parametrize("library", ["python", "orjson", "ujson"])
+def test_json_numpy_non_finite_floats(library):
+    np = pytest.importorskip("numpy")
+    if library != "python":
+        pytest.importorskip(library)
+    serialize = json_impl._to_json[library]
+    assert serialize({"x": np.float64("nan")}) == b'{"x":null}'
+    assert serialize({"x": np.float32("inf")}) == b'{"x":null}'
+    assert serialize({"x": np.longdouble("-inf")}) == b'{"x":null}'
+    assert serialize({"arr": np.array([1.5, np.nan, np.inf, -np.inf])}) == b'{"arr":[1.5,null,null,null]}'
+
+
+def test_stdlib_json_circular_reference():
+    circular = []
+    circular.append(circular)
+    with pytest.raises(ValueError):
+        json_impl._pyjson_to_json(circular)
