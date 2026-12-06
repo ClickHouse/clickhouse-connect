@@ -9,9 +9,12 @@ Close the connection on a schema mismatch or a serialization failure.
 On serialization failure, raise the recorded error without sending the upload terminator.
 """
 
-from collections import Counter
-from collections.abc import Sequence
+from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Callable, Sequence
+
+from clickhouse_connect.driver._backend.tcpcommon import queue_query
 from clickhouse_connect.driver.binding import quote_identifier
 from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
@@ -34,3 +37,17 @@ def validate_insert_schema(context: InsertContext, schema: Sequence[tuple[str, s
             f"Insert schema mismatch: missing columns {sorted(missing)}, unexpected columns {sorted(unexpected)}, "
             f"duplicate columns in context {requested_duplicates}, duplicate columns in server schema {server_duplicates}"
         )
+
+
+def queue_insert_write(write: Callable[..., None], *args: bytes) -> bool:
+    try:
+        queue_query(write, *args)
+    except ProgrammingError as ex:
+        # API 1 reports a pending server packet through InvalidState.
+        if str(ex) not in (
+            "cannot send INSERT data while a non-telemetry server packet is queued or partly received while in state Inserting",
+            "cannot finish INSERT while a non-telemetry server packet is queued or partly received while in state Inserting",
+        ):
+            raise
+        return False
+    return True
