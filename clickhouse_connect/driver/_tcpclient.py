@@ -31,7 +31,8 @@ from collections.abc import Generator, Sequence
 from typing import TYPE_CHECKING, Any
 
 from clickhouse_connect import common
-from clickhouse_connect.driver._backend.tcp_sync import TCP_TRANSPORT_SETTINGS, TcpSyncBackend, _unsupported
+from clickhouse_connect.driver._backend.tcp_sync import TcpSyncBackend
+from clickhouse_connect.driver._backend.tcpcommon import TCP_TRANSPORT_SETTINGS, _unsupported
 from clickhouse_connect.driver._backendclient import SyncBackendClient
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, coerce_show_clickhouse_errors, format_uri_host
