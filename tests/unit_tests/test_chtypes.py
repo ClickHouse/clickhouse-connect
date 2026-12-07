@@ -82,6 +82,24 @@ def test_names():
     assert array_type.name == ("Array(Enum8('ip_address' = -2, 'user_name' = 1, 'forwarded_ip_address' = 3, 'client_key' = 4))")
 
 
+@pytest.mark.parametrize(
+    "raw_name, expected_name",
+    [
+        ("LowCardinality( Nullable(String))", "LowCardinality(Nullable(String))"),
+        ("Nullable( Tuple(a Int8, b String))", "Nullable(Tuple(`a` Int8, `b` String))"),
+        (" Nullable(Int8)", "Nullable(Int8)"),
+        (" LowCardinality(String)", "LowCardinality(String)"),
+        ("Nullable( Enum8('a' = 1, 'b' = 2))", "Nullable(Enum8('a' = 1, 'b' = 2))"),
+        (" Enum8('a' = 1, 'b' = 2)", "Enum8('a' = 1, 'b' = 2)"),
+        ("Array(LowCardinality( Nullable(String)))", "Array(LowCardinality(Nullable(String)))"),
+        ("LowCardinality(\tNullable(String))", "LowCardinality(Nullable(String))"),
+        ("Nullable(\nInt8)", "Nullable(Int8)"),
+    ],
+)
+def test_type_name_ignores_whitespace_after_open_paren(raw_name, expected_name):
+    assert gfn(raw_name).name == expected_name
+
+
 def test_nested_parse():
     nested_type = gfn("Nested(str1 String, int32 UInt32)")
     assert nested_type.name == "Nested(str1 String, int32 UInt32)"
