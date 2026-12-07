@@ -285,13 +285,15 @@ def test_rust_query_ineligible(builder, reason):
         pytest.param(lambda: eligible_ctx(use_numpy=True, as_pandas=True), id="as_pandas"),
     ],
 )
-def test_rust_query_eligible(builder):
+def test_rust_query_eligible(monkeypatch, builder):
+    monkeypatch.setitem(sys.modules, "_ch_core", _PresentCore)
     assert _rust_query_ineligible_reason(builder()) is None
 
 
 @pytest.mark.parametrize("as_pandas", [False, True])
 def test_rust_query_eligible_without_pyarrow(monkeypatch, as_pandas):
     monkeypatch.setattr("clickhouse_connect.driver.options.arrow", None)
+    monkeypatch.setitem(sys.modules, "_ch_core", _PresentCore)
     assert _rust_query_ineligible_reason(eligible_ctx(use_numpy=True, as_pandas=as_pandas)) is None
 
 
