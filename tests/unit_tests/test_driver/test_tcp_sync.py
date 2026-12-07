@@ -15,8 +15,10 @@ import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import _tcpclient
+from clickhouse_connect.driver._backend import tcp_sync
 from clickhouse_connect.driver._backend.httpcommon import parse_command_body
 from clickhouse_connect.driver._backend.models import QueryRuntime
+from clickhouse_connect.driver._backend.operations import CommandOp, QueryOp
 from clickhouse_connect.driver._backend.tcp_sync import _TLS_WRITE_SIZE, TcpSyncBackend, _Connection
 from clickhouse_connect.driver.ctypes import RespBuffCls
 from clickhouse_connect.driver.exceptions import (
@@ -107,6 +109,7 @@ def scripted(monkeypatch, server_hello):
         client_name="scripted-peer",
         quota_key="quota_79",
     )
+    backend._builtin_settings = frozenset({"max_threads", "allow_experimental_analyzer", "readonly", "session_timezone"})
     sockets = deque()
     peer_tasks = []
 
@@ -479,6 +482,56 @@ def test_client_setting_update_runs_before_next_query(scripted):
     finished.result(timeout=3)
 
 
+def test_per_call_setting_kinds(monkeypatch):
+    monkeypatch.setattr(tcp_sync, "engine_factory", lambda: None)
+    monkeypatch.setattr(TcpSyncBackend, "connect", lambda self: 54460)
+
+    def execute(self, operation):
+        if isinstance(operation, CommandOp):
+            return "26.8.1.2041", "UTC"
+        assert isinstance(operation, QueryOp)
+        assert operation.text == "SELECT name, value, readonly, type FROM system.settings LIMIT 10000"
+        return [
+            {"name": name, "value": "1", "readonly": 0, "type": kind}
+            for name, kind in (
+                ("max_insert_block_size", "NonZeroUInt64"),
+                ("max_insert_block_size_rows", "NonZeroUInt64"),
+                ("max_threads", "MaxThreads"),
+                ("readonly", "UInt64"),
+                ("SQL_profile_79", "Custom"),
+            )
+        ]
+
+    monkeypatch.setattr(_tcpclient.TcpClient, "_execute_operation", execute)
+    client = _tcpclient.TcpClient("example.test", settings={"readonly": 2}, native_codec="python")
+    runtime = QueryRuntime(
+        settings={
+            "max_threads": 13,
+            "max_insert_block_size_rows": 79,
+            "SQL_test_79": "value",
+            "SQL_profile_79": "value",
+            "unknown_test_79": "value",
+            "database": "db_13",
+            "query_id": _QUERY_ID,
+            "session_id": "session_79",
+        }
+    )
+
+    assert "SQL_profile_79" in client.server_settings
+    assert client._backend._request_settings(runtime) == (
+        "db_13",
+        _QUERY_ID,
+        [
+            ("readonly", "2", "important"),
+            ("max_threads", "13", "important"),
+            ("max_insert_block_size_rows", "79", "important"),
+            ("SQL_test_79", "value", "custom"),
+            ("SQL_profile_79", "value", "custom"),
+            ("unknown_test_79", "value", "custom"),
+        ],
+    )
+
+
 def test_client_readonly_is_a_query_setting(scripted):
     backend, peer = scripted
     backend.set_client_setting("readonly", "1")
@@ -759,7 +812,7 @@ def test_setting_error_closes_connection(scripted):
     backend, peer = scripted
 
     def invalid(sock, engine):
-        _request(sock, engine, "SELECT 13", settings=[("wrong_setting", "1")])
+        _request(sock, engine, "SELECT 13", settings=[("wrong_setting", "1", "custom")])
         sock.sendall(_exception(115))
         assert sock.recv(1) == b""
 
@@ -1319,7 +1372,12 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
 
     def respond(sock, engine):
         _request(
-            sock, engine, "INSERT INTO target (`n`) FORMAT Native", settings=[("max_threads", "1")], parameters=parameters, insert=True
+            sock,
+            engine,
+            "INSERT INTO target (`n`) FORMAT Native",
+            settings=[("max_threads", "1"), ("SQL_note", "it's", "custom")],
+            parameters=parameters,
+            insert=True,
         )
         if failure == "transport":
             return
@@ -1344,7 +1402,9 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
         pytest.fail("The insert body must not be rebuilt")
 
     closed = peer(respond)
-    runtime = QueryRuntime(settings={"query_id": _QUERY_ID, "max_threads": "1", "param_value": "79"}, retryable=True, retries=2)
+    runtime = QueryRuntime(
+        settings={"query_id": _QUERY_ID, "max_threads": "1", "SQL_note": "it's", "param_value": "79"}, retryable=True, retries=2
+    )
     error_type = {
         "schema": ProgrammingError,
         "serialization": DataError,

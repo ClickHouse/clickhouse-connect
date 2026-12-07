@@ -28,6 +28,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     _unsupported,
     _use_target,
     _UseTarget,
+    _WireSetting,
     apply_server_hello,
     can_retry,
     check_feed_error,
@@ -155,6 +156,7 @@ class TcpSyncBackend:
         self._active: _Exchange | None = None
         self._connection: _Connection | None = None
         self._settings: dict[str, str] = {}
+        self._builtin_settings: frozenset[str] = frozenset()
         self._session_database: _UseTarget | None = None
 
     def _acquire(self) -> _Exchange:
@@ -456,11 +458,11 @@ class TcpSyncBackend:
             raise OperationalError("TCP server did not report the default database")
         conn.default_database = conn.database = _UseTarget(_format_identifier(row[0]))
 
-    def _request_settings(self, runtime: QueryRuntime) -> tuple[str | None, str, list[tuple[str, str]]]:
+    def _request_settings(self, runtime: QueryRuntime) -> tuple[str | None, str, list[_WireSetting]]:
         settings = runtime.settings
         with self._state:
             database, query_id, readonly = request_defaults(settings, runtime, self._settings)
-        return request_settings(settings, database, query_id, readonly)
+        return request_settings(settings, database, query_id, readonly, self._builtin_settings)
 
     def _start_query(
         self,
@@ -469,7 +471,7 @@ class TcpSyncBackend:
         runtime: QueryRuntime,
         database: str | None,
         query_id: str,
-        settings: list[tuple[str, str]],
+        settings: list[_WireSetting],
         parameters: list[tuple[str, str]],
         use_target: _UseTarget | None,
     ) -> tuple[_Connection, Iterator[_DataBlock], _DataBlock | None]:
@@ -514,7 +516,8 @@ class TcpSyncBackend:
             context.block_info = True
             context.protocol_revision = conn.revision
             context.show_clickhouse_errors = self.show_clickhouse_errors
-            timezone = dict(settings).get("session_timezone", conn.session_timezone) or conn.timezone
+            session_timezone = next((value for name, value, _ in settings if name == "session_timezone"), conn.session_timezone)
+            timezone = session_timezone or conn.timezone
             columns: list[dict[str, Any]] | None = None
             while first is not None:
                 _, header, column_count, row_count = first
@@ -603,8 +606,8 @@ class TcpSyncBackend:
     ) -> dict[str, Any]:
         sql = insert_statement(context)
         database, query_id, wire = self._request_settings(runtime)
-        parameters = [(key.removeprefix("param_"), value) for key, value in wire if key.startswith("param_")]
-        settings = [(key, value) for key, value in wire if not key.startswith("param_")]
+        parameters = [(key.removeprefix("param_"), value) for key, value, _ in wire if key.startswith("param_")]
+        settings = [setting for setting in wire if not setting[0].startswith("param_")]
         exchange = self._acquire()
         try:
             conn = self._ensure_connection(exchange)

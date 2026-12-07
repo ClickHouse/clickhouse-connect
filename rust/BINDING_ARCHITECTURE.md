@@ -351,7 +351,11 @@ to correct a value that exceeds this limit.
 `query` and `insert` queue a request. After `InsertSchema`, send Native
 blocks with `insert_data` and the terminator with `finish_insert`. `ping`
 queues a ping. Each command makes its bytes available through `take_output`.
-`settings` and `parameters` accept lists of string pairs in wire order.
+`settings` accepts `(name, value)` pairs or `(name, value, kind)` triples
+in wire order. All items are strings. The kinds are `"important"`,
+`"optional"`, and `"custom"`. Pairs use `"important"`. Pass custom values
+as raw strings. The engine adds the wire quoting. `parameters` accepts
+a list of string pairs in wire order.
 `state` and `reusable` expose engine state. After the handshake, `revision`
 is the effective revision, capped at 54460. `server_hello["revision"]`
 is the server's advertised revision and can be higher. Both `revision` and
