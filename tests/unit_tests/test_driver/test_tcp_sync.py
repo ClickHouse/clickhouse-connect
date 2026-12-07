@@ -1,3 +1,4 @@
+import errno
 import gc
 import socket
 import ssl
@@ -12,10 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import _tcpclient
 from clickhouse_connect.driver._backend.httpcommon import parse_command_body
 from clickhouse_connect.driver._backend.models import QueryRuntime
-from clickhouse_connect.driver._backend.tcp_sync import TcpSyncBackend, _Connection
+from clickhouse_connect.driver._backend.tcp_sync import _TLS_WRITE_SIZE, TcpSyncBackend, _Connection
 from clickhouse_connect.driver.ctypes import RespBuffCls
 from clickhouse_connect.driver.exceptions import (
     DatabaseError,
@@ -26,6 +28,7 @@ from clickhouse_connect.driver.exceptions import (
     StreamClosedError,
     StreamFailureError,
 )
+from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.rustcodec import _make_native_transform
 
@@ -309,7 +312,7 @@ def test_tcp_tls_record_failure_does_not_retry(scripted_tls, monkeypatch, operat
         pytest.fail("The backend redialed after a TLS error")
 
     if operation == "write":
-        monkeypatch.setattr(sock, "sendall", fail_send)
+        monkeypatch.setattr(sock, "send", fail_send)
     else:
         monkeypatch.setattr(sock, "recv", fail_recv)
     monkeypatch.setattr(socket, "create_connection", fail_dial)
@@ -345,7 +348,7 @@ def test_tcp_tls_redials_after_disconnect(scripted_tls, monkeypatch, operation):
                 raise ssl.SSLEOFError("Peer disconnected during write")
             raise ssl.SSLError("Probe received an invalid TLS record")
 
-        monkeypatch.setattr(sock, "sendall" if operation == "write-eof" else "recv", fail_io)
+        monkeypatch.setattr(sock, "send" if operation == "write-eof" else "recv", fail_io)
 
     def respond(sock, engine):
         _request(sock, engine, "SELECT 13")
@@ -1193,7 +1196,7 @@ def test_write_timeout_does_not_retry(scripted):
         def __getattr__(self, name):
             return getattr(sock, name)
 
-        def sendall(self, _data):
+        def send(self, _data):
             raise TimeoutError("timed out")
 
     conn.sock = Stalled()
@@ -1201,6 +1204,65 @@ def test_write_timeout_does_not_retry(scripted):
         _query(backend, retryable=True, retries=1)
     assert type(error.value) is OperationalError
     closed.result(timeout=3)
+
+
+@pytest.mark.parametrize("transport", ["scripted", "scripted_tls"], ids=["tcp", "tls"])
+def test_partial_writes_send_the_full_request(request, monkeypatch, transport):
+    backend, peer = request.getfixturevalue(transport)
+    request_size = 2 * _TLS_WRITE_SIZE if transport == "scripted_tls" else 64 * 1024
+    sql = "SELECT 13 /* " + "x" * request_size + " */"
+
+    def respond(sock, engine):
+        _request(sock, engine, sql)
+        sock.sendall(_END)
+
+    if transport == "scripted":
+        # The hook gives the client a socket subclass with a writable send attribute.
+        peer(respond, on_recv=lambda _: None)
+    else:
+        peer(respond)
+    backend.connect()
+    sock = backend._connection.sock
+    send = sock.send
+    writes = []
+
+    def write(data):
+        writes.append(len(data))
+        return send(data[:4096])
+
+    monkeypatch.setattr(sock, "send", write)
+    assert _query(backend, sql).summary == {"query_id": _QUERY_ID}
+    assert len(writes) > 1
+    if transport == "scripted_tls":
+        assert max(writes) <= _TLS_WRITE_SIZE
+
+
+@pytest.mark.parametrize("pong", [True, False], ids=["reuse", "redial"])
+def test_idle_connection_is_pinged_before_reuse(scripted, pong):
+    backend, peer = scripted
+    backend._io_timeout = 13
+
+    def respond(sock, engine):
+        assert _read_exact(sock, len(_PING)) == _PING
+        if pong:
+            sock.sendall(_PONG)
+            answer(sock, engine)
+
+    def answer(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+
+    peer(respond)
+    backend.connect()
+    conn = backend._connection
+    conn.last_used = float("-inf")
+    if not pong:
+        peer(answer)
+
+    assert _query(backend).summary == {"query_id": _QUERY_ID}
+    assert (backend._connection is conn) == pong
+    if pong:
+        assert conn.sock.gettimeout() == 13
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -1246,6 +1308,242 @@ def test_insert_is_not_retried_even_if_runtime_is_retryable(scripted):
     with pytest.raises(OperationalError) as error:
         _query(backend, sql, retryable=True, retries=1)
     assert type(error.value) is OperationalError
+
+
+@pytest.mark.parametrize("failure", ["schema", "serialization", "transport", "transport-after-serialization", "interrupt"])
+def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    serialized_error = DataError("Unable to write the second block")
+    parameters = [("value", "79")]
+
+    def respond(sock, engine):
+        _request(
+            sock, engine, "INSERT INTO target (`n`) FORMAT Native", settings=[("max_threads", "1")], parameters=parameters, insert=True
+        )
+        if failure == "transport":
+            return
+        header = _block(0, ("other", "UInt8", b"")) if failure == "schema" else _HEADER
+        sock.sendall(_data(header))
+        if failure in ("serialization", "transport-after-serialization", "interrupt"):
+            assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
+        if failure != "transport-after-serialization":
+            assert sock.recv(1) == b""
+
+    def body():
+        assert failure not in ("schema", "transport"), "Upload began without a valid schema"
+        yield _ROWS
+        context.insert_exception = serialized_error
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        if failure == "transport-after-serialization":
+            closed.result(timeout=3)
+            yield _ROWS
+
+    def retry_body():
+        pytest.fail("The insert body must not be rebuilt")
+
+    closed = peer(respond)
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID, "max_threads": "1", "param_value": "79"}, retryable=True, retries=2)
+    error_type = {
+        "schema": ProgrammingError,
+        "serialization": DataError,
+        "transport": OperationalError,
+        "transport-after-serialization": DataError,
+        "interrupt": KeyboardInterrupt,
+    }[failure]
+    with pytest.raises(error_type) as error:
+        backend.execute_data_insert(context, runtime, body(), retry_body)
+    if error_type is DataError:
+        assert error.value is serialized_error
+    assert context.insert_exception is None
+    closed.result(timeout=3)
+
+
+@pytest.mark.parametrize("failure", ["server", "read-error", "write-timeout", "network-down"])
+def test_data_insert_handles_write_failure(scripted, monkeypatch, failure):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    packet = b"\x02\x00" + _ROWS
+    writing_second_block = Event()
+    recovery_read = False
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(packet)) == packet
+        assert writing_second_block.wait(timeout=3)
+        if failure == "network-down":
+            assert sock.recv(1) == b""
+            return
+        sock.sendall(_exception(6))
+
+    def recv(sock):
+        nonlocal recovery_read
+        if writing_second_block.is_set() and sock.gettimeout() != 0:
+            recovery_read = True
+            if failure == "read-error":
+                raise ConnectionResetError("recovery read failed")
+
+    closed = peer(respond, on_recv=recv)
+    backend.connect()
+    sock = backend._connection.sock
+    send = sock.send
+    first_block_sent = False
+
+    def write(data):
+        nonlocal first_block_sent
+        if data == packet:
+            if first_block_sent:
+                if failure == "server":
+                    # The server error takes precedence over a recorded serialization error.
+                    context.insert_exception = DataError("Unable to write another block")
+                writing_second_block.set()
+                if failure == "network-down":
+                    sock.settimeout(1)
+                    raise OSError(errno.ENETDOWN, "Network is down")
+                closed.result(timeout=3)
+                if failure == "write-timeout":
+                    raise TimeoutError("write stalled")
+                raise BrokenPipeError("peer closed during write")
+            first_block_sent = True
+        return send(data)
+
+    monkeypatch.setattr(sock, "send", write)
+    error_type = DatabaseError if failure == "server" else OperationalError
+    with pytest.raises(error_type) as error:
+        backend.execute_data_insert(context, runtime, iter([_ROWS, _ROWS]), lambda: pytest.fail("Unexpected retry"))
+    if failure == "server":
+        assert error.value.code == 6
+    elif failure == "read-error":
+        assert isinstance(error.value.__cause__, BrokenPipeError)
+    elif failure == "network-down":
+        assert error.value.__cause__.errno == errno.ENETDOWN
+        assert not recovery_read
+    else:
+        assert str(error.value) == "TCP write timed out: write stalled"
+    assert context.insert_exception is None
+    assert backend._connection is None
+
+
+def test_data_insert_reports_success_after_terminator_write_error(scripted, monkeypatch):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    terminator = b"\x02\x00" + _EMPTY
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
+        assert _read_exact(sock, len(terminator)) == terminator
+        sock.sendall(_END)
+        assert sock.recv(1) == b""
+
+    closed = peer(respond, on_recv=lambda sock: None)
+    backend.connect()
+    sock = backend._connection.sock
+    send = sock.send
+
+    def write(data):
+        sent = send(data)
+        if bytes(data) == terminator:
+            raise BrokenPipeError("peer closed after the terminator")
+        return sent
+
+    monkeypatch.setattr(sock, "send", write)
+    summary = backend.execute_data_insert(context, runtime, iter([_ROWS]), lambda: pytest.fail("Unexpected retry"))
+    assert summary == {"written_rows": "2", "query_id": _QUERY_ID}
+    assert backend._connection is None
+    closed.result(timeout=3)
+
+
+def test_data_insert_pre_schema_error_keeps_connection(scripted):
+    backend, peer = scripted
+    context = InsertContext("missing_table", ["n"], [get_from_name("UInt8")], data=[(13,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO missing_table (`n`) FORMAT Native", insert=True)
+        sock.sendall(_exception(60, "Table does not exist"))
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+
+    peer(respond)
+    backend.connect()
+    conn = backend._connection
+    with pytest.raises(DatabaseError) as error:
+        backend.execute_data_insert(context, runtime, iter([_ROWS]), lambda: pytest.fail("Unexpected retry"))
+    assert error.value.code == 60
+    assert backend._connection is conn
+    assert _query(backend).summary == {"query_id": _QUERY_ID}
+
+
+@pytest.mark.parametrize(
+    "split_exception,more_blocks",
+    [(False, True), (True, True), (True, False)],
+    ids=["complete", "fragmented", "fragmented-before-terminator"],
+)
+def test_data_insert_reads_server_exception_before_writing(scripted, split_exception, more_blocks):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    packet = b"\x02\x00" + _ROWS
+    exception = _exception(6, "Cannot parse a value")
+    want_exception = Event()
+    need_tail = Event()
+    backend._io_timeout = 4
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(packet)) == packet
+        assert want_exception.wait(timeout=3)
+        if split_exception:
+            sock.sendall(exception[:2])
+            assert need_tail.wait(timeout=3)
+            sock.sendall(exception[2:])
+        else:
+            sock.sendall(exception)
+        assert sock.recv(1) == b""
+
+    def body():
+        yield _ROWS
+        want_exception.set()
+        assert select([backend._connection.sock], [], [], 3)[0]
+        if more_blocks:
+            yield _ROWS
+
+    def release_tail(sock):
+        if split_exception and want_exception.is_set() and sock.gettimeout() != 0:
+            need_tail.set()
+
+    closed = peer(respond, on_recv=release_tail)
+    with pytest.raises(DatabaseError) as error:
+        backend.execute_data_insert(context, runtime, body(), lambda: pytest.fail("Unexpected retry"))
+    assert error.value.code == 6
+    closed.result(timeout=3)
+
+
+def test_data_insert_checks_final_server_response(scripted):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
+        assert _read_exact(sock, len(_EMPTY) + 2) == b"\x02\x00" + _EMPTY
+        sock.sendall(_exception(6))
+        assert sock.recv(1) == b""
+
+    closed = peer(respond)
+    with pytest.raises(DatabaseError) as error:
+        backend.execute_data_insert(context, runtime, iter([_ROWS]), lambda: pytest.fail("Unexpected retry"))
+    assert error.value.code == 6
+    closed.result(timeout=3)
 
 
 @pytest.mark.parametrize("response", [b"\x03", _data(_HEADER)])

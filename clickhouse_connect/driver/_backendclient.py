@@ -69,6 +69,11 @@ class SyncBackendClient(Client):
             query_result._interrupt_on_close = True
         return cast(QueryResult, query_result)
 
+    def _prepare_insert_context(self, context: InsertContext) -> None:
+        context.protocol_revision = 0
+        if context.compression is None:
+            context.compression = self.write_compression
+
     def data_insert(self, context: InsertContext) -> QuerySummary:
         """
         See BaseClient doc_string for this method
@@ -77,10 +82,9 @@ class SyncBackendClient(Client):
             logger.debug("No data included in insert, skipping")
             return QuerySummary()
 
+        self._prepare_insert_context(context)
         context.insert_exception = None
         runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
-        if context.compression is None:
-            context.compression = self.write_compression
         threaded = self._transform.threaded_insert
         active_source = None
         if threaded:

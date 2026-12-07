@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from threading import Condition, RLock
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from weakref import finalize
 from zoneinfo import ZoneInfoNotFoundError
@@ -44,6 +45,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     select_database_target,
     server_error,
 )
+from clickhouse_connect.driver._backend.tcpinsert import insert_statement, queue_insert_write, validate_insert_schema
 from clickhouse_connect.driver.binding import _format_identifier, _query_is_insert
 from clickhouse_connect.driver.common import ShowClickHouseErrors
 from clickhouse_connect.driver.ctypes import RespBuffCls
@@ -62,11 +64,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _READ_SIZE = 64 * 1024
+_TLS_WRITE_SIZE = 256 * 1024
+_IDLE_PING_AFTER = 30
+_PING_TIMEOUT = 3
 
 
 @dataclass(eq=False)
 class _Connection(ConnectionState):
     sock: socket.socket = field(kw_only=True)
+    last_used: float = 0
     _lock: RLock = field(default_factory=RLock)
     _in_io: bool = False
     _closing: bool = False
@@ -172,6 +178,8 @@ class TcpSyncBackend:
                 return
             if not exchange.completed:
                 conn, self._connection = self._connection, None
+            elif self._connection is not None:
+                self._connection.last_used = monotonic()
             self._active = None
             self._state.notify_all()
         if conn is not None:
@@ -206,7 +214,12 @@ class TcpSyncBackend:
         if output:
             try:
                 with conn.socket_io() as sock:
-                    sock.sendall(output)
+                    remaining = memoryview(output)
+                    tls = isinstance(sock, ssl.SSLSocket)
+                    while remaining:
+                        # SSLSocket.send can wait for every record in its input.
+                        sent = sock.send(remaining[:_TLS_WRITE_SIZE] if tls else remaining)
+                        remaining = remaining[sent:]
             except TimeoutError as ex:
                 raise OperationalError(f"TCP write timed out: {ex}") from ex
             except ssl.SSLEOFError as ex:
@@ -219,17 +232,31 @@ class TcpSyncBackend:
     def _server_error(self, payload: Any, *, streaming: bool = False) -> DatabaseError:
         return server_error(payload, self.show_clickhouse_errors, streaming=streaming)
 
-    def _read_packets(self, exchange: _Exchange, conn: _Connection) -> Iterator[tuple[str, Any]]:
+    @staticmethod
+    def _recv_nowait(sock: socket.socket, timeout: float) -> bytes | None:
+        sock.setblocking(False)
+        try:
+            return sock.recv(_READ_SIZE)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return None
+        finally:
+            sock.settimeout(timeout)
+
+    def _read_packets(
+        self, exchange: _Exchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False
+    ) -> Iterator[tuple[str, Any]]:
         while True:
             try:
                 with conn.socket_io() as sock:
-                    data = sock.recv(_READ_SIZE)
+                    data = self._recv_nowait(sock, self._io_timeout) if nonblocking else sock.recv(_READ_SIZE)
             except TimeoutError as ex:
                 raise OperationalError(f"TCP read timed out: {ex}") from ex
             except ssl.SSLError as ex:
                 raise OperationalError(f"TCP TLS read failed: {ex}") from ex
             except OSError as ex:
                 raise _TransportError(f"TCP read failed: {ex}") from ex
+            if data is None:
+                return
             try:
                 if data:
                     exchange.response_started = True
@@ -252,19 +279,17 @@ class TcpSyncBackend:
             check_feed_error(error)
             if terminal is not None:
                 yield terminal
+            if once:
+                return
 
     def _probe(self, conn: _Connection, timeout: float) -> bool:
         try:
             with conn.socket_io() as sock:
-                sock.setblocking(False)
-                try:
-                    data = sock.recv(_READ_SIZE)
-                finally:
-                    sock.settimeout(timeout)
-        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
-            return True
+                data = self._recv_nowait(sock, timeout)
         except OSError:
             return False
+        if data is None:
+            return True
         if data:
             try:
                 events, _ = conn.engine.feed(data)
@@ -284,7 +309,11 @@ class TcpSyncBackend:
             self._discard(exchange)
             conn = None
         if conn is not None:
-            if self._probe(conn, io_timeout):
+            if self._probe(conn, io_timeout) and (
+                timeout is not None
+                or monotonic() - conn.last_used <= _IDLE_PING_AFTER
+                or self._ping_connection(exchange, conn, timeout=min(io_timeout, _PING_TIMEOUT))
+            ):
                 exchange.completed = True
                 self._apply_client_settings(exchange, conn)
                 return conn
@@ -570,9 +599,85 @@ class TcpSyncBackend:
             result.source.close()
 
     def execute_data_insert(
-        self, context: InsertContext, runtime: QueryRuntime, body: Any, retry_body: Callable[[], Any]
+        self, context: InsertContext, runtime: QueryRuntime, body: Iterator[bytes], retry_body: Callable[[], Any]
     ) -> dict[str, Any]:
-        raise _unsupported("native block inserts")
+        sql = insert_statement(context)
+        database, query_id, wire = self._request_settings(runtime)
+        parameters = [(key.removeprefix("param_"), value) for key, value in wire if key.startswith("param_")]
+        settings = [(key, value) for key, value in wire if not key.startswith("param_")]
+        exchange = self._acquire()
+        try:
+            conn = self._ensure_connection(exchange)
+            self._select_database(exchange, conn, database)
+            queue_query(conn.engine.insert, sql, query_id, settings, parameters)
+            exchange.completed = exchange.response_started = False
+            self._send(conn)
+            schema = None
+            while schema is None:
+                for kind, payload in self._insert_events(exchange, conn, once=True):
+                    if kind == "InsertSchema":
+                        schema = payload[1]
+                    elif kind == "EndOfStream":
+                        raise OperationalError("TCP insert ended before the server sent a schema")  # noqa: TRY301
+            validate_insert_schema(context, schema)
+
+            for block in body:
+                self._send_insert_write(exchange, conn, conn.engine.insert_data, block)
+            if context.insert_exception is not None:
+                raise context.insert_exception  # noqa: TRY301
+
+            summary = {"written_rows": str(context.row_count), "query_id": query_id}
+            if self._send_insert_write(exchange, conn, conn.engine.finish_insert, final=True):
+                return summary
+            for kind, _ in self._insert_events(exchange, conn):
+                if kind == "EndOfStream":
+                    exchange.completed = bool(conn.engine.reusable)
+                    return summary
+            raise AssertionError("unreachable")  # noqa: TRY301
+        except BaseException as ex:
+            if type(ex) is not DatabaseError:
+                exchange.completed = False
+            recorded, context.insert_exception = context.insert_exception, None
+            if isinstance(ex, (OperationalError, _TransportError)) and recorded is not None and recorded is not ex:
+                raise recorded from None
+            if isinstance(ex, _TransportError):
+                raise OperationalError(str(ex)) from ex.__cause__
+            raise
+        finally:
+            self._release(exchange)
+
+    def _send_insert_write(
+        self, exchange: _Exchange, conn: _Connection, write: Callable[..., None], *args: bytes, final: bool = False
+    ) -> bool:
+        """Returns True when a failed final write is followed by the server's EndOfStream."""
+        for _ in self._insert_events(exchange, conn, nonblocking=True):
+            pass
+        while not queue_insert_write(write, *args):
+            for _ in self._insert_events(exchange, conn, once=True):
+                pass
+        try:
+            self._send(conn)
+        except _TransportError as ex:
+            if not isinstance(ex.__cause__, (ConnectionError, ssl.SSLEOFError)):
+                raise
+            with suppress(_TransportError, OperationalError):
+                for kind, _ in self._insert_events(exchange, conn):
+                    if kind == "EndOfStream":
+                        if final:
+                            return True
+                        break
+            raise
+        return False
+
+    def _insert_events(
+        self, exchange: _Exchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False
+    ) -> Iterator[tuple[str, Any]]:
+        for kind, payload in self._read_packets(exchange, conn, nonblocking=nonblocking, once=once):
+            if kind == "Exception":
+                with self._state:
+                    exchange.completed = bool(conn.engine.reusable)
+                raise self._server_error(payload)
+            yield kind, payload
 
     def execute_raw_insert(
         self,
@@ -632,10 +737,21 @@ class TcpSyncBackend:
         except ProgrammingError:
             return False
         try:
-            conn = self._ensure_connection(exchange, 3 if timeout is None else timeout)
-            exchange.response_started = False
+            conn = self._ensure_connection(exchange, _PING_TIMEOUT if timeout is None else timeout)
+            return self._ping_connection(exchange, conn)
+        except (DatabaseError, _TransportError):
+            logger.debug("TCP ping failed", exc_info=True)
+        finally:
+            self._release(exchange)
+        return False
+
+    def _ping_connection(self, exchange: _Exchange, conn: _Connection, *, timeout: float | None = None) -> bool:
+        exchange.completed = exchange.response_started = False
+        try:
+            if timeout is not None:
+                with conn.socket_io() as sock:
+                    sock.settimeout(timeout)
             queue_query(conn.engine.ping)
-            exchange.completed = False
             self._send(conn)
             for kind, payload in self._read_packets(exchange, conn):
                 if kind == "Exception":
@@ -643,10 +759,12 @@ class TcpSyncBackend:
                 if kind == "Pong":
                     exchange.completed = bool(conn.engine.reusable)
                     return exchange.completed
-        except (DatabaseError, _TransportError):
+        except (DatabaseError, _TransportError, OSError):
             logger.debug("TCP ping failed", exc_info=True)
         finally:
-            self._release(exchange)
+            if timeout is not None:
+                with suppress(OSError), conn.socket_io() as sock:
+                    sock.settimeout(self._io_timeout)
         return False
 
     def close_connections(self) -> None:
