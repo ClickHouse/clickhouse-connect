@@ -63,10 +63,10 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
     values: tuple[Any, ...] = ()
     if base.startswith("LowCardinality"):
         wrappers.append("LowCardinality")
-        base = base[15:-1]
+        base = base[15:-1].rstrip().removesuffix(",").rstrip()
     if base.startswith("Nullable"):
         wrappers.append("Nullable")
-        base = base[9:-1]
+        base = base[9:-1].rstrip().removesuffix(",").rstrip()
     if base.startswith("Enum"):
         keys, values = parse_enum(base)
         base = base[: base.find("(")]
@@ -78,16 +78,16 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
             else:
                 raise InternalError("Generic Enum values must fit in Enum16")
     elif base.startswith("Nested"):
-        keys, values = parse_columns(base[6:])
+        keys, values = parse_columns(base[6:], allow_trailing_comma=True)
         if not values:
             raise InternalError("Nested must contain at least one type")
         base = "Nested"
     elif base.startswith("Tuple"):
         if base != "Tuple":
-            keys, values = parse_columns(base[5:])
+            keys, values = parse_columns(base[5:], allow_trailing_comma=True)
         base = "Tuple"
     elif base.startswith("Variant"):
-        keys, values = parse_columns(base[7:])
+        keys, values = parse_columns(base[7:], allow_trailing_comma=True)
         if not values:
             raise InternalError("Variant must contain at least one type")
         base = "Variant"
