@@ -123,6 +123,25 @@ def test_named_tuple():
     assert tuple_type.name == "Tuple(`key` Int64, `value` String)"
 
 
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("Tuple(Int8 , String)", "Tuple(Int8, String)"),
+        ("Tuple(Nullable(Int8) , String)", "Tuple(Nullable(Int8), String)"),
+        ("Tuple(String, Nullable(Int8) )", "Tuple(String, Nullable(Int8))"),
+        ("Tuple(Int8\t,\nString)", "Tuple(Int8, String)"),
+        ("Variant(Array(Int8) , String)", "Variant(Array(Int8), String)"),
+        ("Nullable(Int8) ", "Nullable(Int8)"),
+        ("LowCardinality(String) ", "LowCardinality(String)"),
+        ("LowCardinality(Nullable(String) )", "LowCardinality(Nullable(String))"),
+        ("Array(Array(Int8) )", "Array(Array(Int8))"),
+        ("Tuple(a Nullable(Int8) , b String)", "Tuple(`a` Nullable(Int8), `b` String)"),
+    ],
+)
+def test_type_name_whitespace_before_separator(name, expected):
+    assert gfn(name).name == expected
+
+
 def test_datetime_fixed_offset_timezone():
     """DateTime('Fixed/UTC+05:30:00') is emitted by ClickHouse servers without IANA tzdb."""
     dt_type = gfn("DateTime('Fixed/UTC+05:30:00')")

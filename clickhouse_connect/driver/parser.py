@@ -174,6 +174,13 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     return tuple(sorted_keys), tuple(sorted_values)
 
 
+def _next_non_space(expr: str, pos: int) -> str:
+    """Return the first character at or after pos that is not whitespace, or an empty string at the end"""
+    while pos < len(expr) and expr[pos].isspace():
+        pos += 1
+    return expr[pos] if pos < len(expr) else ""
+
+
 def parse_columns(expr: str, preserve_names: bool = False):
     """
     Parse a ClickHouse column list of the form (col1 String, col2 Array(Tuple(String, Int32))).  This also handles
@@ -206,7 +213,10 @@ def parse_columns(expr: str, preserve_names: bool = False):
                 quote = None
         else:
             if level == 0:
-                if char.isspace() or char == "=":
+                if char.isspace() and label and not named and _next_non_space(expr, pos) in (",", ")"):
+                    # Whitespace after the last token of an unnamed element, as in "Tuple(Int8 , String)"
+                    char = ""
+                elif char.isspace() or char == "=":
                     if label and not named:
                         names.append(label if preserve_names else unescape_identifier(label))
                         label = ""
