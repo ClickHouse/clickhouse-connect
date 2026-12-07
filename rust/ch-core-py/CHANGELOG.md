@@ -10,6 +10,7 @@ Driver integration changes and core version requirements belong in the [driver c
 ### Improvements
 
 - Added the `TcpConnection` binding for the native TCP protocol. It accepts `client_version_major`, `client_version_minor`, `os_user`, and `client_hostname` to identify the client. Supply a nonzero major or minor version for distributed queries. `TCP_API_VERSION = 1` identifies this capability in core 0.3.0.
+- `TcpConnection.query` and `TcpConnection.insert` accept `"important"`, `"optional"`, or `"custom"` as the third item in a setting tuple. Pairs use `"important"`.
 - Native decoders and `encode_native_block` accept `protocol_revision` for TCP block framing. Existing calls keep their previous framing.
 - Type names with insignificant whitespace, such as `Nothing ` or `Array( Int8 )`, now parse the same way the server parses them. Before, they raised `NotImplementedError`.
 
@@ -21,7 +22,7 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Compatibility
 
-- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.0](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.0/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged. JSON values in Dynamic and JSON shared data still reach the driver as raw bytes, so query results do not change.
+- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.1](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.1/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged. JSON values in Dynamic and JSON shared data still reach the driver as raw bytes, so query results do not change.
 - Building the wheel from source now needs a C compiler, because `ch-core-rs` builds libzstd.
 
 ## 0.2.4, 2026-12-01

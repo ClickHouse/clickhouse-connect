@@ -154,6 +154,7 @@ class Client(ABC):
     # initialization so generated setting defaults never overwrite them
     _initial_settings: dict[str, Any] | None = None
     _probe_http_protocol = True
+    _include_setting_types = False
     valid_transport_settings: set[str] = set()
     optional_transport_settings: set[str] = set()
     # Names and name prefixes the transport reserves for request parameters rather than query
@@ -241,7 +242,10 @@ class Client(ABC):
 
     def _init_common_settings(self, tz_source: TzSource):
         config = ClientConfig(
-            settings=self._initial_settings or {}, timezone_policy=tz_source, probe_http_protocol=self._probe_http_protocol
+            settings=self._initial_settings or {},
+            timezone_policy=tz_source,
+            probe_http_protocol=self._probe_http_protocol,
+            include_setting_types=self._include_setting_types,
         )
         result = run_sync(init_sequence(config), self._execute_operation)
         self._apply_init_result(result)

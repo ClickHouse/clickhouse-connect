@@ -31,6 +31,7 @@ class InitializationResult:
     protocol_version: int
     timezone_dst_safe: bool
     apply_server_timezone: bool
+    builtin_settings: frozenset[str]
 
 
 InitializationSequence = Generator[Operation, object, InitializationResult]
@@ -65,8 +66,9 @@ def _named_rows(result: object, description: str) -> Iterable[Mapping[str, Any]]
     raise OperationalError(f"Unexpected response to {description} query: {result!r}")
 
 
-def _setting_definitions(result: object) -> dict[str, SettingDef]:
+def _setting_definitions(result: object, include_setting_types: bool) -> tuple[dict[str, SettingDef], frozenset[str]]:
     definitions: dict[str, SettingDef] = {}
+    builtin_settings: set[str] = set()
     for row in _named_rows(result, "server settings"):
         if not isinstance(row, Mapping):
             raise OperationalError(f"Unexpected row in server settings query: {row!r}")
@@ -80,7 +82,13 @@ def _setting_definitions(result: object) -> dict[str, SettingDef]:
             raise OperationalError(f"Unexpected row in server settings query: {row!r}")
         setting = SettingDef(name=name, value=value, readonly=readonly)
         definitions[setting.name] = setting
-    return definitions
+        if include_setting_types:
+            setting_type = row.get("type")
+            if not isinstance(setting_type, str):
+                raise OperationalError(f"Unexpected row in server settings query: {row!r}")
+            if setting_type != "Custom":
+                builtin_settings.add(name)
+    return definitions, frozenset(builtin_settings)
 
 
 def init_sequence(config: ClientConfig) -> InitializationSequence:
@@ -109,8 +117,9 @@ def init_sequence(config: ClientConfig) -> InitializationSequence:
             tzutil.local_tz.tzname(None),
         )
 
-    settings_result = yield QueryOp("SELECT name, value, readonly FROM system.settings LIMIT 10000")
-    server_settings = _setting_definitions(settings_result)
+    columns = "name, value, readonly, type" if config.include_setting_types else "name, value, readonly"
+    settings_result = yield QueryOp(f"SELECT {columns} FROM system.settings LIMIT 10000")
+    server_settings, builtin_settings = _setting_definitions(settings_result, config.include_setting_types)
 
     protocol_version = 0
     if config.probe_http_protocol and common.get_setting("use_protocol_version"):
@@ -151,6 +160,7 @@ def init_sequence(config: ClientConfig) -> InitializationSequence:
         protocol_version=protocol_version,
         timezone_dst_safe=timezone_dst_safe,
         apply_server_timezone=apply_server_timezone,
+        builtin_settings=builtin_settings,
     )
 
 

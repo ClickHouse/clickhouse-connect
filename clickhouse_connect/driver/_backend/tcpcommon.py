@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Context, Decimal, localcontext
 from math import copysign, isfinite
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from clickhouse_connect import common
@@ -77,6 +77,7 @@ _PROTOCOL_REVISION = 54460
 _BLOCK_INFO_SIZE = 8
 _BINARY_TYPE_SETTING = "output_format_native_encode_types_in_binary_format"
 _DataBlock = tuple[bytes, ByteArraySource, int, int]
+_WireSetting = tuple[str, str, Literal["important", "custom"]]
 _TSV_ESCAPES = (
     (b"\\", b"\\\\"),
     (b"\b", b"\\b"),
@@ -497,8 +498,8 @@ def request_defaults(
 
 
 def request_settings(
-    settings: Mapping[str, str], database: str | None, query_id: str, readonly: str | None
-) -> tuple[str | None, str, list[tuple[str, str]]]:
+    settings: Mapping[str, str], database: str | None, query_id: str, readonly: str | None, builtin_settings: frozenset[str]
+) -> tuple[str | None, str, list[_WireSetting]]:
     if "role" in settings:
         raise _unsupported("the role setting")
     if "quota_key" in settings:
@@ -507,7 +508,11 @@ def request_settings(
         settings = {"readonly": readonly, **settings}
     if _setting_text(settings.get(_BINARY_TYPE_SETTING, "")).lower() == "false":
         settings = {**settings, _BINARY_TYPE_SETTING: "0"}
-    wire = [(key, _setting_text(value)) for key, value in settings.items() if key not in TCP_TRANSPORT_SETTINGS]
+    wire: list[_WireSetting] = [
+        (key, _setting_text(value), "important" if key in builtin_settings else "custom")
+        for key, value in settings.items()
+        if key not in TCP_TRANSPORT_SETTINGS
+    ]
     return _setting_text(database) if database is not None else None, _setting_text(query_id) or str(uuid4()), wire
 
 
