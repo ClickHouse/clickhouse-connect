@@ -59,6 +59,21 @@ def test_command(param_client, call):
 
 
 @pytest.mark.parametrize(
+    "setting, client_value, query_value",
+    [
+        ("http_headers_progress_interval_ms", 10_000, 20_000),
+        ("send_progress_in_http_headers", 0, 1),
+    ],
+)
+def test_http_progress_settings_precedence(client_factory, call, setting, client_value, query_value):
+    client = client_factory(settings={setting: client_value})
+    sql = f"SELECT toUInt64(getSetting('{setting}'))"
+
+    assert call(client.command, sql) == client_value
+    assert call(client.command, sql, settings={setting: query_value}) == query_value
+
+
+@pytest.mark.parametrize(
     "cmd",
     [
         "SELECT 13 WHERE 0",
