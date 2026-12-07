@@ -92,7 +92,7 @@ class TcpClient(SyncBackendClient):
         show_clickhouse_errors: bool | str | None = None,
         rename_response_column: str | None = None,
     ) -> None:
-        compression, request_zstd = negotiate_tcp_compression(compress)
+        compression, response_method = negotiate_tcp_compression(compress)
         ssl_context = None
         if secure:
             verify, _ = _normalize_tls_options(verify, tls_mode)
@@ -127,13 +127,16 @@ class TcpClient(SyncBackendClient):
         try:
             self.protocol_version = self._backend.connect()
             self._init_common_settings(self.tz_source)
-            if request_zstd and _NETWORK_COMPRESSION_METHOD not in (settings or {}):
+            setting = self.server_settings.get(_NETWORK_COMPRESSION_METHOD)
+            if (
+                response_method
+                and _NETWORK_COMPRESSION_METHOD not in (settings or {})
+                and (setting is None or setting.value.upper() != response_method)
+            ):
                 if self._setting_status(_NETWORK_COMPRESSION_METHOD).is_writable:
-                    self.set_client_setting(_NETWORK_COMPRESSION_METHOD, "ZSTD")
+                    self.set_client_setting(_NETWORK_COMPRESSION_METHOD, response_method)
                 else:
-                    setting = self.server_settings.get(_NETWORK_COMPRESSION_METHOD)
-                    if setting is None or setting.value.upper() != "ZSTD":
-                        logger.warning("Cannot select ZSTD for TCP responses. The server controls network_compression_method.")
+                    logger.warning("Cannot select %s for TCP responses. The server controls network_compression_method.", response_method)
             for key, value in (settings or {}).items():
                 self.set_client_setting(key, value)
             # Apply the validated settings before returning the client.

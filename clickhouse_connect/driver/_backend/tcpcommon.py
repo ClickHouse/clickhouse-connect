@@ -409,14 +409,14 @@ def engine_factory() -> Callable[..., Any]:
     return core.TcpConnection
 
 
-def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, bool]:
-    """Resolve the compress option to (compression enabled, request ZSTD responses)."""
-    if coerce_bool(compress) or compress == "lz4":
-        return True, False
-    if compress == "zstd":
-        return True, True
+def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | None]:
+    """Resolve the compress option to (compression enabled, requested response method)."""
+    if compress in ("lz4", "zstd"):
+        return True, compress.upper()
+    if coerce_bool(compress):
+        return True, None
     if not compress or compress in ("False", "false", "0"):
-        return False, False
+        return False, None
     raise ProgrammingError(f"Unsupported TCP compression method {compress!r}. Supported methods: lz4, zstd")
 
 

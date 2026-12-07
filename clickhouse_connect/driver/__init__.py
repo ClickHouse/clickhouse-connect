@@ -311,8 +311,8 @@ def create_client(
 
     :param compress: Enable compression for inserts and query results.  For HTTP, True advertises every available
       method and compresses inserts with lz4, or zstd when lz4 is not installed.  Use 'lz4', 'zstd', 'br', or 'gzip'
-      to select a codec.  For TCP, True or 'lz4' uses the server response codec, normally LZ4.
-      'zstd' requests ZSTD responses.  Compressed TCP inserts always use LZ4.
+      to select a codec.  For TCP, True uses the server response codec, LZ4 before ClickHouse 26.9 and ZSTD from 26.9.
+      'lz4' or 'zstd' requests that response codec.  Compressed TCP inserts always use LZ4.
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
     :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
     :param send_receive_timeout: Read timeout in seconds for http connection

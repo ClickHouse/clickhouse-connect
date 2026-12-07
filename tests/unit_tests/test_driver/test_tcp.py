@@ -221,13 +221,13 @@ def test_tcp_ignored_options_warn_once(monkeypatch, caplog):
 @pytest.mark.parametrize(
     "compress,expected",
     [
-        (True, (True, False)),
-        (False, (False, False)),
-        (None, (False, False)),
-        ("", (False, False)),
-        ("false", (False, False)),
-        ("lz4", (True, False)),
-        ("zstd", (True, True)),
+        (True, (True, None)),
+        (False, (False, None)),
+        (None, (False, None)),
+        ("", (False, None)),
+        ("false", (False, None)),
+        ("lz4", (True, "LZ4")),
+        ("zstd", (True, "ZSTD")),
         ("LZ4", None),
         ("gzip", None),
     ],
@@ -280,24 +280,28 @@ def test_tcp_rejects_http_compression(tcp_compression_engine):
 
 
 @pytest.mark.parametrize(
-    "current,readonly,settings,expected,warns",
+    "compress,current,readonly,settings,expected,warns",
     [
-        ("LZ4", 0, {}, "ZSTD", False),
-        ("LZ4", 1, {}, None, True),
-        ("LZ4", 1, {"network_compression_method": "LZ4"}, None, False),
-        ("ZSTD", 0, {}, "ZSTD", False),
-        ("ZSTD", 1, {}, None, False),
-        ("ZSTD", 0, {"network_compression_method": "LZ4"}, "LZ4", False),
+        ("zstd", "LZ4", 0, {}, "ZSTD", False),
+        ("zstd", "LZ4", 1, {}, None, True),
+        ("zstd", "LZ4", 1, {"network_compression_method": "LZ4"}, None, False),
+        ("zstd", "ZSTD", 0, {}, None, False),
+        ("zstd", "ZSTD", 1, {}, None, False),
+        ("zstd", "ZSTD", 0, {"network_compression_method": "LZ4"}, "LZ4", False),
+        ("lz4", "ZSTD", 0, {}, "LZ4", False),
+        ("lz4", "ZSTD", 1, {}, None, True),
+        ("lz4", "lz4", 1, {}, None, False),
+        ("true", "ZSTD", 0, {}, None, False),
     ],
 )
-def test_tcp_zstd_response_setting(current, readonly, settings, expected, warns, tcp_compression_engine, monkeypatch, caplog):
+def test_tcp_response_method_setting(compress, current, readonly, settings, expected, warns, tcp_compression_engine, monkeypatch, caplog):
     name = "network_compression_method"
 
     def discover(client, _tz_source):
         client.server_settings = {name: SettingDef(name, current, readonly)}
 
     monkeypatch.setattr(TcpClient, "_init_common_settings", discover)
-    client = get_client(dsn="tcp://localhost?compress=zstd", native_codec="python", settings=settings)
+    client = get_client(dsn=f"tcp://localhost?compress={compress}", native_codec="python", settings=settings)
 
     assert client.get_client_setting(name) == expected
     warnings = [message for message in caplog.messages if name in message]

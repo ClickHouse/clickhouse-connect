@@ -499,12 +499,13 @@ def test_tcp_readonly(tcp_factory, test_client, test_db):
 
 
 @pytest.mark.local_only
-def test_tcp_zstd_readonly(tcp_factory, test_client, caplog):
+@pytest.mark.parametrize("compress,profile", [("zstd", "LZ4"), ("lz4", "ZSTD")])
+def test_tcp_response_method_readonly(tcp_factory, test_client, caplog, compress, profile):
     user = f"tcp_compression_{uuid4().hex}"
-    test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS readonly=1, network_compression_method='LZ4'")
+    test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS readonly=1, network_compression_method='{profile}'")
     try:
-        tcp = tcp_factory(username=user, password="", database="default", compress="zstd")
-        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == "LZ4"
+        tcp = tcp_factory(username=user, password="", database="default", compress=compress)
+        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == profile
         assert sum("network_compression_method" in message for message in caplog.messages) == 1
     finally:
         test_client.command(f"DROP USER {user}")
@@ -632,10 +633,11 @@ def observe_tcp_wire(monkeypatch):
 
 @pytest.mark.local_only
 @pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
-@pytest.mark.parametrize("compress,method", [(False, "LZ4"), ("lz4", "LZ4"), ("zstd", "ZSTD")], ids=["off", "lz4", "zstd"])
+@pytest.mark.parametrize("compress,method", [(False, None), ("lz4", "LZ4"), ("zstd", "ZSTD")], ids=["off", "lz4", "zstd"])
 def test_tcp_engine_compression(tcp_factory, request, tls, compress, method, observe_tcp_wire):
     tcp = request.getfixturevalue("tcp_tls_factory")(ca_cert=_CA_CERT, compress=compress) if tls else tcp_factory(compress=compress)
-    assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == method
+    if method:
+        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == method
     tcp.command("CREATE TEMPORARY TABLE compression_data (id UInt64, label String) ENGINE = Memory")
 
     wire = observe_tcp_wire(tcp)
@@ -749,8 +751,8 @@ def test_tcp_insert_server_exception(tcp_factory, tcp_insert_table, compress, ob
     assert error.value.code == 6
     assert tcp.command("SELECT 79") == 79
     assert tcp._backend._connection is not connection
-    if compress == "zstd":
-        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == "ZSTD"
+    if compress:
+        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == compress.upper()
     if compress:
         wire = observe_tcp_wire(tcp)
         payload_size = 1 << 16
