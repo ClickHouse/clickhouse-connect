@@ -1,4 +1,5 @@
 from datetime import timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -6,6 +7,7 @@ from clickhouse_connect.datatypes.base import _TypeArgs, type_map
 from clickhouse_connect.datatypes.container import Nested
 from clickhouse_connect.datatypes.registry import _WRAPPER_TYPE_ARGS
 from clickhouse_connect.datatypes.registry import get_from_name as gfn
+from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.query import QueryContext
 
 INTERVAL_TYPES = (
@@ -115,6 +117,29 @@ def test_datetime_fixed_offset_negative_timezone():
 def test_datetime64_fixed_offset_timezone():
     dt64_type = gfn("DateTime64(3, 'Fixed/UTC+05:30:00')")
     assert dt64_type.tzinfo == timezone(timedelta(hours=5, minutes=30))
+
+
+@pytest.mark.parametrize(
+    "type_name, expected_tz",
+    [
+        ("DateTime('UTC')", timezone.utc),
+        ("DateTime('Europe/Berlin')", ZoneInfo("Europe/Berlin")),
+        (r"DateTime('U\NTC')", timezone.utc),
+        (r"DateTime('Europe\/Berlin')", ZoneInfo("Europe/Berlin")),
+        (r"DateTime('U\x54C')", timezone.utc),
+        ("DateTime64(3, 'UTC')", timezone.utc),
+        ("DateTime64(3, 'Europe/Berlin')", ZoneInfo("Europe/Berlin")),
+        (r"DateTime64(3, 'U\NTC')", timezone.utc),
+        (r"DateTime64(3, 'Europe\/Berlin')", ZoneInfo("Europe/Berlin")),
+    ],
+)
+def test_datetime_timezone_escapes(type_name, expected_tz):
+    assert gfn(type_name).tzinfo == expected_tz
+
+
+def test_datetime_unknown_escape_timezone_rejected():
+    with pytest.raises(ProgrammingError, match=r"U\\zTC"):
+        gfn(r"DateTime('U\zTC')")
 
 
 def test_intervals_use_signed_i64_storage():

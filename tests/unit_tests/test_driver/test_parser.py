@@ -242,6 +242,51 @@ def test_unescape_identifier():
     assert unescape_identifier("`a\\\\b`") == "a\\b"
     assert unescape_identifier('"a""b"') == 'a"b'
     assert unescape_identifier('"a\\"b"') == 'a"b'
+    assert unescape_identifier(r"`a\nb`") == "a\nb"
+    assert unescape_identifier(r"`a\zb`") == r"a\zb"
+    assert unescape_identifier(r"`a\Nb`") == "ab"
+    assert unescape_identifier(r"`a\eb`") == "a\x1bb"
+    assert unescape_identifier(r"`a\tb\rb\bb\fb\0b\ab\vb\/b\'b`") == "a\tb\rb\bb\fb\0b\ab\vb/b'b"
+    assert unescape_identifier(r"`a\x41b`") == "aAb"
+    assert unescape_identifier(r"`\xD0\x96`") == "Ж"
+    assert unescape_identifier(r"`a\012b`") == "a\x0012b"
+    assert unescape_identifier("a\\") == "a\\"
+    assert unescape_identifier("`a\\") == "a\\"
+
+
+@pytest.mark.parametrize(
+    "raw_name, expected",
+    [
+        ("plain", "plain"),
+        (r"`a\nb`", "a\nb"),
+        (r"`a\zb`", r"a\zb"),
+        (r"`a\Nb`", "ab"),
+        (r"`a\eb`", "a\x1bb"),
+        (r"`a\x41b`", "aAb"),
+    ],
+)
+@pytest.mark.parametrize("container", ["Tuple", "Nested", "JSON"])
+def test_container_element_name_escapes(container, raw_name, expected):
+    ch_type = get_from_name(f"{container}({raw_name} Int8)")
+    actual = ch_type.typed_paths[0] if container == "JSON" else ch_type.element_names[0]
+    assert actual == expected
+
+
+@pytest.mark.parametrize("container", ["Tuple", "Nested", "JSON"])
+@pytest.mark.parametrize("raw_name", [r"`a\xffb`", r"`\xD0\x96`", r"`a\xC3`"])
+def test_identifier_invalid_utf8_round_trip(container, raw_name):
+    ch_type = get_from_name(f"{container}({raw_name} Int8)")
+    name = ch_type.insert_name
+    name.encode("utf-8")
+    reparsed = get_from_name(name)
+    assert reparsed.insert_name == name
+    decoded = ch_type.typed_paths[0] if container == "JSON" else ch_type.element_names[0]
+    reparsed_decoded = reparsed.typed_paths[0] if container == "JSON" else reparsed.element_names[0]
+    assert reparsed_decoded == decoded
+    if raw_name == r"`\xD0\x96`":
+        assert decoded == "Ж"
+        assert "Ж" in name
+        assert r"\x" not in name
 
 
 def test_unescape_dotted_backtick_identifier():
@@ -256,7 +301,7 @@ def test_unescape_identifier_inverts_quote_identifier():
     # unescape_identifier reverses the quoting that quote_identifier applies, so
     # quote_identifier -> unescape_identifier is the identity even for names that
     # contain the characters quote_identifier escapes (backticks and backslashes).
-    for name in ["simple", "directory.id", "weird.name", "a`b", "a`", "`a", "a\\b", "a\\", "a``b"]:
+    for name in ["simple", "directory.id", "weird.name", "a`b", "a`", "`a", "a\\b", "a\\", "a``b", "a\nb", "a\tb"]:
         assert unescape_identifier(quote_identifier(name)) == name
 
 
