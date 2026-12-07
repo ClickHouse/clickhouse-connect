@@ -208,6 +208,7 @@ def _make_numeric_buffer_convert(
 
 def _make_numeric_dictionary_convert(ch_type: ClickHouseType, context: QueryContext | None = None) -> BlockConverter:
     """Preserve NumPy output for numeric dictionary storage."""
+    nested_alias = isinstance(ch_type, SimpleAggregateFunction)
     while isinstance(ch_type, SimpleAggregateFunction):
         ch_type = ch_type.element_type
     binary = isinstance(ch_type, BFloat16)
@@ -216,11 +217,43 @@ def _make_numeric_dictionary_convert(ch_type: ClickHouseType, context: QueryCont
     dtype = options.np.dtype(object if binary else f"timedelta64[{unit}]" if unit else ch_type.np_type).newbyteorder("=")
     nullable = context is not None and ch_type.nullable
     extended_int = nullable and context is not None and context.as_pandas and context.use_extended_dtypes and dtype.kind in ("i", "u")
+    fast_valid = (
+        nested_alias
+        and nullable
+        and not extended_int
+        and context is not None
+        and context.as_pandas
+        and unit is None
+        and dtype.kind in ("i", "u", "f")
+        and ch_type.read_format(context) == "native"
+    )
 
     def convert(_arrow_table: Any, col_batch: Any, index: int) -> Any:
         columns = col_batch.column_buffers(index)
         if columns is None:
             raise NotImplementedError(f"Unsupported column buffers for {ch_type.name}")
+        if (
+            fast_valid
+            and context is not None
+            and context.use_none
+            and not context.use_extended_dtypes
+            and columns
+            and all(column.null_count == column.length for column in columns)
+        ):
+            return options.np.full(col_batch.num_rows, None, dtype=object)
+        nullable_column = nullable and (not fast_valid or not columns or any(column.null_count for column in columns))
+        fast_mixed = (
+            fast_valid
+            and nullable_column
+            and context is not None
+            and context.use_none
+            and dtype.kind in ("i", "u")
+            and dtype.itemsize <= 4
+            and any(column.null_count for column in columns)
+            and any(column.null_count < column.length for column in columns)
+        )
+        if fast_mixed:
+            nullable_column = False
         chunks = []
         masks = []
         nullable_values: list[Any] = []
@@ -236,7 +269,7 @@ def _make_numeric_dictionary_convert(ch_type: ClickHouseType, context: QueryCont
                 dictionary = _buffer_values(column.child).astype("int64" if unit else dtype, copy=False)
                 if unit:
                     dictionary = dictionary.view(dtype)
-            if nullable:
+            if nullable_column:
                 assert context is not None
                 if extended_int:
                     chunks.append(dictionary[indices])
@@ -259,7 +292,7 @@ def _make_numeric_dictionary_convert(ch_type: ClickHouseType, context: QueryCont
             chunks.append(dictionary[indices])
         if extended_int:
             return options.pd.arrays.IntegerArray(_join_chunks(chunks, dtype), _join_chunks(masks, "bool"), copy=False)
-        if nullable:
+        if nullable_column:
             assert context is not None
             return ch_type._finalize_column(nullable_values, context)
         values = _join_chunks(chunks, dtype)
@@ -757,11 +790,13 @@ def _make_nullable_int_convert(pd_dtype: Any) -> BlockConverter:
     return convert
 
 
-def _nullable_float_buffer_convert(_arrow_table: Any, col_batch: Any, index: int) -> Any:
+def _nullable_float_buffer_convert(_arrow_table: Any, col_batch: Any, index: int, *, all_null_as_none: bool = False) -> Any:
     # The Python codec renders nullable Float32/Float64 as a plain float64 array with NaN in null positions.
     columns = col_batch.column_buffers(index)
     if columns is None:
         raise NotImplementedError("Unsupported column buffers for nullable float")
+    if all_null_as_none and columns and all(column.null_count == column.length for column in columns):
+        return [None] * col_batch.num_rows
     chunks = []
     for column in columns:
         values = _buffer_values(column)
@@ -798,6 +833,11 @@ def _temporal_buffer_type(ch_type: ClickHouseType) -> tuple[Date | DateTimeBase,
 
 def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Converter:
     declared_nullable = ch_type.nullable
+    current = ch_type
+    nullable_alias = False
+    while isinstance(current, SimpleAggregateFunction) and not current.low_card:
+        nullable_alias = nullable_alias or current.nullable
+        current = current.element_type
     # SimpleAggregateFunction is a name-decoration alias: convert as the element type, matching both the
     # rust core's physical_delegate expansion and the Python codec's delegated read.
     if isinstance(ch_type, SimpleAggregateFunction) and not ch_type.low_card:
@@ -839,7 +879,9 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     if isinstance(ch_type, Interval) and not ch_type.low_card:
         if not ch_type.nullable:
             # Nullable(SimpleAggregateFunction(anyLast, Interval)) unwraps to a plain Interval whose column carries nulls.
-            return _Converter(False, _make_numeric_buffer_convert(ch_type, nullable_alias=True))
+            return _Converter(
+                False, _make_numeric_buffer_convert(ch_type, nullable_alias=True, all_null_as_none=context.as_pandas and nullable_alias)
+            )
         if context.as_pandas and context.use_extended_dtypes:
             return _Converter(False, _make_nullable_int_convert(options.pd.Int64Dtype()))
     array_time = _array_time_leaf(ch_type)
@@ -870,10 +912,20 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
             if isinstance(physical_type, BFloat16):
                 return _Converter(False, _make_bfloat16_alias_convert())
             if isinstance(physical_type, Interval) and physical_type.base_type in _INTERVAL_ARROW_UNITS:
+                if context.as_pandas and nullable_alias:
+                    return _Converter(False, _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=True))
                 return _Converter(False, _make_interval_alias_convert(_INTERVAL_ARROW_UNITS[physical_type.base_type]))
             if physical_type is not None:
-                return _Converter(False, _make_numeric_buffer_convert(physical_type, nullable_alias=True))
-            return _Converter(False, _make_numeric_dictionary_convert(ch_type))
+                return _Converter(
+                    False,
+                    _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=context.as_pandas and nullable_alias),
+                )
+            dictionary_context = (
+                context
+                if context.as_pandas and not isinstance(current, (BFloat16, Interval)) and _np_kind(current) in ("i", "u", "f")
+                else None
+            )
+            return _Converter(False, _make_numeric_dictionary_convert(ch_type, dictionary_context))
     elif ch_type.nullable and not ch_type.low_card and context.as_pandas and context.use_extended_dtypes:
         # Extended pandas output keeps integer masks and widens nullable floats to float64 with NaN.
         kind = _np_kind(ch_type)
@@ -884,6 +936,13 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
             if isinstance(physical_type, BFloat16):
                 return _Converter(False, _make_bfloat16_alias_convert(as_float=True))
             if physical_type is not None:
+                if nullable_alias:
+                    return _Converter(
+                        False,
+                        lambda arrow_table, col_batch, index: _nullable_float_buffer_convert(
+                            arrow_table, col_batch, index, all_null_as_none=True
+                        ),
+                    )
                 return _Converter(False, _nullable_float_buffer_convert)
     return _Converter(False, _make_object_convert(ch_type, context))
 

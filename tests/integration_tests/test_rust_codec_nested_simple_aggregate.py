@@ -4,6 +4,54 @@ import pytest
 
 pytestmark = pytest.mark.local_only
 
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_nullable_alias_all_null_dataframe_parity(client_factory, call, consume_stream, extended):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("_ch_core")
+    query = "SELECT CAST(x, 'Nullable(SimpleAggregateFunction(anyLast, Int32))') AS v FROM (SELECT arrayJoin([NULL, NULL]) AS x)"
+    rust = client_factory(native_codec="rust")
+    python = client_factory(native_codec="python")
+    pd.testing.assert_frame_equal(
+        call(rust.query_df, query, use_extended_dtypes=extended),
+        call(python.query_df, query, use_extended_dtypes=extended),
+    )
+    actual, expected = [], []
+    consume_stream(call(rust.query_df_stream, query, use_extended_dtypes=extended), actual.append)
+    consume_stream(call(python.query_df_stream, query, use_extended_dtypes=extended), expected.append)
+    assert actual and expected
+    pd.testing.assert_frame_equal(pd.concat(actual, ignore_index=True), pd.concat(expected, ignore_index=True))
+
+
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("values", ["[NULL, NULL]", "[13, NULL]", "[13, 79]"])
+def test_nested_nullable_dictionary_dataframe_parity(client_factory, call, extended, values):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("_ch_core")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
+    query = f"SELECT CAST(x, '{declared}') AS v FROM (SELECT arrayJoin({values}) AS x)"
+    kwargs = {"use_extended_dtypes": extended, "settings": {"allow_suspicious_low_cardinality_types": 1}}
+    rust = client_factory(native_codec="rust")
+    python = client_factory(native_codec="python")
+    pd.testing.assert_frame_equal(call(rust.query_df, query, **kwargs), call(python.query_df, query, **kwargs))
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_nested_nullable_dictionary_stream_parity(client_factory, call, consume_stream, extended):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("_ch_core")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
+    query = f"SELECT CAST(if(number = 0, 13, NULL), '{declared}') AS v FROM numbers(2) SETTINGS max_block_size = 1"
+    kwargs = {"use_extended_dtypes": extended, "settings": {"allow_suspicious_low_cardinality_types": 1}}
+    rust = client_factory(native_codec="rust")
+    python = client_factory(native_codec="python")
+    actual, expected = [], []
+    consume_stream(call(rust.query_df_stream, query, **kwargs), actual.append)
+    consume_stream(call(python.query_df_stream, query, **kwargs), expected.append)
+    assert actual and expected
+    pd.testing.assert_frame_equal(pd.concat(actual, ignore_index=True), pd.concat(expected, ignore_index=True))
+
+
 CASES = [
     pytest.param("SimpleAggregateFunction(max, Nullable(String))", ["user_1", None], id="scalar"),
     pytest.param(
