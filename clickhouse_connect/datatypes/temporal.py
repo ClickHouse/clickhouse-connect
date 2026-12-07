@@ -16,7 +16,7 @@ from clickhouse_connect import common
 from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs
 from clickhouse_connect.driver import ctypes as driver_ctypes
 from clickhouse_connect.driver import options, tzutil
-from clickhouse_connect.driver.common import first_value, int_size, np_date_types, write_array
+from clickhouse_connect.driver.common import first_value, int_size, np_date_types, unescape_ch_string, write_array
 from clickhouse_connect.driver.ctypes import data_conv
 from clickhouse_connect.driver.exceptions import DataError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
@@ -289,7 +289,7 @@ class DateTime(DateTimeBase):
         super().__init__(type_def)
         self._name_suffix = type_def.arg_str
         if len(type_def.values) > 0:
-            tz_name = type_def.values[0][1:-1]
+            tz_name = unescape_ch_string(type_def.values[0][1:-1])
             try:
                 self.tzinfo = tzutil.resolve_zone(tz_name)
             except zoneinfo.ZoneInfoNotFoundError as ex:
@@ -344,7 +344,7 @@ class DateTime64(DateTimeBase):
         self.prec = 10**self.scale
         self.unit = np_date_types.get(self.scale)
         if len(type_def.values) > 1:
-            tz_name = type_def.values[1][1:-1]
+            tz_name = unescape_ch_string(type_def.values[1][1:-1])
             try:
                 self.tzinfo = tzutil.resolve_zone(tz_name)
             except zoneinfo.ZoneInfoNotFoundError as ex:

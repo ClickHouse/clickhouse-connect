@@ -1,3 +1,4 @@
+import json
 import os
 import time as time_module
 import zoneinfo
@@ -817,3 +818,40 @@ def test_insert_table_function_target(param_client: Client, call, table_context,
             call(param_client.insert, target, [[13]], column_names=["id"], column_types=[get_from_name("UInt64")])
         expected = [] if target_kind == "null" else [(13,)]
         assert call(param_client.query, f"SELECT id FROM {table}").result_rows == expected
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("native_codec", ["python", "rust_strict"])
+@pytest.mark.parametrize("element_type", ["Int8", "Nullable(Int8)"])
+@pytest.mark.parametrize("row_kind", ["positional", "dict"])
+def test_insert_tuple_escaped_element_names(client_factory, call, table_context: Callable, native_codec, element_type, row_kind):
+    if native_codec != "python":
+        pytest.importorskip("_ch_core")
+    client = client_factory(native_codec=native_codec)
+    row = (7, "user_1") if row_kind == "positional" else {"a\nb": 7, "s": "user_1"}
+    with table_context("test_tuple_escaped_names", [rf"t Tuple(`a\nb` {element_type}, s String)"], order_by="tuple()"):
+        call(client.insert, "test_tuple_escaped_names", [[row]])
+        raw = call(client.query, "SELECT toJSONString(t) FROM test_tuple_escaped_names").first_row[0]
+        assert json.loads(raw) == {"a\nb": 7, "s": "user_1"}
+
+
+@pytest.mark.local_only
+def test_insert_escaped_column_type_names(param_client: Client, call, table_context: Callable):
+    with table_context("test_escaped_col_type_names", [r"t Tuple(`a\\zb` Int8)", "dt DateTime('UTC')"]):
+        stamp = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        call(
+            param_client.insert,
+            "test_escaped_col_type_names",
+            [[{"a\\zb": 7}, stamp]],
+            column_names=["t", "dt"],
+            column_type_names=[r"Tuple(`a\zb` Int8)", r"DateTime('U\NTC')"],
+        )
+        row = call(param_client.query, "SELECT toJSONString(t), toUnixTimestamp(dt) FROM test_escaped_col_type_names").first_row
+        assert json.loads(row[0]) == {r"a\zb": 7}
+        assert row[1] == int(stamp.timestamp())
+
+
+def test_query_tuple_escaped_element_name(client_factory, call):
+    client = client_factory(native_codec="python")
+    result = call(client.query, r"SELECT CAST(tuple(7) AS Tuple(`a\nb` Int8))")
+    assert result.first_row[0] == {"a\nb": 7}

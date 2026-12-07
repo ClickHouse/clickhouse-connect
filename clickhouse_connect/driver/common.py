@@ -149,6 +149,63 @@ def decimal_size(prec: int):
     return 256
 
 
+# Escapes the server writes in quoted strings (writeQuotedString), other than the quote itself
+CH_WRITE_UNESCAPES = {"\\": "\\", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "0": "\0"}
+# Additional escapes the server parser decodes in a quoted string (parseComplexEscapeSequence)
+_CH_PARSE_UNESCAPES = CH_WRITE_UNESCAPES | {"a": "\a", "v": "\v", "e": "\x1b", "N": ""}
+_HEX_DIGITS = {char: int(char, 16) for char in "0123456789abcdefABCDEF"}
+
+
+def unescape_ch_char(char: str) -> str:
+    """Decode the character after a backslash like the server parser (parseComplexEscapeSequence)."""
+    decoded = _CH_PARSE_UNESCAPES.get(char, char)
+    # The server keeps the backslash of an unknown escape, such as \z, unless it decodes to a control character
+    if decoded and decoded not in "'\"`/=\\" and ord(decoded) > 31:
+        return "\\" + decoded
+    return decoded
+
+
+def _decode_escape(value: str, pos: int, quote: str | None = None) -> tuple[str, int, bool]:
+    """Decode one backslash escape starting at the character after '\\'."""
+    nxt = value[pos]
+    if nxt == "x" and pos + 2 < len(value):
+        hex_code = value[pos + 1 : pos + 3]
+        if quote is None or quote not in hex_code:
+            # Like unhex2 before 26.10, a character that is not a hex digit counts as 0xFF
+            # and the sum wraps to a byte (26.10 ORs the digits instead)
+            byte = (_HEX_DIGITS.get(hex_code[0], 0xFF) * 16 + _HEX_DIGITS.get(hex_code[1], 0xFF)) & 0xFF
+            return chr(byte if byte < 0x80 else 0xDC00 + byte), pos + 3, True
+    return unescape_ch_char(nxt), pos + 1, False
+
+
+def _finalize_unescaped(chars: list[str], hex_escape: bool) -> str:
+    text = "".join(chars)
+    if hex_escape:
+        # Join the \xHH bytes of a multibyte UTF-8 character
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "surrogateescape")
+    return text
+
+
+def unescape_ch_string(value: str) -> str:
+    """Decode ClickHouse parser backslash escapes inside a quoted string or identifier."""
+    if "\\" not in value:
+        return value
+    out: list[str] = []
+    hex_escape = False
+    i = 0
+    length = len(value)
+    while i < length:
+        ch = value[i]
+        if ch == "\\" and i + 1 < length:
+            decoded, i, is_hex = _decode_escape(value, i + 1)
+            out.append(decoded)
+            hex_escape = hex_escape or is_hex
+        else:
+            out.append(ch)
+            i += 1
+    return _finalize_unescaped(out, hex_escape)
+
+
 def unescape_identifier(x: str) -> str:
     """
     Remove backtick or double-quote quoting from a ClickHouse identifier, including compound
@@ -156,13 +213,14 @@ def unescape_identifier(x: str) -> str:
     which normalizes to directory.id. Dots outside of backticks are treated as
     separators between identifier parts, while dots inside backticks are kept.
 
-    Inside a quoted part the escapes produced by quote_identifier are reversed:
-    a doubled quote and a backslash-escaped character each yield the single
-    literal character they encode, so both `a``b` and `a\\`b` normalize to a`b.
+    Inside a quoted part doubled quotes and ClickHouse backslash escapes are
+    decoded like the server parser, so both `a``b` and `a\\`b` normalize to a`b,
+    `a\\nb` normalizes to a<LF>b, `a\\Nb` normalizes to ab, and `a\\zb` keeps a\\zb.
     """
     parts = []
-    buf = ""
+    buf: list[str] = []
     quote: str | None = None
+    hex_escape = False
     i = 0
     length = len(x)
     while i < length:
@@ -170,26 +228,27 @@ def unescape_identifier(x: str) -> str:
         if quote:
             if ch == quote:
                 if i + 1 < length and x[i + 1] == quote:
-                    buf += quote
+                    buf.append(quote)
                     i += 2
                     continue
                 quote = None
             elif ch == "\\" and i + 1 < length:
-                # A backslash escapes the next character (for example \` or \\).
-                buf += x[i + 1]
-                i += 2
+                decoded, i, is_hex = _decode_escape(x, i + 1, quote)
+                buf.append(decoded)
+                hex_escape = hex_escape or is_hex
                 continue
             else:
-                buf += ch
+                buf.append(ch)
         elif ch in ("`", '"'):
             quote = ch
         elif ch == ".":
-            parts.append(buf)
-            buf = ""
+            parts.append(_finalize_unescaped(buf, hex_escape))
+            buf = []
+            hex_escape = False
         else:
-            buf += ch
+            buf.append(ch)
         i += 1
-    parts.append(buf)
+    parts.append(_finalize_unescaped(buf, hex_escape))
     return ".".join(parts)
 
 
