@@ -1,4 +1,7 @@
+import os
+import ssl
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -7,12 +10,23 @@ from pandas.testing import assert_frame_equal
 
 from clickhouse_connect import get_client
 from clickhouse_connect.datatypes.format import set_default_formats
-from clickhouse_connect.driver.exceptions import DatabaseError, NotSupportedError, ProgrammingError, StreamFailureError
+from clickhouse_connect.driver.common import coerce_bool
+from clickhouse_connect.driver.exceptions import (
+    DatabaseError,
+    DataError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    StreamFailureError,
+)
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.summary import QuerySummary
+from tests.helpers import PROJECT_ROOT_DIR
 from tests.integration_tests.conftest import make_client_config
 
-pytestmark = pytest.mark.local_only
+_TLS_HOST = "server1.clickhouse.test"
+_CERT_DIR = Path(PROJECT_ROOT_DIR) / ".docker/clickhouse/single_node_tls/certificates"
+_CA_CERT = str(_CERT_DIR / "ca.crt")
 
 
 @pytest.fixture
@@ -23,8 +37,9 @@ def tcp_factory(test_config):
     clients = []
 
     def create(**kwargs):
-        options = make_client_config(test_config, interface="tcp", port=9000, **kwargs)
-        client = get_client(**options)
+        options = {"interface": "tcp", "port": 9440 if test_config.cloud else 9000}
+        options.update(kwargs)
+        client = get_client(**make_client_config(test_config, **options))
         clients.append(client)
         return client
 
@@ -36,6 +51,58 @@ def tcp_factory(test_config):
 @pytest.fixture(params=["python", "rust"])
 def tcp(tcp_factory, request):
     return tcp_factory(native_codec=request.param)
+
+
+@pytest.fixture
+def tcp_tls_factory(tcp_factory):
+    if not coerce_bool(os.environ.get("CLICKHOUSE_CONNECT_TEST_TLS", "False")):
+        pytest.skip("TLS tests not enabled")
+
+    def create(**kwargs):
+        options = {"host": _TLS_HOST, "port": 10840, "database": "default", "secure": True}
+        options.update(kwargs)
+        return tcp_factory(**options)
+
+    return create
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"verify": False, "host": "127.0.0.1"},
+        {"ca_cert": _CA_CERT},
+        {"ca_cert": _CA_CERT, "host": "localhost", "server_host_name": _TLS_HOST},
+    ],
+    ids=["unverified-ip", "ca", "override"],
+)
+def test_tcp_tls(tcp_tls_factory, options):
+    client = tcp_tls_factory(**options)
+    assert client.uri.startswith("tcps://")
+    assert client.ping()
+    assert client.query("SELECT 13").result_rows == [(13,)]
+    with client.query_rows_stream("SELECT number FROM numbers(3)") as stream:
+        assert list(stream) == [(0,), (1,), (2,)]
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("options", [{"host": "localhost", "ca_cert": _CA_CERT}, {}], ids=["hostname", "untrusted-ca"])
+def test_tcp_tls_verification_failure(tcp_tls_factory, options):
+    with pytest.raises(OperationalError) as error:
+        tcp_tls_factory(**options)
+    assert isinstance(error.value.__cause__, ssl.SSLCertVerificationError)
+
+
+@pytest.mark.local_only
+def test_tcp_mutual_tls(tcp_tls_factory):
+    client = tcp_tls_factory(
+        username="cert_user",
+        password="unused",
+        ca_cert=_CA_CERT,
+        client_cert=str(_CERT_DIR / "client.crt"),
+        client_cert_key=str(_CERT_DIR / "client.key"),
+    )
+    assert client.command("SELECT user()") == "cert_user"
 
 
 def test_tcp_init(tcp_factory, test_client):
@@ -185,14 +252,45 @@ def test_tcp_session_and_errors(tcp_factory, test_db):
         tcp.query("SELECT tcp_missing_column")
     assert error.value.code == 47
     assert tcp.command("SELECT getSetting('max_block_size')") == 123
-    with pytest.raises(DatabaseError) as error:
-        tcp.query("SELECT tcp_missing_column", settings={"max_threads": 3})
-    assert error.value.code == 47
-    assert tcp.command("SELECT getSetting('max_block_size')") != 123
+    for sql, settings, code in [
+        ("SELECT tcp_missing_column", {"max_threads": 3}, 47),
+        ("SELECT 13", {"tcp_unknown_setting": "13"}, 115),
+        ("SELECT 13", {"max_threads": "invalid"}, 27),
+    ]:
+        tcp.command("SET max_block_size = 123")
+        with pytest.raises(DatabaseError) as error:
+            tcp.query(sql, settings=settings)
+        assert error.value.code == code
+        assert tcp.command("SELECT getSetting('max_block_size')") != 123
     for close in (tcp.close, tcp.close_connections):
         close()
         assert tcp.ping()
         assert tcp.command("SELECT currentDatabase()") == test_db
+
+
+@pytest.mark.local_only
+def test_tcp_per_call_custom_setting(tcp_factory, test_client):
+    tcp = tcp_factory()
+    sql = "SELECT getSetting('SQL_tcp_per_call')"
+    settings = {"SQL_tcp_per_call": "it's a string"}
+    tcp.command("SET max_block_size = 123")
+    assert tcp.query(sql, settings=settings).first_row == test_client.query(sql, settings=settings).first_row == ("it's a string",)
+    assert tcp.command("SELECT getSetting('max_block_size')") == 123
+
+
+@pytest.mark.local_only
+def test_tcp_per_call_overrides_profile_custom_setting(tcp_factory, test_client):
+    user = f"tcp_setting_{uuid4().hex}"
+    test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS SQL_tcp_per_call = 'profile'")
+    try:
+        tcp = tcp_factory(username=user, password="", database=None, settings={"SQL_tcp_per_call": "client"})
+        assert "SQL_tcp_per_call" in tcp.server_settings
+        sql = "SELECT getSetting('SQL_tcp_per_call')"
+        assert tcp.command(sql) == "client"
+        assert tcp.command(sql, settings={"SQL_tcp_per_call": "call"}) == "call"
+        assert tcp.command(sql) == "client"
+    finally:
+        test_client.command(f"DROP USER {user}")
 
 
 @pytest.mark.parametrize("client_database", [None, "system"])
@@ -216,6 +314,7 @@ def test_tcp_database_setting_precedence(tcp_factory, test_client):
     assert tcp.command(sql, use_database=False) == "system"
 
 
+@pytest.mark.local_only
 def test_tcp_user_default_database(tcp_factory, test_client):
     user = f"tcp_default_db_{uuid4().hex}"
     test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password DEFAULT DATABASE system")
@@ -236,6 +335,7 @@ def test_tcp_default_database_lookup_ignores_global_read_formats(tcp_factory):
     assert tcp_factory(database=None).command("SELECT 13") == 13
 
 
+@pytest.mark.local_only
 def test_tcp_reconnect_without_client_database(tcp_factory, test_client):
     database = f"tcp_reconnect_{uuid4().hex}"
     test_client.command(f"CREATE DATABASE {database}")
@@ -258,6 +358,7 @@ def test_tcp_redial_learns_default_before_client_settings(tcp_factory):
     assert tcp.command("SELECT currentDatabase()", settings={"offset": 0}, use_database=False) == default_db
 
 
+@pytest.mark.local_only
 def test_tcp_replays_bound_use_on_redial(tcp_factory, test_config, test_db):
     tcp = tcp_factory(database=None)
     with get_client(**make_client_config(test_config, database=None)) as http:
@@ -285,6 +386,7 @@ def test_tcp_rejects_use_with_session_query_parameter(tcp_factory):
     assert tcp.command("SELECT currentDatabase(), {db:String}", use_database=False) == ["default", "system"]
 
 
+@pytest.mark.local_only
 def test_tcp_failed_database_replay_recovers(tcp_factory, test_client, caplog):
     tcp = tcp_factory(database=None)
     sql = "SELECT currentDatabase()"
@@ -384,6 +486,7 @@ def test_tcp_reserved_parameter_setting(tcp_factory, source):
             tcp_factory().set_client_setting("param_n", 1)
 
 
+@pytest.mark.local_only
 def test_tcp_readonly(tcp_factory, test_client, test_db):
     user = f"tcp_readonly_{uuid4().hex}"
     test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS readonly=1")
@@ -395,6 +498,7 @@ def test_tcp_readonly(tcp_factory, test_client, test_db):
         test_client.command(f"DROP USER {user}")
 
 
+@pytest.mark.local_only
 def test_tcp_ddl_and_insert_text(tcp_factory, test_client):
     tcp = tcp_factory()
     table = f"tcp_{uuid4().hex}"
@@ -417,7 +521,6 @@ def test_tcp_ddl_and_insert_text(tcp_factory, test_client):
         ("raw_query", ("SELECT 13",), {}),
         ("raw_stream", ("SELECT 13",), {}),
         ("raw_insert", (), {}),
-        ("insert", ("unused", [[13]]), {"column_names": ["n"], "column_type_names": ["UInt8"]}),
         ("query", ("SELECT 13",), {"external_data": ExternalData(data=b"13", file_name="data", structure="n UInt8")}),
         ("command", ("SELECT 13",), {"data": b""}),
         ("set_access_token", ("token",), {}),
@@ -476,3 +579,127 @@ def test_tcp_arrow_refusal_is_selected_by_method(tcp_factory):
 def test_tcp_command_spelling_limits(tcp_factory, test_client, sql, tcp_value, http_value):
     assert tcp_factory().command(sql) == tcp_value
     assert test_client.command(sql) == http_value
+
+
+@pytest.fixture
+def tcp_insert_table(table_context):
+    table = f"tcp_insert_{uuid4().hex}"
+    with table_context(table, ["id", "label"], ["UInt64", "String"]):
+        yield table
+
+
+@pytest.mark.local_only
+def test_tcp_insert_blocks(tcp, tcp_insert_table):
+    rows = [(13, "user_1"), (17, "user_2"), (79, "user_3")]
+    query_id = str(uuid4())
+    context = tcp.create_insert_context(tcp_insert_table, data=rows, settings={"query_id": query_id})
+    context.block_row_count = 2
+
+    summary = tcp.insert(context=context)
+
+    assert summary.written_rows == len(rows)
+    assert summary.query_id() == query_id
+    assert summary.summary == {"written_rows": str(len(rows)), "query_id": query_id}
+    assert tcp.query(f"SELECT id, label FROM {tcp_insert_table} ORDER BY id").result_rows == rows
+
+
+@pytest.mark.local_only
+def test_tcp_insert_df_matches_http(tcp, test_client, table_context):
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame(
+        {
+            "id": [13, 17, 79],
+            "label": ["user_1", None, "user_3"],
+            "score": [1.5, None, -2.25],
+            "ts": pd.to_datetime(["2024-01-01 00:00:13", "2024-06-01 12:00:00", "1970-01-01 00:00:00"]),
+            "tags": [[1, 2], [], [79]],
+        }
+    )
+    columns = ["id", "label", "score", "ts", "tags"]
+    types = ["UInt64", "Nullable(String)", "Nullable(Float64)", "DateTime('UTC')", "Array(Int32)"]
+    tcp_table, http_table = f"tcp_df_{uuid4().hex}", f"http_df_{uuid4().hex}"
+    with table_context(tcp_table, columns, types), table_context(http_table, columns, types):
+        assert tcp.insert_df(tcp_table, df).written_rows == len(df)
+        test_client.insert_df(http_table, df)
+        select = "SELECT * FROM {} ORDER BY id"
+        assert test_client.query(select.format(tcp_table)).result_rows == test_client.query(select.format(http_table)).result_rows
+
+
+@pytest.mark.local_only
+def test_tcp_insert_serialization_failure(tcp, tcp_insert_table):
+    context = tcp.create_insert_context(tcp_insert_table, data=[(13, "user_1"), (None, "invalid")])
+    context.block_row_count = 1
+
+    with pytest.raises(DataError):
+        tcp.insert(context=context)
+
+    assert context.insert_exception is None
+    if tcp.min_version("26.8"):
+        assert tcp.command(f"SELECT count() FROM {tcp_insert_table}") == 0
+    assert tcp.insert(data=[(79, "user_2")], context=context).written_rows == 1
+    assert tcp.query(f"SELECT label FROM {tcp_insert_table} WHERE id = 79").result_rows == [("user_2",)]
+
+
+@pytest.mark.local_only
+def test_tcp_insert_schema_mismatch(tcp_factory, tcp_insert_table):
+    tcp = tcp_factory()
+    # The schema packet names the column id, without its SQL quotes.
+    with pytest.raises(ProgrammingError, match="Insert schema mismatch"):
+        tcp.insert(tcp_insert_table, [(13,)], column_names=["`id`"], column_type_names=["UInt64"])
+
+    assert tcp.command(f"SELECT count() FROM {tcp_insert_table}") == 0
+
+
+@pytest.mark.local_only
+def test_tcp_insert_server_exception(tcp_factory, tcp_insert_table):
+    tcp = tcp_factory()
+    context = tcp.create_insert_context(
+        tcp_insert_table,
+        column_names=["id"],
+        column_type_names=["String"],
+        data=[("13",), ("invalid",), ("79",)],
+    )
+    context.block_row_count = 1
+
+    with pytest.raises(DatabaseError) as error:
+        tcp.insert(context=context)
+
+    assert error.value.code == 6
+    assert tcp.command("SELECT 79") == 79
+
+
+@pytest.mark.local_only
+def test_tcp_insert_pre_schema_error_keeps_temporary_table(tcp_factory):
+    tcp = tcp_factory()
+    tcp.command("CREATE TEMPORARY TABLE insert_session_data ENGINE = Memory AS SELECT 13 AS n")
+
+    with pytest.raises(DatabaseError) as error:
+        tcp.insert(f"missing_{uuid4().hex}", [(79,)], column_names=["n"], column_type_names=["UInt8"])
+
+    assert error.value.code == 60
+    assert tcp.command("SELECT n FROM insert_session_data") == 13
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("tcp_first", [False, True], ids=["http-first", "tcp-first"])
+def test_tcp_insert_reuses_context_across_transports(tcp_factory, tcp_insert_table, client_factory, call, tcp_first):
+    tcp = tcp_factory()
+    http = client_factory(compress="lz4")
+    context = tcp.create_insert_context(tcp_insert_table)
+    if tcp_first:
+        context.compression = "zstd"
+    tcp_insert = tcp.insert
+
+    def http_insert(**kwargs):
+        return call(http.insert, **kwargs)
+
+    rows = [(13, "user_1"), (79, "user_2")]
+    first, second = (tcp_insert, http_insert) if tcp_first else (http_insert, tcp_insert)
+    first(data=rows[:1], context=context)
+    context.insert_exception = DataError("stale serialization error")
+    second(data=rows[1:], context=context)
+
+    assert context.protocol_revision == (0 if tcp_first else tcp.protocol_version)
+    assert context.compression == ("zstd" if tcp_first else "lz4")
+    assert context.insert_exception is None
+    assert tcp.query(f"SELECT id, label FROM {tcp_insert_table} ORDER BY id").result_rows == rows

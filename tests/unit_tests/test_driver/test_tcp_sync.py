@@ -1,18 +1,25 @@
+import errno
 import gc
 import socket
+import ssl
 import struct
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
+from select import select
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
+from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import _tcpclient
+from clickhouse_connect.driver._backend import tcp_sync
 from clickhouse_connect.driver._backend.httpcommon import parse_command_body
 from clickhouse_connect.driver._backend.models import QueryRuntime
-from clickhouse_connect.driver._backend.tcp_sync import TcpSyncBackend, _Connection, _output_clause
+from clickhouse_connect.driver._backend.operations import CommandOp, QueryOp
+from clickhouse_connect.driver._backend.tcp_sync import _TLS_WRITE_SIZE, TcpSyncBackend, _Connection
 from clickhouse_connect.driver.ctypes import RespBuffCls
 from clickhouse_connect.driver.exceptions import (
     DatabaseError,
@@ -23,10 +30,12 @@ from clickhouse_connect.driver.exceptions import (
     StreamClosedError,
     StreamFailureError,
 )
+from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.rustcodec import _make_native_transform
 
 _FIXTURES = Path(__file__).resolve().parents[3] / "rust/ch-core-py/tests/fixtures/tcp"
+_CERT_DIR = Path(__file__).resolve().parents[3] / ".docker/clickhouse/single_node_tls/certificates"
 _BLOCK_INFO = b"\x01\x00\x02\xff\xff\xff\xff\x00"
 _END = b"\x05"
 _PING = _PONG = b"\x04"
@@ -61,6 +70,18 @@ def _exception(code=47, message="Example error (version 26.8.1.2041)"):
     return b"\x02" + struct.pack("<i", code) + _string("DB::Exception") + _string(message) + b"\x00\x00"
 
 
+def _script_hello(sock, engine, hello, handshake=True):
+    outgoing = engine.take_output()
+    assert _read_exact(sock, len(outgoing)) == outgoing
+    if handshake:
+        sock.sendall(hello)
+        events, error = engine.feed(hello)
+        assert error is None
+        assert events[0][0] == "ServerHello"
+        outgoing = engine.take_output()
+        assert _read_exact(sock, len(outgoing)) == outgoing
+
+
 _HEADER = _block(0, ("n", "UInt8", b""))
 _ROWS = _block(2, ("n", "UInt8", b"\x0d\x4f"))
 _EMPTY = _block(0)
@@ -88,6 +109,7 @@ def scripted(monkeypatch, server_hello):
         client_name="scripted-peer",
         quota_key="quota_79",
     )
+    backend._builtin_settings = frozenset({"max_threads", "allow_experimental_analyzer", "readonly", "session_timezone"})
     sockets = deque()
     peer_tasks = []
 
@@ -117,17 +139,7 @@ def scripted(monkeypatch, server_hello):
             def run():
                 with remote:
                     engine = core.TcpConnection(**backend._hello)
-                    outgoing = engine.take_output()
-                    assert _read_exact(remote, len(outgoing)) == outgoing
-                    if not handshake:
-                        script(remote, engine)
-                        return
-                    remote.sendall(hello)
-                    events, error = engine.feed(hello)
-                    assert error is None
-                    assert events[0][0] == "ServerHello"
-                    outgoing = engine.take_output()
-                    assert _read_exact(remote, len(outgoing)) == outgoing
+                    _script_hello(remote, engine, hello, handshake)
                     script(remote, engine)
 
             future = threads.submit(run)
@@ -161,6 +173,242 @@ def _request(sock, engine, sql, *, query_id=_QUERY_ID, settings=None, parameters
 def _query(backend, sql="SELECT 13", *, retryable=False, retries=0, settings=None, database=None, streaming=True):
     runtime = QueryRuntime(database=database, settings={"query_id": _QUERY_ID, **(settings or {})}, retryable=retryable, retries=retries)
     return backend.execute_query(QueryContext(streaming=streaming), runtime, sql)
+
+
+@pytest.fixture
+def scripted_tls(server_hello):
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.minimum_version = ssl.TLSVersion.TLSv1_3
+    server.load_cert_chain(_CERT_DIR / "server.crt", _CERT_DIR / "server.key")
+    client = ssl.create_default_context(cafile=str(_CERT_DIR / "ca.crt"))
+    peers = []
+    with socket.create_server(("127.0.0.1", 0)) as listener, ThreadPoolExecutor(max_workers=1) as threads:
+        listener.settimeout(4)
+        backend = TcpSyncBackend(
+            host="127.0.0.1",
+            port=listener.getsockname()[1],
+            username="user_1",
+            password="",
+            connect_timeout=3,
+            send_receive_timeout=3,
+            client_name="scripted-tls-peer",
+            quota_key="",
+            ssl_context=client,
+            server_host_name="server1.clickhouse.test",
+        )
+
+        def peer(script, *, wrap=True):
+            def run():
+                remote, _ = listener.accept()
+                with remote:
+                    remote.settimeout(4)
+                    if wrap:
+                        with server.wrap_socket(remote, server_side=True) as sock:
+                            engine = backend._engine(**backend._hello)
+                            _script_hello(sock, engine, server_hello)
+                            script(sock, engine)
+                    else:
+                        script(remote, server)
+
+            future = threads.submit(run)
+            peers.append(future)
+            return future
+
+        try:
+            yield backend, peer
+        finally:
+            backend.close()
+            for future in peers:
+                future.result(timeout=5)
+
+
+@pytest.mark.parametrize("close_notify", [False, True], ids=["fin", "close-notify"])
+def test_tcp_tls_reuses_connection_and_detects_peer_close(scripted_tls, close_notify):
+    backend, peer = scripted_tls
+    finish = Event()
+
+    def respond(sock, engine):
+        for sql in ("SELECT 13", "SELECT 79"):
+            _request(sock, engine, sql)
+            sock.sendall(_END)
+        assert finish.wait(4)
+        if close_notify:
+            sock.setblocking(False)
+            with suppress(ssl.SSLWantReadError):
+                sock.unwrap().close()
+
+    served = peer(respond)
+    try:
+        assert _query(backend).columns == []
+        conn = backend._connection
+        assert _query(backend, "SELECT 79").columns == []
+        assert backend._connection is conn
+    finally:
+        finish.set()
+    served.result(timeout=5)
+    # The TCP FIN may still be in flight when the server thread returns.
+    assert select([conn.sock], [], [], 4)[0]
+    assert not backend._probe(conn, 3)
+
+
+def test_tcp_tls_handshake_timeout(scripted_tls):
+    backend, peer = scripted_tls
+    backend._connect_timeout = 0.25
+
+    def stall(sock, _context):
+        assert sock.recv(5).startswith(b"\x16")
+        while sock.recv(65536):
+            pass
+
+    peer(stall, wrap=False)
+    with pytest.raises(OperationalError, match="TCP connect timed out") as error:
+        _query(backend)
+    assert isinstance(error.value.__cause__, TimeoutError)
+
+
+def test_tcp_tls_certificate_failure_does_not_retry(scripted_tls, monkeypatch):
+    backend, peer = scripted_tls
+    backend._server_host_name = "localhost"
+    dial = socket.create_connection
+    calls = []
+
+    def create_connection(*args, **kwargs):
+        calls.append(1)
+        return dial(*args, **kwargs)
+
+    def reject(sock, context):
+        with pytest.raises(ssl.SSLError):
+            context.wrap_socket(sock, server_side=True)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    peer(reject, wrap=False)
+    with pytest.raises(OperationalError, match="TLS handshake") as error:
+        _query(backend, retryable=True, retries=1)
+    assert isinstance(error.value.__cause__, ssl.SSLCertVerificationError)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_tcp_tls_record_failure_does_not_retry(scripted_tls, monkeypatch, operation):
+    backend, peer = scripted_tls
+
+    def wait_for_close(sock, engine):
+        if operation == "read":
+            _request(sock, engine, "SELECT 13")
+        assert sock.recv(1) == b""
+
+    peer(wait_for_close)
+    backend.connect()
+    sock = backend._connection.sock
+    ssl_error = ssl.SSLError("TLS record failed")
+    recv = sock.recv
+
+    def fail_recv(size):
+        if operation == "read" and sock.gettimeout() == 0:
+            return recv(size)
+        raise ssl_error
+
+    def fail_send(_data):
+        raise ssl_error
+
+    def fail_dial(*_args, **_kwargs):
+        pytest.fail("The backend redialed after a TLS error")
+
+    if operation == "write":
+        monkeypatch.setattr(sock, "send", fail_send)
+    else:
+        monkeypatch.setattr(sock, "recv", fail_recv)
+    monkeypatch.setattr(socket, "create_connection", fail_dial)
+    with pytest.raises(OperationalError, match=f"TCP TLS {operation} failed") as error:
+        _query(backend, retryable=True, retries=1)
+    assert error.value.__cause__ is ssl_error
+
+
+@pytest.mark.parametrize("operation", ["write-eof", "handshake-eof", "probe-error"])
+def test_tcp_tls_redials_after_disconnect(scripted_tls, monkeypatch, operation):
+    backend, peer = scripted_tls
+
+    if operation == "handshake-eof":
+
+        def disconnect(sock, _context):
+            hello = _read_exact(sock, 5)
+            assert hello.startswith(b"\x16")
+            _read_exact(sock, int.from_bytes(hello[3:], "big"))
+            sock.shutdown(socket.SHUT_WR)
+
+        peer(disconnect, wrap=False)
+    else:
+
+        def wait_for_close(sock, _engine):
+            assert sock.recv(1) == b""
+
+        peer(wait_for_close)
+        backend.connect()
+        sock = backend._connection.sock
+
+        def fail_io(_arg):
+            if operation == "write-eof":
+                raise ssl.SSLEOFError("Peer disconnected during write")
+            raise ssl.SSLError("Probe received an invalid TLS record")
+
+        monkeypatch.setattr(sock, "send" if operation == "write-eof" else "recv", fail_io)
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+
+    dial = socket.create_connection
+    dials = 0
+    expected_dials = 2 if operation == "handshake-eof" else 1
+
+    def create_connection(*args, **kwargs):
+        nonlocal dials
+        dials += 1
+        if dials == expected_dials:
+            peer(respond)
+        return dial(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    assert _query(backend, retryable=operation != "probe-error", retries=1).columns == []
+    assert dials == expected_dials
+
+
+def test_tcp_tls_close_preserves_state_for_blocked_reader(scripted_tls, monkeypatch):
+    backend, peer = scripted_tls
+    backend._io_timeout = 10
+    requested = Event()
+    reading = Event()
+
+    def recv_with_tls_state(size):
+        blocked_read = client_sock.gettimeout() != 0
+        if blocked_read:
+            reading.set()
+        try:
+            return recv(size)
+        finally:
+            if blocked_read:
+                assert client_sock._sslobj is not None
+
+    def stall(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        requested.set()
+        assert sock.recv(1) == b""
+
+    peer(stall)
+    backend.connect()
+    client_sock = backend._connection.sock
+    recv = client_sock.recv
+    monkeypatch.setattr(client_sock, "recv", recv_with_tls_state)
+    with ThreadPoolExecutor() as threads:
+        query = threads.submit(_query, backend)
+        try:
+            assert requested.wait(4)
+            assert reading.wait(4)
+        finally:
+            backend.close()
+        with pytest.raises(OperationalError) as error:
+            query.result(timeout=5)
+        assert not isinstance(error.value.__cause__, TimeoutError)
 
 
 def test_client_settings_run_once_per_connection(scripted):
@@ -232,6 +480,56 @@ def test_client_setting_update_runs_before_next_query(scripted):
     assert _query(backend, "SELECT 79", settings={"max_threads": 7}).columns == []
     assert _query(backend).columns == []
     finished.result(timeout=3)
+
+
+def test_per_call_setting_kinds(monkeypatch):
+    monkeypatch.setattr(tcp_sync, "engine_factory", lambda: None)
+    monkeypatch.setattr(TcpSyncBackend, "connect", lambda self: 54460)
+
+    def execute(self, operation):
+        if isinstance(operation, CommandOp):
+            return "26.8.1.2041", "UTC"
+        assert isinstance(operation, QueryOp)
+        assert operation.text == "SELECT name, value, readonly, type FROM system.settings LIMIT 10000"
+        return [
+            {"name": name, "value": "1", "readonly": 0, "type": kind}
+            for name, kind in (
+                ("max_insert_block_size", "NonZeroUInt64"),
+                ("max_insert_block_size_rows", "NonZeroUInt64"),
+                ("max_threads", "MaxThreads"),
+                ("readonly", "UInt64"),
+                ("SQL_profile_79", "Custom"),
+            )
+        ]
+
+    monkeypatch.setattr(_tcpclient.TcpClient, "_execute_operation", execute)
+    client = _tcpclient.TcpClient("example.test", settings={"readonly": 2}, native_codec="python")
+    runtime = QueryRuntime(
+        settings={
+            "max_threads": 13,
+            "max_insert_block_size_rows": 79,
+            "SQL_test_79": "value",
+            "SQL_profile_79": "value",
+            "unknown_test_79": "value",
+            "database": "db_13",
+            "query_id": _QUERY_ID,
+            "session_id": "session_79",
+        }
+    )
+
+    assert "SQL_profile_79" in client.server_settings
+    assert client._backend._request_settings(runtime) == (
+        "db_13",
+        _QUERY_ID,
+        [
+            ("readonly", "2", "important"),
+            ("max_threads", "13", "important"),
+            ("max_insert_block_size_rows", "79", "important"),
+            ("SQL_test_79", "value", "custom"),
+            ("SQL_profile_79", "value", "custom"),
+            ("unknown_test_79", "value", "custom"),
+        ],
+    )
 
 
 def test_client_readonly_is_a_query_setting(scripted):
@@ -514,7 +812,7 @@ def test_setting_error_closes_connection(scripted):
     backend, peer = scripted
 
     def invalid(sock, engine):
-        _request(sock, engine, "SELECT 13", settings=[("wrong_setting", "1")])
+        _request(sock, engine, "SELECT 13", settings=[("wrong_setting", "1", "custom")])
         sock.sendall(_exception(115))
         assert sock.recv(1) == b""
 
@@ -951,7 +1249,7 @@ def test_write_timeout_does_not_retry(scripted):
         def __getattr__(self, name):
             return getattr(sock, name)
 
-        def sendall(self, _data):
+        def send(self, _data):
             raise TimeoutError("timed out")
 
     conn.sock = Stalled()
@@ -959,6 +1257,65 @@ def test_write_timeout_does_not_retry(scripted):
         _query(backend, retryable=True, retries=1)
     assert type(error.value) is OperationalError
     closed.result(timeout=3)
+
+
+@pytest.mark.parametrize("transport", ["scripted", "scripted_tls"], ids=["tcp", "tls"])
+def test_partial_writes_send_the_full_request(request, monkeypatch, transport):
+    backend, peer = request.getfixturevalue(transport)
+    request_size = 2 * _TLS_WRITE_SIZE if transport == "scripted_tls" else 64 * 1024
+    sql = "SELECT 13 /* " + "x" * request_size + " */"
+
+    def respond(sock, engine):
+        _request(sock, engine, sql)
+        sock.sendall(_END)
+
+    if transport == "scripted":
+        # The hook gives the client a socket subclass with a writable send attribute.
+        peer(respond, on_recv=lambda _: None)
+    else:
+        peer(respond)
+    backend.connect()
+    sock = backend._connection.sock
+    send = sock.send
+    writes = []
+
+    def write(data):
+        writes.append(len(data))
+        return send(data[:4096])
+
+    monkeypatch.setattr(sock, "send", write)
+    assert _query(backend, sql).summary == {"query_id": _QUERY_ID}
+    assert len(writes) > 1
+    if transport == "scripted_tls":
+        assert max(writes) <= _TLS_WRITE_SIZE
+
+
+@pytest.mark.parametrize("pong", [True, False], ids=["reuse", "redial"])
+def test_idle_connection_is_pinged_before_reuse(scripted, pong):
+    backend, peer = scripted
+    backend._io_timeout = 13
+
+    def respond(sock, engine):
+        assert _read_exact(sock, len(_PING)) == _PING
+        if pong:
+            sock.sendall(_PONG)
+            answer(sock, engine)
+
+    def answer(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+
+    peer(respond)
+    backend.connect()
+    conn = backend._connection
+    conn.last_used = float("-inf")
+    if not pong:
+        peer(answer)
+
+    assert _query(backend).summary == {"query_id": _QUERY_ID}
+    assert (backend._connection is conn) == pong
+    if pong:
+        assert conn.sock.gettimeout() == 13
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -1004,6 +1361,249 @@ def test_insert_is_not_retried_even_if_runtime_is_retryable(scripted):
     with pytest.raises(OperationalError) as error:
         _query(backend, sql, retryable=True, retries=1)
     assert type(error.value) is OperationalError
+
+
+@pytest.mark.parametrize("failure", ["schema", "serialization", "transport", "transport-after-serialization", "interrupt"])
+def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    serialized_error = DataError("Unable to write the second block")
+    parameters = [("value", "79")]
+
+    def respond(sock, engine):
+        _request(
+            sock,
+            engine,
+            "INSERT INTO target (`n`) FORMAT Native",
+            settings=[("max_threads", "1"), ("SQL_note", "it's", "custom")],
+            parameters=parameters,
+            insert=True,
+        )
+        if failure == "transport":
+            return
+        header = _block(0, ("other", "UInt8", b"")) if failure == "schema" else _HEADER
+        sock.sendall(_data(header))
+        if failure in ("serialization", "transport-after-serialization", "interrupt"):
+            assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
+        if failure != "transport-after-serialization":
+            assert sock.recv(1) == b""
+
+    def body():
+        assert failure not in ("schema", "transport"), "Upload began without a valid schema"
+        yield _ROWS
+        context.insert_exception = serialized_error
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+        if failure == "transport-after-serialization":
+            closed.result(timeout=3)
+            yield _ROWS
+
+    def retry_body():
+        pytest.fail("The insert body must not be rebuilt")
+
+    closed = peer(respond)
+    runtime = QueryRuntime(
+        settings={"query_id": _QUERY_ID, "max_threads": "1", "SQL_note": "it's", "param_value": "79"}, retryable=True, retries=2
+    )
+    error_type = {
+        "schema": ProgrammingError,
+        "serialization": DataError,
+        "transport": OperationalError,
+        "transport-after-serialization": DataError,
+        "interrupt": KeyboardInterrupt,
+    }[failure]
+    with pytest.raises(error_type) as error:
+        backend.execute_data_insert(context, runtime, body(), retry_body)
+    if error_type is DataError:
+        assert error.value is serialized_error
+    assert context.insert_exception is None
+    closed.result(timeout=3)
+
+
+@pytest.mark.parametrize("failure", ["server", "read-error", "write-timeout", "network-down"])
+def test_data_insert_handles_write_failure(scripted, monkeypatch, failure):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    packet = b"\x02\x00" + _ROWS
+    writing_second_block = Event()
+    recovery_read = False
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(packet)) == packet
+        assert writing_second_block.wait(timeout=3)
+        if failure == "network-down":
+            assert sock.recv(1) == b""
+            return
+        sock.sendall(_exception(6))
+
+    def recv(sock):
+        nonlocal recovery_read
+        if writing_second_block.is_set() and sock.gettimeout() != 0:
+            recovery_read = True
+            if failure == "read-error":
+                raise ConnectionResetError("recovery read failed")
+
+    closed = peer(respond, on_recv=recv)
+    backend.connect()
+    sock = backend._connection.sock
+    send = sock.send
+    first_block_sent = False
+
+    def write(data):
+        nonlocal first_block_sent
+        if data == packet:
+            if first_block_sent:
+                if failure == "server":
+                    # The server error takes precedence over a recorded serialization error.
+                    context.insert_exception = DataError("Unable to write another block")
+                writing_second_block.set()
+                if failure == "network-down":
+                    sock.settimeout(1)
+                    raise OSError(errno.ENETDOWN, "Network is down")
+                closed.result(timeout=3)
+                if failure == "write-timeout":
+                    raise TimeoutError("write stalled")
+                raise BrokenPipeError("peer closed during write")
+            first_block_sent = True
+        return send(data)
+
+    monkeypatch.setattr(sock, "send", write)
+    error_type = DatabaseError if failure == "server" else OperationalError
+    with pytest.raises(error_type) as error:
+        backend.execute_data_insert(context, runtime, iter([_ROWS, _ROWS]), lambda: pytest.fail("Unexpected retry"))
+    if failure == "server":
+        assert error.value.code == 6
+    elif failure == "read-error":
+        assert isinstance(error.value.__cause__, BrokenPipeError)
+    elif failure == "network-down":
+        assert error.value.__cause__.errno == errno.ENETDOWN
+        assert not recovery_read
+    else:
+        assert str(error.value) == "TCP write timed out: write stalled"
+    assert context.insert_exception is None
+    assert backend._connection is None
+
+
+def test_data_insert_reports_success_after_terminator_write_error(scripted, monkeypatch):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    terminator = b"\x02\x00" + _EMPTY
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
+        assert _read_exact(sock, len(terminator)) == terminator
+        sock.sendall(_END)
+        assert sock.recv(1) == b""
+
+    closed = peer(respond, on_recv=lambda sock: None)
+    backend.connect()
+    sock = backend._connection.sock
+    send = sock.send
+
+    def write(data):
+        sent = send(data)
+        if bytes(data) == terminator:
+            raise BrokenPipeError("peer closed after the terminator")
+        return sent
+
+    monkeypatch.setattr(sock, "send", write)
+    summary = backend.execute_data_insert(context, runtime, iter([_ROWS]), lambda: pytest.fail("Unexpected retry"))
+    assert summary == {"written_rows": "2", "query_id": _QUERY_ID}
+    assert backend._connection is None
+    closed.result(timeout=3)
+
+
+def test_data_insert_pre_schema_error_keeps_connection(scripted):
+    backend, peer = scripted
+    context = InsertContext("missing_table", ["n"], [get_from_name("UInt8")], data=[(13,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO missing_table (`n`) FORMAT Native", insert=True)
+        sock.sendall(_exception(60, "Table does not exist"))
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+
+    peer(respond)
+    backend.connect()
+    conn = backend._connection
+    with pytest.raises(DatabaseError) as error:
+        backend.execute_data_insert(context, runtime, iter([_ROWS]), lambda: pytest.fail("Unexpected retry"))
+    assert error.value.code == 60
+    assert backend._connection is conn
+    assert _query(backend).summary == {"query_id": _QUERY_ID}
+
+
+@pytest.mark.parametrize(
+    "split_exception,more_blocks",
+    [(False, True), (True, True), (True, False)],
+    ids=["complete", "fragmented", "fragmented-before-terminator"],
+)
+def test_data_insert_reads_server_exception_before_writing(scripted, split_exception, more_blocks):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    packet = b"\x02\x00" + _ROWS
+    exception = _exception(6, "Cannot parse a value")
+    want_exception = Event()
+    need_tail = Event()
+    backend._io_timeout = 4
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(packet)) == packet
+        assert want_exception.wait(timeout=3)
+        if split_exception:
+            sock.sendall(exception[:2])
+            assert need_tail.wait(timeout=3)
+            sock.sendall(exception[2:])
+        else:
+            sock.sendall(exception)
+        assert sock.recv(1) == b""
+
+    def body():
+        yield _ROWS
+        want_exception.set()
+        assert select([backend._connection.sock], [], [], 3)[0]
+        if more_blocks:
+            yield _ROWS
+
+    def release_tail(sock):
+        if split_exception and want_exception.is_set() and sock.gettimeout() != 0:
+            need_tail.set()
+
+    closed = peer(respond, on_recv=release_tail)
+    with pytest.raises(DatabaseError) as error:
+        backend.execute_data_insert(context, runtime, body(), lambda: pytest.fail("Unexpected retry"))
+    assert error.value.code == 6
+    closed.result(timeout=3)
+
+
+def test_data_insert_checks_final_server_response(scripted):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
+        assert _read_exact(sock, len(_EMPTY) + 2) == b"\x02\x00" + _EMPTY
+        sock.sendall(_exception(6))
+        assert sock.recv(1) == b""
+
+    closed = peer(respond)
+    with pytest.raises(DatabaseError) as error:
+        backend.execute_data_insert(context, runtime, iter([_ROWS]), lambda: pytest.fail("Unexpected retry"))
+    assert error.value.code == 6
+    closed.result(timeout=3)
 
 
 @pytest.mark.parametrize("response", [b"\x03", _data(_HEADER)])
@@ -1201,7 +1801,7 @@ def test_closing_public_stream_interrupts_blocked_reader(scripted, monkeypatch, 
 def test_socket_close_defers_descriptor_release_during_io():
     events = []
     sock = SimpleNamespace(shutdown=lambda how: events.append(how), close=lambda: events.append("close"))
-    conn = _Connection(sock, None, None)
+    conn = _Connection(None, None, sock=sock)
     with conn.socket_io():
         conn.close()
         assert events == [socket.SHUT_RDWR]
@@ -1286,40 +1886,3 @@ def test_failed_override_keeps_session_database(scripted):
     backend.close_connections()
     peer(replay)
     assert _query(backend).columns == []
-
-
-@pytest.mark.parametrize(
-    "sql,clause",
-    [
-        ("SELECT 13 FORMAT TSV", "FORMAT"),
-        ('SELECT 13 FORMAT "JSON"', "FORMAT"),
-        ("SELECT 13 FORMAT `JSON`", "FORMAT"),
-        ("SELECT 13 SETTINGS max_threads = 1 FORMAT TSV", "FORMAT"),
-        ("SELECT 13 WHERE 13 IN (13) FORMAT TSV", "FORMAT"),
-        ("SELECT * FORMAT TSV", "FORMAT"),
-        ("SELECT * FROM system.tables GROUP BY database, table FORMAT JSONEachRow", "FORMAT"),
-        ("SELECT * FROM system.tables ORDER BY database, table FORMAT TSV SETTINGS max_threads = 1", "FORMAT"),
-        ("SELECT 13 GROUP BY ALL FORMAT TSV", "FORMAT"),
-        ("SELECT {v:UInt8} FORMAT TSV", "FORMAT"),
-        ("SELECT 13 WHERE 13 = {v:UInt8} FORMAT TSV SETTINGS max_threads = 1", "FORMAT"),
-        ("SELECT 13 INTO OUTFILE {p:String}", None),
-        ("SELECT 13 INTO OUTFILE 'user_1.tsv'", "INTO OUTFILE"),
-        ("SELECT 13 INTO OUTFILE $$user_1.tsv$$", "INTO OUTFILE"),
-        ("SELECT $$ INTO OUTFILE 'user_1.tsv' $$", None),
-        ("SELECT 'FORMAT TSV'", None),
-        ("SELECT 13 FROM (SELECT 13 FORMAT TSV)", None),
-        ("WITH 13 AS format SELECT format value", None),
-        ("WITH 13 AS format SELECT DISTINCT format value", None),
-        ("SELECT ALL format value FROM t", None),
-        ("SELECT 13, format value FROM t", None),
-        ("SELECT format FROM t ORDER BY format DESC", None),
-        ("SELECT * FROM format t", None),
-        ("SELECT * FROM into outfile WHERE n = 13", None),
-        ("SELECT format('{}', 13)", None),
-        ("ALTER TABLE t ADD COLUMN format String", None),
-        ("DROP TABLE IF EXISTS format SYNC", None),
-        ("FORMAT TSV", None),
-    ],
-)
-def test_output_clause(sql, clause):
-    assert _output_clause(sql) == clause

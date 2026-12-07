@@ -10,6 +10,7 @@ import clickhouse_connect.driver.ctypes  # noqa: F401 -- side-effect import
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.httpclient import HttpClient
+from clickhouse_connect.driver.httputil import _normalize_tls_options
 
 if TYPE_CHECKING:
     from clickhouse_connect.driver.asyncclient import AsyncClient
@@ -95,8 +96,8 @@ def _parse_connection_params(
         interface = interface.lower()
     if dsn:
         parsed = urlparse(dsn)
-        if parsed.scheme in ("tcp", "tcps"):
-            interface = interface or parsed.scheme
+        if parsed.scheme in ("tcp", "tcps") and (not interface or interface == "tcp"):
+            interface = parsed.scheme
         username = username or _unquote(parsed.username)
         password = password or _unquote(parsed.password) or ""
         host = host or parsed.hostname
@@ -106,6 +107,8 @@ def _parse_connection_params(
         for k, v in parse_qs(parsed.query).items():
             kwargs[k] = v[0]
     use_tls = str(secure).lower() == "true" or interface == "https" or (not interface and str(port) in ("443", "8443"))
+    if interface == "tcp" and (use_tls or str(port) == "9440"):
+        interface = "tcps"
     if not host:
         host = "localhost"
     if not interface:
@@ -283,15 +286,14 @@ def create_client(
       Should not be set if `access_token` or `username`/`password` are used.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
-    :param interface: Must be http, https, chdb, or tcp. Defaults to http, or to https if port is set to 8443 or 443.
+    :param interface: Must be http, https, chdb, tcp, or tcps. Defaults to http, or to https if port is set to 8443 or 443.
       The experimental tcp value connects over the native TCP protocol on port 9000 by default. It requires
       clickhouse-connect-core 0.3.0 or later, installed via the tcp extra: pip install "clickhouse-connect[tcp]".
       The experimental chdb value returns a client backed by an embedded in-process chDB engine instead of a
       ClickHouse server. It requires the chdb package and accepts the path and chdb_options keyword arguments,
       while HTTP connection arguments are ignored.
-    :param port: The ClickHouse HTTP or HTTPS port. If not set will default to 8123, or to 8443 if secure=True
-      or interface=https.
-    :param secure: Use https/TLS. This overrides inferred values from the interface or port arguments.
+    :param port: Defaults to 8123 for HTTP, 8443 for HTTPS, 9000 for plain TCP, or 9440 for TCP with TLS.
+    :param secure: Enable TLS. For native TCP, interface="tcps" also enables TLS.
     :param dsn: A string in standard DSN (Data Source Name) format. Other connection values (such as host or user)
       will be extracted from this string if not set otherwise. A chdb scheme selects the chdb backend, e.g.
       chdb://memory, chdb://memory/my_database, or chdb:///on/disk/path. As with HTTP connections, a database
@@ -375,12 +377,16 @@ def create_client(
             if value not in (None, "", False)
         }
         return _create_chdb_client(database, dict(settings or {}), dsn, kwargs, generic_args, ignored_args)
+    if generic_args and _is_tcp_target(interface, dsn) and str(generic_args.get("secure")).lower() == "true":
+        secure = True
     explicit_options = set(kwargs)
     host, username, password, port, database, interface = _parse_connection_params(
         host, username, password, port, database, interface, secure, dsn, kwargs
     )
     headers = _pop_headers_arg(headers, kwargs)
     if interface in ("tcp", "tcps"):
+        if "secure" in kwargs:
+            raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword or a tcps:// DSN.")
         tcp_settings = dict(settings or {})
         settings_options = set(kwargs) - explicit_options
         if generic_args:
@@ -388,9 +394,7 @@ def create_client(
             settings_options.update(generic_args)
         dsn_database = kwargs.pop("database", None)
         database = database or dsn_database
-        tcp_secure = kwargs.pop("secure", False)
-        if interface == "tcps" or port == 9440 or any(str(value).lower() == "true" for value in (secure, tcp_secure)):
-            raise NotSupportedError("TLS is not supported by the TCP interface. Use the HTTPS interface.")
+        kwargs.pop("secure", None)
         if (
             access_token is not None
             or token_provider is not None
@@ -409,6 +413,9 @@ def create_client(
                 tcp_settings[name[3:]] = value
             elif name in ("compress", "compression"):
                 continue
+            elif interface == "tcp" and name in ("verify", "ca_cert", "client_cert", "client_cert_key", "server_host_name", "tls_mode"):
+                if value is not None and (name != "verify" or value is not True):
+                    ignored.add(name)
             elif name in client_params and name not in ("host", "port", "username", "password", "database", "settings"):
                 client_kwargs[name] = value
             elif name in settings_options and name not in http_params:
@@ -417,9 +424,15 @@ def create_client(
                 ignored.add(name)
         if ignored:
             logger.warning("Ignoring arguments with no TCP meaning: %s", ", ".join(sorted(ignored)))
+        if interface == "tcps" and client_kwargs.get("client_cert") and not username:
+            _, tls_mode = _normalize_tls_options(client_kwargs.get("verify", True), client_kwargs.get("tls_mode"))
+            if tls_mode in (None, "mutual"):
+                raise ProgrammingError("username parameter is required for Mutual TLS authentication")
         if host.startswith("[") and host.endswith("]"):
             host = host[1:-1]
-        return TcpClient(host, port, username or "default", password or "", database, tcp_settings, **client_kwargs)
+        return TcpClient(
+            host, port, username or "default", password or "", database, tcp_settings, secure=interface == "tcps", **client_kwargs
+        )
     _validate_access_token(access_token, token_provider, username, password)
 
     settings = settings or {}

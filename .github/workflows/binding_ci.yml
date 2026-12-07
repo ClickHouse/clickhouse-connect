@@ -15,6 +15,7 @@ on:
       - 'tests/test_requirements.txt'
       - 'tests/helpers.py'
       - 'tests/integration_tests/conftest.py'
+      - 'tests/integration_tests/test_inserts.py'
       - 'tests/integration_tests/test_rust_codec*.py'
       - 'tests/integration_tests/test_tcp.py'
       - 'tests/unit_tests/test_driver/test_rust*.py'
@@ -46,6 +47,7 @@ on:
       - 'tests/test_requirements.txt'
       - 'tests/helpers.py'
       - 'tests/integration_tests/conftest.py'
+      - 'tests/integration_tests/test_inserts.py'
       - 'tests/integration_tests/test_rust_codec*.py'
       - 'tests/integration_tests/test_tcp.py'
       - 'tests/unit_tests/test_driver/test_rust*.py'
@@ -174,7 +176,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ matrix.clickhouse-version }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-binding-ci
-        run: docker compose -f docker-compose.yml up -d --wait clickhouse
+        run: docker compose -f docker-compose.yml up -d --wait clickhouse clickhouse_tls
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
@@ -200,15 +202,68 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
         run: pytest tests/integration_tests/test_rust_codec*.py -n 4
+      - name: Run Rust insert integration tests
+        env:
+          CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
+        run: pytest tests/integration_tests/test_inserts.py -k rust -n 4
+      - name: Add ClickHouse TLS instance to /etc/hosts
+        run: echo "127.0.0.1 server1.clickhouse.test" | sudo tee -a /etc/hosts
       - name: Run TCP integration tests
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
+          CLICKHOUSE_CONNECT_TEST_TLS: 1
         run: pytest tests/integration_tests/test_tcp.py
       - name: Stop ClickHouse
         if: ${{ always() && hashFiles('docker-compose.yml') != '' }}
         env:
           COMPOSE_PROJECT_NAME: clickhouse-connect-binding-ci
         run: docker compose -f docker-compose.yml down --volumes --remove-orphans
+
+  check-cloud-secret:
+    runs-on: ubuntu-26.04
+    outputs:
+      has_secrets: ${{ steps.has_secrets.outputs.HAS_SECRETS }}
+    steps:
+      - id: has_secrets
+        env:
+          CLOUD_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT_PROD }}
+          CLOUD_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT_PROD }}
+        if: ${{ env.CLOUD_HOST != '' && env.CLOUD_PASSWORD != '' }}
+        run: echo "HAS_SECRETS=true" >> "$GITHUB_OUTPUT"
+
+  cloud-tcp-tests:
+    runs-on: ubuntu-26.04
+    name: Cloud native TCP tests
+    needs: [binding-build, check-cloud-secret]
+    if: needs.check-cloud-secret.outputs.has_secrets == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install Test Dependencies
+        run: pip install -r tests/test_requirements.txt
+      - name: Build cython extensions
+        run: python setup.py build_ext --inplace
+      - name: Download the core wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: core-wheelhouse
+          path: core-wheelhouse
+      - name: Install the clickhouse-connect-core wheel
+        run: pip install core-wheelhouse/*.whl
+      - name: Extension smoke check
+        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1"
+      - name: Run TCP integration tests
+        env:
+          CLICKHOUSE_CONNECT_TEST_CLOUD: 'True'
+          # The shared HTTP fixtures use this port. The TCP fixture uses 9440.
+          CLICKHOUSE_CONNECT_TEST_PORT: 8443
+          CLICKHOUSE_CONNECT_TEST_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT_PROD }}
+          CLICKHOUSE_CONNECT_TEST_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT_PROD }}
+        run: pytest tests/integration_tests/test_tcp.py
 
   installed-contract:
     runs-on: ubuntu-26.04
