@@ -1382,8 +1382,9 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     if isinstance(value, dict):
         if common.get_setting("dict_parameter_format") == "json":
             return format_str(any_to_json(value).decode())
-        pairs = [str_query_value(k, server_tz) + ":" + str_query_value(v, server_tz) for k, v in value.items()]
-        return f"{{{', '.join(pairs)}}}"
+        # In SQL text "{" starts a query parameter, so a Map must be a map() call
+        items = [str_query_value(item, server_tz) for pair in value.items() for item in pair]
+        return f"map({', '.join(items)})"
     if isinstance(value, Enum):
         return format_query_value(value.value, server_tz)
     if isinstance(value, (uuid.UUID, ipaddress.IPv4Address, ipaddress.IPv6Address)):

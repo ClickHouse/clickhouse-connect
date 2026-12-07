@@ -187,7 +187,8 @@ def test_path_value_nesting(value, expected):
         for fmt in (format_query_value, format_bind_value):
             assert fmt([value]) == f"['{expected}']"
             assert fmt((value, "user_1")) == f"('{expected}', 'user_1')"
-            assert fmt({"user_1": value}) == f"{{'user_1':'{expected}'}}"
+        assert format_query_value({"user_1": value}) == f"map('user_1', '{expected}')"
+        assert format_bind_value({"user_1": value}) == f"{{'user_1':'{expected}'}}"
     finally:
         common.set_setting("dict_parameter_format", original)
 
@@ -258,9 +259,8 @@ def test_time_value_map_format():
     common.set_setting("dict_parameter_format", "map")
     try:
         value = {"start": dt_time(1, 2, 3), "gap": timedelta(seconds=-2), "end": None}
-        expected = "{'start':'01:02:03', 'gap':'-00:00:02', 'end':NULL}"
-        assert format_query_value(value) == expected
-        assert format_bind_value(value) == expected
+        assert format_query_value(value) == "map('start', '01:02:03', 'gap', '-00:00:02', 'end', NULL)"
+        assert format_bind_value(value) == "{'start':'01:02:03', 'gap':'-00:00:02', 'end':NULL}"
     finally:
         common.set_setting("dict_parameter_format", original)
 
@@ -1486,3 +1486,53 @@ def test_none_offset_tzinfo_is_naive_for_wall_binding():
         assert DT64Param(value).format(berlin, top_level=True) == "2025-01-01 12:00:00.250306"
     finally:
         common.set_setting("naive_datetime_binding", original_setting)
+
+
+@pytest.fixture(name="map_format")
+def map_format_fixture():
+    original = common.get_setting("dict_parameter_format")
+    common.set_setting("dict_parameter_format", "map")
+    yield
+    common.set_setting("dict_parameter_format", original)
+
+
+@pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ({"user_1": 1}, "map('user_1', 1)"),
+        ({"user_1": 1, "user_2": None}, "map('user_1', 1, 'user_2', NULL)"),
+        ({}, "map()"),
+        ({"user_1": {"a": 1}}, "map('user_1', map('a', 1))"),
+        ([{"a": 1}, {}], "[map('a', 1), map()]"),
+        (({"a": [1, 2]}, "user_1"), "(map('a', [1, 2]), 'user_1')"),
+    ],
+)
+def test_format_query_value_map_is_an_expression(value, expected):
+    # In SQL text, "{" starts a query parameter, so a client-side Map must be a map() call
+    assert format_query_value(value) == expected
+
+
+@pytest.mark.usefixtures("map_format")
+def test_finalize_query_map_in_expression_and_values():
+    parameters = {"m": {"user_1": 1}}
+    assert finalize_query("SELECT %(m)s", parameters) == "SELECT map('user_1', 1)"
+    assert finalize_query("INSERT INTO t (m) VALUES (%(m)s)", parameters) == "INSERT INTO t (m) VALUES (map('user_1', 1))"
+
+
+@pytest.mark.usefixtures("map_format")
+def test_format_bind_value_map_keeps_the_text_form():
+    # Server-side binding sends the Map text form, which the server parses
+    assert format_bind_value({"user_1": 1}) == "{'user_1':1}"
+    assert format_bind_value({}) == "{}"
+    assert bind_query("SELECT {m:Map(String, UInt8)}", {"m": {"user_1": 1}})[1] == {"param_m": "{'user_1':1}"}
+
+
+def test_format_query_value_json_mode_is_unchanged():
+    original = common.get_setting("dict_parameter_format")
+    common.set_setting("dict_parameter_format", "json")
+    try:
+        assert format_query_value({"user_1": 1}) == "'{\"user_1\":1}'"
+        assert format_query_value({}) == "'{}'"
+    finally:
+        common.set_setting("dict_parameter_format", original)
