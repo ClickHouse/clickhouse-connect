@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode
 
 from clickhouse_connect import common
 from clickhouse_connect.driver import tzutil
-from clickhouse_connect.driver.common import dict_copy
+from clickhouse_connect.driver.common import dict_copy, escape_surrogate_bytes
 from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.parser import parse_callable, parse_columns
 from clickhouse_connect.json_impl import any_to_json
@@ -968,7 +968,7 @@ def _qualified_table(table: str, database: str | None = None) -> str:
 
 def _format_identifier(identifier: str) -> str:
     """Format a decoded identifier value, including literal boundary quotes."""
-    return f"`{escape_str(identifier)}`"
+    return f"`{escape_surrogate_bytes(escape_str(identifier))}`"
 
 
 def _is_validly_quoted(identifier: str, quote: str) -> bool:

@@ -154,6 +154,13 @@ CH_WRITE_UNESCAPES = {"\\": "\\", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t
 # Additional escapes the server parser decodes in a quoted string (parseComplexEscapeSequence)
 _CH_PARSE_UNESCAPES = CH_WRITE_UNESCAPES | {"a": "\a", "v": "\v", "e": "\x1b", "N": ""}
 _HEX_DIGITS = {char: int(char, 16) for char in "0123456789abcdefABCDEF"}
+# A \xHH byte that is not valid UTF-8 is kept as a surrogateescape character, written back as \xHH
+_SURROGATE_ESCAPES = str.maketrans({chr(0xDC00 + byte): f"\\x{byte:02x}" for byte in range(0x80, 0x100)})
+
+
+def escape_surrogate_bytes(text: str) -> str:
+    """Write surrogateescape characters (invalid UTF-8 bytes) back as \\xHH."""
+    return text.translate(_SURROGATE_ESCAPES)
 
 
 def unescape_ch_char(char: str) -> str:

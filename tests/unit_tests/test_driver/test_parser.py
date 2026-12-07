@@ -272,6 +272,23 @@ def test_container_element_name_escapes(container, raw_name, expected):
     assert actual == expected
 
 
+@pytest.mark.parametrize("container", ["Tuple", "Nested", "JSON"])
+@pytest.mark.parametrize("raw_name", [r"`a\xffb`", r"`\xD0\x96`", r"`a\xC3`"])
+def test_identifier_invalid_utf8_round_trip(container, raw_name):
+    ch_type = get_from_name(f"{container}({raw_name} Int8)")
+    name = ch_type.insert_name
+    name.encode("utf-8")
+    reparsed = get_from_name(name)
+    assert reparsed.insert_name == name
+    decoded = ch_type.typed_paths[0] if container == "JSON" else ch_type.element_names[0]
+    reparsed_decoded = reparsed.typed_paths[0] if container == "JSON" else reparsed.element_names[0]
+    assert reparsed_decoded == decoded
+    if raw_name == r"`\xD0\x96`":
+        assert decoded == "Ж"
+        assert "Ж" in name
+        assert r"\x" not in name
+
+
 def test_unescape_dotted_backtick_identifier():
     # Reproduction from clickhouse-go#1587 (Python sibling): the column list of a
     # Nested INSERT round-trips through parse_callable + unescape_identifier.

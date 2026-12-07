@@ -1,4 +1,4 @@
-from clickhouse_connect.driver.common import CH_WRITE_UNESCAPES, _decode_escape, unescape_identifier
+from clickhouse_connect.driver.common import _SURROGATE_ESCAPES, CH_WRITE_UNESCAPES, _decode_escape, unescape_identifier
 
 
 def parse_callable(expr) -> tuple[str, tuple[str | int, ...], str]:
@@ -78,11 +78,7 @@ def parse_callable(expr) -> tuple[str, tuple[str | int, ...], str]:
 
 
 # A \xHH byte that is not valid UTF-8 is kept as a surrogateescape character, written back as \xHH
-_ENUM_KEY_ESCAPES = str.maketrans(
-    {char: f"\\{code}" for code, char in CH_WRITE_UNESCAPES.items()}
-    | {"'": "\\'"}
-    | {chr(0xDC00 + byte): f"\\x{byte:02x}" for byte in range(0x80, 0x100)}
-)
+_ENUM_KEY_ESCAPES = str.maketrans({char: f"\\{code}" for code, char in CH_WRITE_UNESCAPES.items()} | {"'": "\\'"}) | _SURROGATE_ESCAPES
 
 
 def escape_enum_key(key: str) -> str:
