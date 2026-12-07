@@ -68,6 +68,7 @@ from clickhouse_connect.driver.query import (
     TzMode,
     TzSource,
     arrow_buffer,
+    arrow_stream_batches,
     leading_select_re,
     remove_sql_comments,
     to_arrow,
@@ -1023,10 +1024,9 @@ class Client(ABC):
         raw_stream = self.raw_stream(
             query, parameters, settings, fmt="ArrowStream", external_data=external_data, transport_settings=transport_settings
         )
-        reader = options.arrow.ipc.open_stream(raw_stream)
 
         def df_generator():
-            for batch in reader:
+            for batch in arrow_stream_batches(raw_stream):
                 yield converter(batch)
 
         return StreamContext(cast(Closable, raw_stream), df_generator())
