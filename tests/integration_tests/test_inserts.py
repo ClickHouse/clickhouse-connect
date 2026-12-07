@@ -50,6 +50,27 @@ def test_insert(param_client: Client, call, test_table_engine: str):
     call(param_client.command, "DROP TABLE IF EXISTS test_system_insert")
 
 
+@pytest.mark.local_only
+@pytest.mark.parametrize("native_codec", ["python", "rust"])
+def test_insert_serialization_error_after_async_insert_ack(client_factory, call, table_context, native_codec):
+    if native_codec == "rust":
+        pytest.importorskip("_ch_core")
+    client = client_factory(compress=False, native_codec=native_codec)
+
+    table = f"test_insert_serialization_error_{uuid4().hex}"
+    with table_context(table, ["k UInt32", "v UInt8"], order_by="k"):
+        context = call(
+            client.create_insert_context,
+            table,
+            data=[(0, 13), (9, 256)],
+            settings={"async_insert": 1, "wait_for_async_insert": 0},
+        )
+        context.block_row_count = 1
+        with pytest.raises(DataError):
+            call(client.data_insert, context)
+        assert context.insert_exception is None
+
+
 @pytest.mark.skipif(not HAS_TZSET, reason="time.tzset is required")
 def test_naive_datetime_server_insert_matches_wall_bind(
     param_client: Client,
