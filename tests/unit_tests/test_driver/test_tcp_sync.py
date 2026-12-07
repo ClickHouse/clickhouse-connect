@@ -1427,6 +1427,38 @@ def test_data_insert_handles_write_failure(scripted, monkeypatch, failure):
     assert backend._connection is None
 
 
+def test_data_insert_reports_success_after_terminator_write_error(scripted, monkeypatch):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    terminator = b"\x02\x00" + _EMPTY
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        sock.sendall(_data(_HEADER))
+        assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
+        assert _read_exact(sock, len(terminator)) == terminator
+        sock.sendall(_END)
+        assert sock.recv(1) == b""
+
+    closed = peer(respond, on_recv=lambda sock: None)
+    backend.connect()
+    sock = backend._connection.sock
+    send = sock.send
+
+    def write(data):
+        sent = send(data)
+        if bytes(data) == terminator:
+            raise BrokenPipeError("peer closed after the terminator")
+        return sent
+
+    monkeypatch.setattr(sock, "send", write)
+    summary = backend.execute_data_insert(context, runtime, iter([_ROWS]), lambda: pytest.fail("Unexpected retry"))
+    assert summary == {"written_rows": "2", "query_id": _QUERY_ID}
+    assert backend._connection is None
+    closed.result(timeout=3)
+
+
 def test_data_insert_pre_schema_error_keeps_connection(scripted):
     backend, peer = scripted
     context = InsertContext("missing_table", ["n"], [get_from_name("UInt8")], data=[(13,)])

@@ -573,6 +573,28 @@ def test_tcp_insert_blocks(tcp, tcp_insert_table):
 
 
 @pytest.mark.local_only
+def test_tcp_insert_df_matches_http(tcp, test_client, table_context):
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame(
+        {
+            "id": [13, 17, 79],
+            "label": ["user_1", None, "user_3"],
+            "score": [1.5, None, -2.25],
+            "ts": pd.to_datetime(["2024-01-01 00:00:13", "2024-06-01 12:00:00", "1970-01-01 00:00:00"]),
+            "tags": [[1, 2], [], [79]],
+        }
+    )
+    columns = ["id", "label", "score", "ts", "tags"]
+    types = ["UInt64", "Nullable(String)", "Nullable(Float64)", "DateTime('UTC')", "Array(Int32)"]
+    tcp_table, http_table = f"tcp_df_{uuid4().hex}", f"http_df_{uuid4().hex}"
+    with table_context(tcp_table, columns, types), table_context(http_table, columns, types):
+        assert tcp.insert_df(tcp_table, df).written_rows == len(df)
+        test_client.insert_df(http_table, df)
+        select = "SELECT * FROM {} ORDER BY id"
+        assert test_client.query(select.format(tcp_table)).result_rows == test_client.query(select.format(http_table)).result_rows
+
+
+@pytest.mark.local_only
 def test_tcp_insert_serialization_failure(tcp, tcp_insert_table):
     context = tcp.create_insert_context(tcp_insert_table, data=[(13, "user_1"), (None, "invalid")])
     context.block_row_count = 1

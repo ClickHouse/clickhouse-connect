@@ -626,11 +626,13 @@ class TcpSyncBackend:
             if context.insert_exception is not None:
                 raise context.insert_exception  # noqa: TRY301
 
-            self._send_insert_write(exchange, conn, conn.engine.finish_insert)
+            summary = {"written_rows": str(context.row_count), "query_id": query_id}
+            if self._send_insert_write(exchange, conn, conn.engine.finish_insert, final=True):
+                return summary
             for kind, _ in self._insert_events(exchange, conn):
                 if kind == "EndOfStream":
                     exchange.completed = bool(conn.engine.reusable)
-                    return {"written_rows": str(context.row_count), "query_id": query_id}
+                    return summary
             raise AssertionError("unreachable")  # noqa: TRY301
         except BaseException as ex:
             if type(ex) is not DatabaseError:
@@ -644,7 +646,10 @@ class TcpSyncBackend:
         finally:
             self._release(exchange)
 
-    def _send_insert_write(self, exchange: _Exchange, conn: _Connection, write: Callable[..., None], *args: bytes) -> None:
+    def _send_insert_write(
+        self, exchange: _Exchange, conn: _Connection, write: Callable[..., None], *args: bytes, final: bool = False
+    ) -> bool:
+        """Returns True when a failed final write is followed by the server's EndOfStream."""
         for _ in self._insert_events(exchange, conn, nonblocking=True):
             pass
         while not queue_insert_write(write, *args):
@@ -658,8 +663,11 @@ class TcpSyncBackend:
             with suppress(_TransportError, OperationalError):
                 for kind, _ in self._insert_events(exchange, conn):
                     if kind == "EndOfStream":
+                        if final:
+                            return True
                         break
             raise
+        return False
 
     def _insert_events(
         self, exchange: _Exchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False

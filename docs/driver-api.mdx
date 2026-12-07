@@ -218,6 +218,7 @@ Read-only queries, including those sent through `command`, retry up to `query_re
 - On servers before 26.7, a query parameter whose name is also a setting name, such as `limit`, fails. Rename the parameter or use HTTP.
 - A `SET session_timezone` statement does not change how the client reads timezone-less `DateTime` values.
 - The `run_query_in_background` client setting is not supported.
+- The `QuerySummary` from `insert` and `insert_df` is built by the client. It has `written_rows`, set to the number of rows sent, and `query_id`. The server counters that HTTP returns are missing, so `written_bytes()` is `0`.
 
 ### HTTP retries {#http-retries}
 
@@ -817,7 +818,7 @@ For the common use case of inserting multiple records into ClickHouse, there is 
 | `context` | `InsertContext` | `None` | Reusable insert context. See [InsertContexts](/integrations/language-clients/python/advanced-inserting#insertcontexts). |
 | `transport_settings` | dict | `None` | HTTP headers added to this request. |
 
-This method returns `QuerySummary`. Its `summary` dictionary contains values reported by the server. `written_rows` is a convenience property, while `written_bytes()` and `query_id()` return the corresponding values. An insert failure raises an exception.
+This method returns `QuerySummary`. Over HTTP, its `summary` dictionary contains values reported by the server. Over TCP, see [Known differences from HTTP](#tcp-known-differences-from-http). `written_rows` is a convenience property, while `written_bytes()` and `query_id()` return the corresponding values. An insert failure raises an exception.
 
 For specialized insert methods that work with Pandas DataFrames, PyArrow Tables, and Arrow-backed DataFrames, see [Advanced Inserting (Specialized Insert Methods)](/integrations/language-clients/python/advanced-inserting#specialized-insert-methods).
 
