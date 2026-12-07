@@ -57,16 +57,16 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
     :return: The original base name (before arguments), the full name as passed in and the TypeDef object that
      captures any additional arguments
     """
-    base = name
+    base = name.rstrip()
     wrappers = []
     keys: tuple[Any, ...] = ()
     values: tuple[Any, ...] = ()
     if base.startswith("LowCardinality"):
         wrappers.append("LowCardinality")
-        base = base[15:-1]
+        base = base[15:-1].rstrip()
     if base.startswith("Nullable"):
         wrappers.append("Nullable")
-        base = base[9:-1]
+        base = base[9:-1].rstrip()
     if base.startswith("Enum"):
         keys, values = parse_enum(base)
         base = base[: base.find("(")]
