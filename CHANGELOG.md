@@ -11,6 +11,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Arrow stream queries (`query_arrow`, `query_arrow_stream`, `query_df_arrow_stream`) now raise `StreamFailureError` when the response ends before the Arrow end-of-stream marker. Before, a response cut at a record batch boundary returned fewer rows with no error. Closes [#1298](https://github.com/ClickHouse/clickhouse-connect/issues/1298).
 - The synchronous HTTP client now honors client settings for progress headers, their interval, and `wait_end_of_query`. Use query settings to override these values for one query. Closes [#1303](https://github.com/ClickHouse/clickhouse-connect/issues/1303).
 - The sync client now raises client-side serialization errors from `insert`, `insert_df` and `data_insert` when `wait_for_async_insert=0` and insert compression is off. Before, the call returned success and stored no rows.
 - SQLAlchemy reflection returns an empty column list for a parameterized view when ClickHouse cannot infer columns without arguments. Previously, the server error could also abort Alembic autogenerate.

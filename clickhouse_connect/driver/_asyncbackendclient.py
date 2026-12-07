@@ -28,7 +28,7 @@ from clickhouse_connect.driver.exceptions import DataError, Error, NotSupportedE
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.options import check_arrow, check_numpy, check_pandas, check_polars
-from clickhouse_connect.driver.query import QueryContext, QueryResult, TzMode, TzSource, arrow_buffer
+from clickhouse_connect.driver.query import ArrowStreamTail, QueryContext, QueryResult, TzMode, TzSource, arrow_buffer, arrow_stream_batches
 from clickhouse_connect.driver.streaming import (
     QueuedStreamSource,
     ReadAheadSource,
@@ -621,9 +621,9 @@ class AsyncBackendClient(Client):
         streaming_source = await self._open_arrow_stream(final_query, bind_params, external_data, runtime, transport_settings)
 
         def parse_arrow_stream():
-            file_adapter = StreamingFileAdapter(streaming_source)
-            reader = options.arrow.ipc.open_stream(file_adapter)
-            table = reader.read_all()
+            tracked = ArrowStreamTail(StreamingFileAdapter(streaming_source))
+            table = options.arrow.ipc.open_stream(tracked).read_all()
+            tracked.check_end()
             return _apply_arrow_tz_policy(table, self.tz_mode)
 
         try:
@@ -665,9 +665,7 @@ class AsyncBackendClient(Client):
         queued = QueuedStreamSource(streaming_source)
 
         def batches():
-            file_adapter = StreamingFileAdapter(streaming_source)
-            reader = options.arrow.ipc.open_stream(file_adapter)
-            for batch in reader:
+            for batch in arrow_stream_batches(StreamingFileAdapter(streaming_source)):
                 yield converter(batch)
 
         queued.pump(batches)
