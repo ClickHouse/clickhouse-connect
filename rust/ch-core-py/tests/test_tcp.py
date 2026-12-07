@@ -404,7 +404,7 @@ def test_terminal_exception_at_eof(stage, trailing):
 
 
 @pytest.mark.parametrize("command", ["query", "insert"])
-def test_parameter_order_and_quoting(command):
+def test_settings_and_parameters_wire_order(command):
     insert = command == "insert"
     if insert:
         connection = _ready("ch-core-insert-fixture", "", **_INSERT_IDENTITY)
@@ -416,30 +416,47 @@ def test_parameter_order_and_quoting(command):
         sql, query_id = _TOTALS_SQL, "ch-core-fixture-totals"
         name = "tcp_query_totals_client_rev54460.packet"
         settings = _QUERY_SETTINGS
-    settings = settings + [("send_profile_events", "0")]
+    settings = settings + [
+        ("send_profile_events", "0"),
+        ("max_threads", "13", "optional"),
+        ("SQL_note", "it's", "custom"),
+        ("offset", "0", "important"),
+    ]
     assert getattr(connection, command)(sql, query_id, settings, [("value", "it's"), ("other", "79")]) is None
     expected = _normalize_request_address_and_time(_capture(name), insert=insert)
     last_setting = b"\x0fsend_logs_level\x01\x05debug" if insert else b"\x0blog_queries\x01\x011"
     assert expected.count(last_setting) == 1
-    expected = expected.replace(last_setting, last_setting + b"\x13send_profile_events\x01\x010")
+    expected = expected.replace(
+        last_setting,
+        last_setting + b"\x13send_profile_events\x01\x010\x0bmax_threads\x00\x0213\x08SQL_note\x02\x07'it\\'s'\x06offset\x01\x010",
+    )
     suffix = b"\x00\x02\x00\x01\x00\x02\xff\xff\xff\xff\x00\x00\x00"
     assert expected.endswith(suffix)
     parameters = b"\x05value\x02\x07'it\\'s'\x05other\x02\x04'79'"
     assert connection.take_output() == expected[: -len(suffix)] + parameters + suffix
 
 
-@pytest.mark.parametrize("argument", ["settings", "parameters"])
 @pytest.mark.parametrize(
-    "bad_input,error",
+    "argument,bad_input,error",
     [
-        ({"value": "13"}, TypeError),
-        ((("value", "13"),), TypeError),
-        ([("value",)], ValueError),
-        ([(13, "value")], TypeError),
-        ([("value", 13)], TypeError),
+        (argument, bad_input, error)
+        for argument in ("settings", "parameters")
+        for bad_input, error in [
+            ({"value": "13"}, TypeError),
+            ((("value", "13"),), TypeError),
+            ([("value",)], ValueError),
+            ([(13, "value")], TypeError),
+            ([("value", 13)], TypeError),
+        ]
+    ]
+    + [
+        ("settings", [("value", "13", "unknown")], ValueError),
+        ("settings", [("value", "13", 1)], TypeError),
+        ("settings", [("a", "b", "optional", "x")], ValueError),
+        ("parameters", [("value", "13", "optional")], ValueError),
     ],
 )
-def test_query_input_requires_string_pairs(argument, bad_input, error):
+def test_query_input_rejects_invalid_entries(argument, bad_input, error):
     connection = _ready()
     with pytest.raises(error):
         connection.query("SELECT 1", **{argument: bad_input})

@@ -252,14 +252,45 @@ def test_tcp_session_and_errors(tcp_factory, test_db):
         tcp.query("SELECT tcp_missing_column")
     assert error.value.code == 47
     assert tcp.command("SELECT getSetting('max_block_size')") == 123
-    with pytest.raises(DatabaseError) as error:
-        tcp.query("SELECT tcp_missing_column", settings={"max_threads": 3})
-    assert error.value.code == 47
-    assert tcp.command("SELECT getSetting('max_block_size')") != 123
+    for sql, settings, code in [
+        ("SELECT tcp_missing_column", {"max_threads": 3}, 47),
+        ("SELECT 13", {"tcp_unknown_setting": "13"}, 115),
+        ("SELECT 13", {"max_threads": "invalid"}, 27),
+    ]:
+        tcp.command("SET max_block_size = 123")
+        with pytest.raises(DatabaseError) as error:
+            tcp.query(sql, settings=settings)
+        assert error.value.code == code
+        assert tcp.command("SELECT getSetting('max_block_size')") != 123
     for close in (tcp.close, tcp.close_connections):
         close()
         assert tcp.ping()
         assert tcp.command("SELECT currentDatabase()") == test_db
+
+
+@pytest.mark.local_only
+def test_tcp_per_call_custom_setting(tcp_factory, test_client):
+    tcp = tcp_factory()
+    sql = "SELECT getSetting('SQL_tcp_per_call')"
+    settings = {"SQL_tcp_per_call": "it's a string"}
+    tcp.command("SET max_block_size = 123")
+    assert tcp.query(sql, settings=settings).first_row == test_client.query(sql, settings=settings).first_row == ("it's a string",)
+    assert tcp.command("SELECT getSetting('max_block_size')") == 123
+
+
+@pytest.mark.local_only
+def test_tcp_per_call_overrides_profile_custom_setting(tcp_factory, test_client):
+    user = f"tcp_setting_{uuid4().hex}"
+    test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS SQL_tcp_per_call = 'profile'")
+    try:
+        tcp = tcp_factory(username=user, password="", database=None, settings={"SQL_tcp_per_call": "client"})
+        assert "SQL_tcp_per_call" in tcp.server_settings
+        sql = "SELECT getSetting('SQL_tcp_per_call')"
+        assert tcp.command(sql) == "client"
+        assert tcp.command(sql, settings={"SQL_tcp_per_call": "call"}) == "call"
+        assert tcp.command(sql) == "client"
+    finally:
+        test_client.command(f"DROP USER {user}")
 
 
 @pytest.mark.parametrize("client_database", [None, "system"])

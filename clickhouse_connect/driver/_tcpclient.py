@@ -20,7 +20,6 @@ Command values use client-side TSV rendering. Dynamic and Time values can
 have different spelling. DateTime64 fractions always print six digits, so
 DateTime64(3) prints .120000. Rendering ignores output_format_* settings.
 Command rejects FORMAT and INTO OUTFILE clauses and drops totals and extremes rows.
-Per-call custom settings fail. Set them on the client or in a SETTINGS clause.
 Raw, Arrow and file inserts, and external data are unsupported.
 """
 
@@ -32,6 +31,7 @@ from collections.abc import Generator, Sequence
 from typing import TYPE_CHECKING, Any
 
 from clickhouse_connect import common
+from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver._backend.tcp_sync import TcpSyncBackend
 from clickhouse_connect.driver._backend.tcpcommon import TCP_TRANSPORT_SETTINGS, _unsupported, negotiate_tcp_compression
 from clickhouse_connect.driver._backendclient import SyncBackendClient
@@ -59,6 +59,7 @@ _NETWORK_COMPRESSION_METHOD = "network_compression_method"
 class TcpClient(SyncBackendClient):
     _backend: TcpSyncBackend
     _probe_http_protocol = False
+    _include_setting_types = True
     _reserved_setting_prefixes = _HTTP_RESERVED_SETTING_PREFIXES
     valid_transport_settings = set(TCP_TRANSPORT_SETTINGS)
 
@@ -140,6 +141,10 @@ class TcpClient(SyncBackendClient):
         except BaseException:
             self._backend.close()
             raise
+
+    def _apply_init_result(self, result: InitializationResult) -> None:
+        self._backend._builtin_settings = result.builtin_settings
+        super()._apply_init_result(result)
 
     def _query_with_context(self, context: QueryContext) -> QueryResult:
         result = super()._query_with_context(context)
