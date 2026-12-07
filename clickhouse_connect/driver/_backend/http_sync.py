@@ -325,7 +325,7 @@ class HttpSyncBackend:
         auth_retried = False
         final_params = dict_copy(self.params)
         if server_wait:
-            final_params["wait_end_of_query"] = "1"
+            final_params.setdefault("wait_end_of_query", "1")
         # We can't actually read the progress headers, but we enable them so ClickHouse sends something
         # to keep the connection alive when waiting for long-running queries and (2) to get summary information
         # if not streaming

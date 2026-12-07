@@ -720,6 +720,23 @@ def test_sync_http_progress_defaults_stay_local_to_the_request():
     assert backend.params == {"send_progress_in_http_headers": "0"}
 
 
+def test_sync_http_transport_defaults_yield_to_client_settings():
+    backend = make_sync_backend()
+    backend.send_progress = True
+    backend.progress_interval = "120000"
+    backend.http.request.return_value = SimpleNamespace(status=200, headers={"Content-Length": "0"})
+
+    backend.request(b"SELECT 1", {})
+    backend.params = {"wait_end_of_query": "0"}
+    backend.request(b"SELECT 1", {})
+
+    sent_params = [parse_qs(urlsplit(request.args[1]).query) for request in backend.http.request.call_args_list]
+    assert sent_params == [
+        {"wait_end_of_query": ["1"], "send_progress_in_http_headers": ["1"], "http_headers_progress_interval_ms": ["120000"]},
+        {"wait_end_of_query": ["0"], "send_progress_in_http_headers": ["1"], "http_headers_progress_interval_ms": ["120000"]},
+    ]
+
+
 class TestSyncRequestTargetPath:
     """The sync request-target must normalize a valid but empty path to "/".
 
