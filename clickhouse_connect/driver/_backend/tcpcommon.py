@@ -37,7 +37,7 @@ from clickhouse_connect.driver.binding import (
     format_str,
 )
 from clickhouse_connect.driver.bytesource import ByteArraySource
-from clickhouse_connect.driver.common import ShowClickHouseErrors
+from clickhouse_connect.driver.common import ShowClickHouseErrors, coerce_bool
 from clickhouse_connect.driver.exceptions import (
     DatabaseError,
     DataError,
@@ -408,7 +408,18 @@ def engine_factory() -> Callable[..., Any]:
     return core.TcpConnection
 
 
-def client_hello(client_name: str | None, username: str, password: str, quota_key: str) -> dict[str, str | int]:
+def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, bool]:
+    """Resolve the compress option to (compression enabled, request ZSTD responses)."""
+    if coerce_bool(compress) or compress == "lz4":
+        return True, False
+    if compress == "zstd":
+        return True, True
+    if not compress or compress in ("False", "false", "0"):
+        return False, False
+    raise ProgrammingError(f"Unsupported TCP compression method {compress!r}. Supported methods: lz4, zstd")
+
+
+def client_hello(client_name: str | None, username: str, password: str, quota_key: str, *, compression: bool) -> dict[str, str | int]:
     major, minor, *_ = common.version().split(".")
     hello: dict[str, str | int] = {
         "client_name": common.build_client_name(client_name),
@@ -416,6 +427,7 @@ def client_hello(client_name: str | None, username: str, password: str, quota_ke
         "password": password,
         "database": "",
         "quota_key": quota_key,
+        "compression": compression,
         "client_version_major": int(major),
         "client_version_minor": int(minor),
         "client_hostname": socket.gethostname(),

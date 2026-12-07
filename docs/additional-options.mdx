@@ -47,7 +47,7 @@ The following global settings are currently defined:
 
 ## Compression {#compression}
 
-ClickHouse Connect supports lz4, zstd, brotli, gzip, and deflate response compression. Native inserts support lz4, zstd, brotli, and gzip. Compression trades CPU time for reduced network transfer.
+Over HTTP, ClickHouse Connect supports lz4, zstd, brotli, gzip, and deflate responses. Native-format inserts over HTTP support lz4, zstd, brotli, and gzip. Compression trades CPU time for reduced network transfer. For the native TCP interface, see [TCP compression](/integrations/language-clients/python/driver-api#tcp-supported-methods-and-options).
 
 To receive compressed data, the ClickHouse server `enable_http_compression` must be set to 1, or the user must have permission to change the setting on a "per query" basis.
 

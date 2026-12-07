@@ -40,7 +40,7 @@ The standard ClickHouse Connect clients use the HTTP interface. This supports HT
 | aiohttp | 3.9 or later |
 | Platforms | Linux, macOS, and Windows on the wheel architectures published for each Python version |
 
-The package includes compiled wheels where available and falls back to a pure Python implementation when the Cython extensions cannot be built. PyArrow is supported on Python 3.10 through 3.15. Python 3.14 requires PyArrow 22 or later, and Python 3.15 requires PyArrow 26 or later. On Python 3.14 and later, `lz4` is an optional extra and the default compression uses the standard library zstd module. `lz4` does not publish CPython 3.15 or Python 3.14+ free-threaded wheels yet, so installing the `lz4` extra on those versions builds it from source and requires a C compiler.
+The package includes compiled wheels where available and falls back to a pure Python implementation when the Cython extensions cannot be built. PyArrow is supported on Python 3.10 through 3.15. Python 3.14 requires PyArrow 22 or later, and Python 3.15 requires PyArrow 26 or later. On Python 3.14 and later, `lz4` is an optional extra for HTTP, which uses the standard library zstd module by default. `lz4` does not publish CPython 3.15 or Python 3.14+ free-threaded wheels yet, so installing the `lz4` extra on those versions builds it from source and requires a C compiler.
 
 ## Installation {#installation}
 
@@ -204,4 +204,4 @@ with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
     # Output: [(0,), (1,), (2,)]
 ```
 
-Only the synchronous client supports TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression, raw and Arrow methods, `insert_file`, and external data are not available yet. Defaults and some behaviors may still change while the interface is experimental. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.
+Only the synchronous client supports TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression is on by default. Raw and Arrow methods, `insert_file`, and external data are not available yet. Defaults and some behaviors may still change while the interface is experimental. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.

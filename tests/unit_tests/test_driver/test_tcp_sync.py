@@ -106,6 +106,7 @@ def scripted(monkeypatch, server_hello):
         send_receive_timeout=2,
         client_name="scripted-peer",
         quota_key="quota_79",
+        compression=False,
     )
     sockets = deque()
     peer_tasks = []
@@ -190,6 +191,7 @@ def scripted_tls(server_hello):
             send_receive_timeout=3,
             client_name="scripted-tls-peer",
             quota_key="",
+            compression=False,
             ssl_context=client,
             server_host_name="server1.clickhouse.test",
         )
