@@ -322,6 +322,29 @@ class TestHttpClientInsert:
         assert isinstance(client.data_insert(context), QuerySummary)
         assert context.insert_exception is None
 
+    def test_invalid_settings_do_not_start_producer(self):
+        builds = []
+
+        class CountingTransform:
+            threaded_insert = True
+
+            @staticmethod
+            def build_insert(context, error_handler=None):
+                builds.append(1)
+                yield b"body"
+
+        client = object.__new__(HttpClient)
+        client.database = None
+        client.write_compression = None
+        client._transform = CountingTransform()
+        client._validate_settings = Mock(side_effect=ProgrammingError("Setting is readonly"))
+        client._backend = Mock()
+
+        with pytest.raises(ProgrammingError):
+            client.data_insert(_MockInsertContext({}))
+        assert not builds
+        client._backend.execute_data_insert.assert_not_called()
+
     def test_rust_retry_closes_active_source_before_rewind(self):
         context = _MockInsertContext({})
         close_events = []

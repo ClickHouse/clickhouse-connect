@@ -78,6 +78,7 @@ class SyncBackendClient(Client):
             return QuerySummary()
 
         context.insert_exception = None
+        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         if context.compression is None:
             context.compression = self.write_compression
         threaded = self._transform.threaded_insert
@@ -108,7 +109,6 @@ class SyncBackendClient(Client):
                 return active_source.gen
             return self._transform.build_insert(context)
 
-        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         try:
             summary = self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen)
         finally:
