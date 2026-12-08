@@ -223,7 +223,7 @@ Use an async TCP client's I/O methods and `set_client_setting` on the event loop
 
 `await client.close_connections()` closes an idle connection. If an operation is active, the call returns and the connection closes when the operation finishes or you close its stream. `await client.close()` interrupts the active operation and closes the client. Later queries, commands, and inserts raise `ProgrammingError`, and `ping` returns `False`.
 
-The async client reads and writes Native blocks on the event loop. Very large blocks can delay other tasks on that loop.
+The async TCP client reads and writes the socket and compresses and decompresses blocks on the event loop. Very large blocks can delay other tasks on that loop. It decodes query results and serializes insert blocks in worker threads.
 
 #### Sessions and reconnects {#tcp-sessions-and-reconnects}
 
@@ -236,8 +236,8 @@ A TCP connection is a server session. `SET` statements and temporary tables pers
 - When the connection was closed, the next call opens a new one. This happens after an insert failure that closes the connection, a server restart, a network error, an idle timeout on the server, a read, write, or ping timeout, a stream closed before the full response arrives, or a change to the `quota_key` client setting. The client logs a warning when it finds that the server closed the connection. A new connection loses `SET` state and temporary tables. Client settings are sent again. Without a client `database`, the last successful `USE` is run again, so the database is kept. If that `USE` fails, the call raises the error and later calls use the client `database`.
 - `close()` forgets the database from `USE`. `close_connections()` keeps it.
 - `USE {db:Identifier}` works with per-call parameters only.
-- Behind a load balancer, a reconnect can reach a different server. Temporary tables and other session state from the earlier server are not there.
-- Switching databases uses `USE`, which needs the `SHOW DATABASES` privilege on the target, also when the client switches back to the user's default database.
+- Behind a load balancer, such as on ClickHouse Cloud, a reconnect can reach a different replica, so session state from the earlier server is not there.
+- Switching databases uses `USE`, including when a new connection selects the client `database` or switches back to the user's default database. Without the `SHOW DATABASES` privilege on the target, `USE` fails with error code 497. With a client `database`, client creation fails. Any grant on the target database includes this privilege. HTTP does not need it.
 
 Read-only queries, including those sent through `command`, retry up to `query_retries` times after a connection failure that happens before the server responds. Timeouts and writes are not retried.
 
@@ -246,6 +246,8 @@ Read-only queries, including those sent through `command`, retry up to `query_re
 - An insert takes one more round trip than on HTTP, because the client waits for the table schema from the server before it sends data. On a high-latency link this adds that latency to each insert.
 - Server errors have a numeric `code` and message. The symbolic error name is not available.
 - `command` renders results in the client, so some values are spelled differently from HTTP. `Dynamic` and `Time` values can differ, `DateTime64` fractions always have six digits, and `output_format_*` settings are ignored. Totals and extremes rows are dropped.
+- When a `SELECT` returns no rows, TCP `query` still returns `column_names` and `column_types`. HTTP `query` can return no column metadata for an empty result. It keeps the metadata when it recognizes a trailing `LIMIT 0`. On both interfaces, `query_df` returns a DataFrame with no columns for an empty result.
+- TCP `query` ignores a `FORMAT` clause such as `FORMAT JSON` and returns rows in a `QueryResult`. `FORMAT Null` returns no rows. HTTP `query` raises a syntax error for a `FORMAT` clause.
 - On servers before 26.7, a query parameter whose name is also a setting name, such as `limit`, fails. Rename the parameter or use HTTP.
 - A `SET session_timezone` statement does not change how the client reads timezone-less `DateTime` values.
 - The `run_query_in_background` client setting is not supported.
