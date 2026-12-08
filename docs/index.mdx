@@ -15,7 +15,7 @@ import ConnectionDetails from '/snippets/_gather_your_details_http.mdx';
 
 ClickHouse Connect is a core database driver providing interoperability with a wide range of Python applications.
 
-- The main interfaces are the synchronous `Client` and native aiohttp-based `AsyncClient` in `clickhouse_connect.driver`. The driver package also provides query and insert contexts, streaming helpers, DB-API support, and lower-level HTTP methods.
+- The main interfaces are the synchronous `Client` and the async clients in `clickhouse_connect.driver`: the aiohttp-based `AsyncClient` for HTTP and an async client for native TCP. The driver package also provides query and insert contexts, streaming helpers, DB-API support, and lower-level HTTP methods.
 - The `clickhouse_connect.datatypes` package serializes and deserializes ClickHouse types using the ClickHouse Native binary columnar format.
 - The optional Cython extensions in `clickhouse_connect.driverc` accelerate common serialization, conversion, and buffering paths. A pure Python path remains available on platforms where the extensions cannot be built. An experimental opt-in [Rust codec](/integrations/language-clients/python/rust-codec) can replace Native format processing entirely.
 - The package ships PEP 561 type information, so downstream type checkers consume annotations for the public driver, DB-API, and SQLAlchemy surfaces.

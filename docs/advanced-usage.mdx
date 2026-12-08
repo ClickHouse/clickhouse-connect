@@ -94,7 +94,7 @@ Additionally, in an application that has two or more queries and/or inserts "in 
 
 ## AsyncClient {#asyncclient}
 
-ClickHouse Connect provides a native aiohttp-based client for asyncio applications. Install the optional dependency before using it:
+ClickHouse Connect provides an async client for asyncio applications. This section covers the default HTTP client, which uses aiohttp. Install the optional dependency before using it:
 
 ```bash
 pip install "clickhouse-connect[async]"
@@ -119,11 +119,11 @@ async def main():
 asyncio.run(main())
 ```
 
-The async client follows the same query, insert, raw, Arrow, and streaming contract as the synchronous client. It uses aiohttp for network I/O. CPU-bound Native-format parsing may run in an executor so that it doesn't block the event loop.
+The async HTTP client follows the same query, insert, raw, Arrow, and streaming contract as the synchronous HTTP client. It uses aiohttp for network I/O. CPU-bound Native-format parsing may run in an executor so that it doesn't block the event loop.
 
 `insert_arrow` and `insert_df_arrow` run DataFrame conversion and Arrow encoding in a dedicated worker for each client, separate from streaming query readers. Each client runs one preparation operation at a time to limit temporary memory use. Close the client with `async with` or `await client.close()` when finished. PyArrow operations that hold Python's global interpreter lock can still pause other coroutines.
 
-An async client owns an aiohttp session created in one event loop. Before moving the client to another event loop, close it in the owning loop, then call `await client._initialize()` in the new loop before making requests. If the owning loop has already closed, call `await client.close()` followed by `await client._initialize()` in the current loop. aiohttp may still report an unclosed transport when cleanup begins only after the owning loop has closed, so close before transfer when possible.
+An async HTTP client owns an aiohttp session created in one event loop. Before moving the client to another event loop, close it in the owning loop, then call `await client._initialize()` in the new loop before making requests. If the owning loop has already closed, call `await client.close()` followed by `await client._initialize()` in the current loop. aiohttp may still report an unclosed transport when cleanup begins only after the owning loop has closed, so close before transfer when possible.
 
 Async streaming methods are awaited before entering the returned context:
 
@@ -135,7 +135,9 @@ async with await client.query_rows_stream(
         process(row)
 ```
 
-Unlike the synchronous factory, `get_async_client` disables automatic session IDs by default so concurrent coroutines can share a client. Pass an explicit `session_id` or `autogenerate_session_id=True` only when you need session state and will avoid concurrent queries in that session.
+Unlike the synchronous factory, `get_async_client` disables automatic HTTP session IDs by default so concurrent coroutines can share a client. Pass an explicit `session_id` or `autogenerate_session_id=True` only when you need session state and will avoid concurrent queries in that session.
+
+`get_async_client(interface="tcp")` returns an async native TCP client. It needs only the `tcp` extra, not aiohttp. It has the same limits and event loop rules as the [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface).
 
 ## Managing ClickHouse session IDs {#managing-clickhouse-session-ids}
 

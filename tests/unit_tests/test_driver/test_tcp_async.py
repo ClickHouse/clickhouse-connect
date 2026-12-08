@@ -12,7 +12,7 @@ import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver._backend.models import QueryRuntime
-from clickhouse_connect.driver.asyncqueue import AsyncSyncQueue
+from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue
 from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError, ProgrammingError, StreamFailureError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
@@ -162,9 +162,32 @@ async def test_reader_stream_end(setup, failure):
 @pytest.mark.asyncio
 async def test_idle_bytes_retire_connection(setup):
     case = setup()
-    await case.feed(idle=True)
-    assert case.connection.dead and case.writer.aborted
-    await case.backend.close()
+    try:
+        await case.feed(idle=True)
+        assert case.connection.dead
+        case.reader.feed_eof()
+        await asyncio.wait_for(case.connection.reader_task, 10)
+        assert case.writer.aborted
+    finally:
+        await case.backend.close()
+
+
+@pytest.mark.asyncio
+async def test_split_idle_exception_is_delivered_before_redial(setup, monkeypatch):
+    case = setup()
+
+    async def redial(_timeout):
+        raise OperationalError("Unexpected redial")
+
+    monkeypatch.setattr(case.backend, "_dial", redial)
+    try:
+        await case.feed(idle=True)
+        await case.feed([("Exception", (47, "DB::Exception", "idle exception"))], idle=True)
+        with pytest.raises(DatabaseError, match="idle exception") as error:
+            await case.query()
+        assert error.value.code == 47
+    finally:
+        await case.backend.close()
 
 
 @pytest.mark.asyncio
@@ -512,7 +535,7 @@ async def test_insert_tls_eof_reads_server_outcome(setup, monkeypatch, final):
 
 
 @pytest.mark.asyncio
-async def test_upload_yields_between_writes_and_suspends_read_deadline(setup):
+async def test_upload_yields_between_writes_and_suspends_read_deadline(setup, monkeypatch):
     case = setup(timeout=30)
     context = InsertContext("test", ["n"], [get_from_name("UInt8")], data=[(13,)])
     ticks = 0
@@ -522,6 +545,17 @@ async def test_upload_yields_between_writes_and_suspends_read_deadline(setup):
     finished = asyncio.Event()
     case.connection.engine.insert_data = lambda _: writes.append(ticks)
     case.connection.engine.finish_insert = finished.set
+    queue_write = case.module.queue_insert_write
+    pending_packet = True
+
+    def queue_after_pending_packet(*args):
+        nonlocal pending_packet
+        if pending_packet:
+            pending_packet = False
+            return False
+        return queue_write(*args)
+
+    monkeypatch.setattr(case.module, "queue_insert_write", queue_after_pending_packet)
 
     async def counter():
         nonlocal ticks
@@ -530,16 +564,18 @@ async def test_upload_yields_between_writes_and_suspends_read_deadline(setup):
             await asyncio.sleep(0)
 
     async def body():
+        yield b"block"
         producer_waiting.set()
         await release_producer.wait()
-        for _ in range(3):
+        for _ in range(2):
             yield b"block"
 
     heartbeat = asyncio.create_task(counter())
     insert = asyncio.create_task(case.backend.execute_data_insert(context, QueryRuntime(), body(), None))
     try:
-        await case.feed([("InsertSchema", (None, [("n", "UInt8")]))])
+        await case.feed([("InsertSchema", (None, [("n", "UInt8")])), ("Progress", None)])
         await asyncio.wait_for(producer_waiting.wait(), 10)
+        assert case.connection.response.timeout is None
         assert case.connection.read_timer is None
         release_producer.set()
         await asyncio.wait_for(finished.wait(), 10)
@@ -550,6 +586,39 @@ async def test_upload_yields_between_writes_and_suspends_read_deadline(setup):
         heartbeat.cancel()
         insert.cancel()
         await asyncio.gather(heartbeat, insert, return_exceptions=True)
+        await case.backend.close()
+
+
+@pytest.mark.asyncio
+async def test_insert_times_out_waiting_for_a_partial_packet(setup, monkeypatch):
+    case = setup(timeout=30)
+    context = InsertContext("test", ["n"], [get_from_name("UInt8")], data=[(13,)])
+    case.connection.engine.insert_data = lambda _: None
+    blocked = asyncio.Event()
+
+    def queue_write(*_args):
+        assert not blocked.is_set()
+        case.backend._io_timeout = 0.05
+        blocked.set()
+        return False
+
+    def retry():
+        pytest.fail("Unexpected insert retry")
+
+    async def body():
+        yield b"block"
+
+    monkeypatch.setattr(case.module, "queue_insert_write", queue_write)
+    runtime = QueryRuntime(retryable=True, retries=1)
+    insert = asyncio.create_task(case.backend.execute_data_insert(context, runtime, body(), retry))
+    try:
+        await case.feed([("InsertSchema", (None, [("n", "UInt8")]))])
+        await asyncio.wait_for(blocked.wait(), 10)
+        with pytest.raises(OperationalError, match="TCP read timed out: timed out") as error:
+            await asyncio.wait_for(insert, 2)
+        assert isinstance(error.value.__cause__, asyncio.TimeoutError)
+        assert case.writer.aborted
+    finally:
         await case.backend.close()
 
 
@@ -633,3 +702,27 @@ def test_force_close_on_closed_loop(setup):
     assert case.backend._connection is case.backend._active is None
     with pytest.raises(OperationalError, match="connection was closed"):
         list(source.gen)
+
+
+def test_closed_loop_releases_stale_stream_on_reuse(setup):
+    async def open_stream():
+        case = setup()
+        query = asyncio.create_task(case.query(streaming=True))
+        await case.feed([("Data", _ROWS)])
+        return case, (await asyncio.wait_for(query, 10)).source
+
+    case, source = asyncio.run(open_stream())
+    blocks = case.backend._active.blocks
+
+    async def reuse():
+        try:
+            exchange = await case.backend._acquire()
+            assert case.backend._connection is None
+            with pytest.raises(OperationalError, match="connection was closed"):
+                next(source.gen)
+            assert blocks.sync_q.get(block=False) is EOF_SENTINEL
+            case.backend._release(exchange)
+        finally:
+            await case.backend.close()
+
+    asyncio.run(reuse())

@@ -13,7 +13,7 @@ import pytest
 from numpy.testing import assert_array_equal
 from pandas.testing import assert_frame_equal
 
-from clickhouse_connect import get_client
+from clickhouse_connect import get_async_client, get_client
 from clickhouse_connect.datatypes.format import set_default_formats
 from clickhouse_connect.driver.common import coerce_bool
 from clickhouse_connect.driver.exceptions import (
@@ -864,6 +864,26 @@ def test_tcp_insert_reuses_context_across_transports(tcp_client_factory, tcp_ins
     assert context.compression == ("zstd" if tcp_first else "lz4")
     assert context.insert_exception is None
     assert call(tcp.query, f"SELECT id, label FROM {tcp_insert_table} ORDER BY id").result_rows == rows
+
+
+@pytest.mark.local_only
+def test_async_tcp_reconnects_on_a_new_loop(test_config, tcp_port):
+    options = make_client_config(test_config, interface="tcp", port=tcp_port)
+
+    async def command():
+        tcp = await get_async_client(**options)
+        assert await tcp.command("SELECT 13") == 13
+        return tcp
+
+    tcp = asyncio.run(command())
+
+    async def query():
+        try:
+            assert (await tcp.query("SELECT 79")).result_rows == [(79,)]
+        finally:
+            await tcp.close()
+
+    asyncio.run(query())
 
 
 @pytest.mark.local_only

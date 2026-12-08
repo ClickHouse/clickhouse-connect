@@ -182,6 +182,8 @@ async def main():
 asyncio.run(main())
 ```
 
+A `tcp://` DSN without `interface` returns the TCP client at runtime but is typed as `AsyncClient`. Pass `interface="tcp"` or `"tcps"` to get the TCP client type.
+
 The TCP interface needs `clickhouse-connect-core` 0.3.0 or later. Install it with `pip install "clickhouse-connect[tcp]"`. Both TCP clients work without `aiohttp`. Without a compatible core, client creation raises `ImportError`. TCP clients use the [Rust codec](/integrations/language-clients/python/rust-codec) unless you pass `native_codec="python"`. The `native_codec` common setting and environment variable do not change this default.
 
 <Note>

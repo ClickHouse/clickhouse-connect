@@ -75,8 +75,7 @@ _IDLE_PING_AFTER = 30
 _PING_TIMEOUT = 3.0
 _CLOSED = "The TCP connection was closed"
 _LOOP_ERROR = (
-    "This TCP client belongs to a different event loop. Close it on that loop, or call close() here if that loop has closed, "
-    "then create a new client."
+    "This TCP client belongs to a different event loop. Use it on that loop or call close_connections() on that loop before using it here."
 )
 _STREAM_OPEN = "A TCP query result is still open. Consume or close it before starting another operation."
 _TERMINAL = frozenset({"EndOfStream", "Pong", "ServerHello"})
@@ -235,7 +234,9 @@ class TcpAsyncBackend:
     def _check_loop(self) -> asyncio.AbstractEventLoop:
         loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not loop:
-            if self._active is not None or self._connection is not None:
+            if self._loop.is_closed():
+                self._release_closed_loop()
+            elif self._active is not None or self._connection is not None:
                 raise ProgrammingError(_LOOP_ERROR)
             self._changed = asyncio.Event()
         self._loop = loop
@@ -282,10 +283,13 @@ class TcpAsyncBackend:
             conn.writer.transport.abort()
 
     @staticmethod
-    def _stop_reader(conn: _Connection) -> None:
+    def _clear_read_timeout(conn: _Connection) -> None:
         if conn.read_timer is not None:
             conn.read_timer.cancel()
             conn.read_timer = None
+
+    def _stop_reader(self, conn: _Connection) -> None:
+        self._clear_read_timeout(conn)
         if conn.reader_task is not None and conn.reader_task is not asyncio.current_task():
             conn.reader_task.cancel()
 
@@ -348,6 +352,8 @@ class TcpAsyncBackend:
                 if data:
                     if response is not None:
                         response.exchange.response_started = True
+                    else:
+                        conn.dead = True
                     events, error = conn.engine.feed(data)
                 else:
                     events, error = conn.engine.finish()
@@ -355,7 +361,9 @@ class TcpAsyncBackend:
                     for kind, payload in events:
                         if kind == "Exception":
                             conn.idle_error = server_error(payload, self.show_clickhouse_errors)
-                    break
+                    if events or error is not None or not data:
+                        break
+                    continue
                 if not data and not response.exchange.response_started and isinstance(error, EOFError):
                     raise _TransportError("The TCP connection closed before a response") from error
                 terminal = None
@@ -818,7 +826,13 @@ class TcpAsyncBackend:
             if response.error is not None:
                 raise response.error
             while not queue_insert_write(send, *args):
-                await response.next_event()
+                response.timeout = self._io_timeout
+                self._arm_read_timeout(conn)
+                try:
+                    await response.next_event()
+                finally:
+                    response.timeout = None
+                    self._clear_read_timeout(conn)
             if final:
                 response.timeout = self._io_timeout
                 self._arm_read_timeout(conn)
@@ -987,13 +1001,19 @@ class TcpAsyncBackend:
             self._closed = True
         elif not _run_on_loop(loop, self._force_close_on_loop):
             self._closed = True
-            exchange, self._active = self._active, None
-            self._connection = None
+            self._session_database = None
+            self._release_closed_loop()
             self._loop = None
-            if exchange is not None:
-                exchange.closed = True
-                if exchange.blocks is not None:
-                    exchange.blocks.shutdown()
+
+    def _release_closed_loop(self) -> None:
+        exchange, self._active = self._active, None
+        conn, self._connection = self._connection, None
+        if conn is not None:
+            conn.dead = True
+        if exchange is not None:
+            exchange.closed = True
+            if exchange.blocks is not None:
+                exchange.blocks.shutdown()
 
 
 if TYPE_CHECKING:

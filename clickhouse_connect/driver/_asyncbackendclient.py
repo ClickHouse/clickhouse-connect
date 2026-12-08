@@ -509,6 +509,7 @@ class AsyncBackendClient(Client):
         runtime = QueryRuntime(
             database=self.database if use_database else None,
             settings=self._validate_settings(settings or {}),
+            retries=self.query_retries,
             retryable=_request_is_read_only(data, {"query": bound_cmd}),
         )
         execution = await self._backend.execute_command(bound_cmd, bind_params, data, external_data, runtime, transport_settings)
