@@ -13,6 +13,7 @@ from clickhouse_connect.driver import _asyncbackendclient, create_async_client, 
 from clickhouse_connect.driver._backend import tcp_async, tcp_sync, tcpcommon
 from clickhouse_connect.driver._backend.models import ServerInfo
 from clickhouse_connect.driver._backend.orchestration import InitializationResult
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
 from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.buffer import ResponseBuffer
 from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
@@ -363,6 +364,22 @@ def test_tcp_compression_reaches_engine(options, enabled, tcp_compression_engine
     else:
         factory(interface="tcp", native_codec="python", **options)
         assert engine_args[0].get("compression") is enabled
+
+
+@pytest.mark.parametrize("timeout", [0, -0.5, float("nan")])
+def test_tcp_ping_rejects_nonpositive_timeout(timeout, tcp_compression_engine, monkeypatch):
+    def unexpected_connection(*_args):
+        pytest.fail("Ping tried to acquire a connection for an invalid timeout")
+
+    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_acquire", unexpected_connection)
+    monkeypatch.setattr(tcp_async.TcpAsyncBackend, "_acquire", unexpected_connection)
+    factory, _, _ = tcp_compression_engine
+    client = factory(interface="tcp", native_codec="python")
+    with pytest.raises(ProgrammingError, match="ping timeout must be greater than zero"):
+        if isinstance(client, TcpAsyncClient):
+            asyncio.run(client.ping(timeout))
+        else:
+            client.ping(timeout)
 
 
 @pytest.mark.parametrize(

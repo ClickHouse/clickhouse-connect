@@ -42,7 +42,7 @@ def _parse_geometry_column_members(column_type_name: str) -> tuple[str, ...]:
 
 def test_supports_multi_point_requires_async_call():
     client = AsyncClient.__new__(AsyncClient)
-    with pytest.raises(TypeError, match="call is required when checking MultiPoint support with AsyncClient"):
+    with pytest.raises(TypeError, match="call is required when checking MultiPoint support with an async client"):
         supports_multi_point(client)
 
 

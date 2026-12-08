@@ -8,8 +8,23 @@ import pytest
 
 from clickhouse_connect.datatypes.format import clear_default_format, set_default_formats, set_read_format
 from clickhouse_connect.driver import Client
-from clickhouse_connect.driver.exceptions import DatabaseError, DataError
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError, NotSupportedError
 from tests.integration_tests.conftest import nullable_tuple_settings
+
+_BARE_TUPLE_FIELD_XFAIL = pytest.mark.xfail(
+    strict=True,
+    raises=NotSupportedError,
+    reason="The 26.3 server sends bare Tuple field names rejected by ch-core-rs is_bare_identifier, fixed in ch-core-rs v0.3.2",
+)
+
+
+def test_tuple_keyword_field(param_client: Client, call, request):
+    if isinstance(param_client, (TcpClient, TcpAsyncClient)) and param_client.server_version.startswith("26.3."):
+        request.node.add_marker(_BARE_TUPLE_FIELD_XFAIL)
+    result = call(param_client.query, "SELECT CAST(tuple(13), 'Tuple(values UInt8)')")
+    assert result.result_rows == [({"values": 13},)]
 
 
 def test_low_card(param_client: Client, call, table_context: Callable):
@@ -169,9 +184,15 @@ def test_tuple_inserts(param_client: Client, call, table_context: Callable):
         ),
     ],
 )
-def test_nullable_tuple_queries(param_client: Client, call, test_config, tuple_type, values_sql, expected_values):
+def test_nullable_tuple_queries(param_client: Client, call, test_config, request, tuple_type, values_sql, expected_values):
     if test_config.cloud:
         pytest.skip("Cloud does not allow the experimental Nullable(Tuple(...)) setting")
+    if (
+        isinstance(param_client, (TcpClient, TcpAsyncClient))
+        and param_client.server_version.startswith("26.3.")
+        and tuple_type.startswith("Tuple(values ")
+    ):
+        request.node.add_marker(_BARE_TUPLE_FIELD_XFAIL)
     rows = call(
         param_client.query,
         "SELECT value, [value], tuple(value), [tuple(value)], toUInt8(79) AS sentinel "
@@ -292,9 +313,15 @@ def test_nullable_empty_tuple(param_client: Client, call, test_config):
         ("Tuple(Nullable(Tuple(UInt64)), UInt8)", [(None, 79), ((13,), 80)]),
     ],
 )
-def test_nullable_tuple_inserts(param_client: Client, call, test_config, column_type, values):
+def test_nullable_tuple_inserts(param_client: Client, call, test_config, request, column_type, values):
     if test_config.cloud:
         pytest.skip("Cloud does not allow the experimental Nullable(Tuple(...)) setting")
+    if (
+        isinstance(param_client, (TcpClient, TcpAsyncClient))
+        and param_client.server_version.startswith("26.3.")
+        and ", values " in column_type
+    ):
+        request.node.add_marker(_BARE_TUPLE_FIELD_XFAIL)
     settings = nullable_tuple_settings(param_client)
     top_level_null = column_type.startswith("Nullable")
 

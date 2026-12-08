@@ -732,8 +732,6 @@ class TcpSyncBackend:
             return self._settings.get(key)
 
     def ping(self, timeout: float | None = None) -> bool:
-        if timeout is not None and not timeout > 0:
-            return False
         try:
             exchange = self._acquire()
         except ProgrammingError:

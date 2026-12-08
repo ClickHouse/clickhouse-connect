@@ -542,7 +542,7 @@ def test_json_escaped_dots_roundtrip(param_client: Client, call, table_context: 
         pytest.skip("json_type_escape_dots_in_keys setting unavailable on this server version")
 
     # Sent per request. A session SET only reaches one Cloud replica.
-    param_client.set_client_setting("json_type_escape_dots_in_keys", 1)
+    call(param_client.set_client_setting, "json_type_escape_dots_in_keys", 1)
     with table_context("json_dots_escape", ["value JSON"], order_by="()"):
         payload = {"a.b": 123, "c": {"d.e": 456}}
         call(param_client.insert, "json_dots_escape", [[payload]])
@@ -556,7 +556,7 @@ def test_json_escaped_dots_roundtrip(param_client: Client, call, table_context: 
         assert returned["c"]["d.e"] == 456
 
     # with escaping disabled dots create nested structure
-    param_client.set_client_setting("json_type_escape_dots_in_keys", 0)
+    call(param_client.set_client_setting, "json_type_escape_dots_in_keys", 0)
     with table_context("json_dots_no_escape", ["value JSON"], order_by="()"):
         payload = {"a.b": 789}
         call(param_client.insert, "json_dots_no_escape", [[payload]])

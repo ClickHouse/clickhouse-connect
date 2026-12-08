@@ -1080,9 +1080,9 @@ class Client(ABC):
     def ping(self, timeout: float | None = None) -> bool:
         """
         Validate the connection. Network failures return False (see debug logs).
-        :param timeout: Positive timeout in seconds for each HTTP connection and read operation.
-          Defaults to 3 seconds when None. Ignored by the chDB client.
-        :raises ProgrammingError: If an HTTP timeout is zero or negative.
+        :param timeout: Positive timeout in seconds. Defaults to 3 seconds when None. The HTTP client applies it
+          to each connection and read operation. The chDB client ignores this parameter.
+        :raises ProgrammingError: If an HTTP or TCP timeout is not positive.
         :return: ClickHouse server is up and reachable
         """
 

@@ -11,6 +11,8 @@ import pytest
 
 from clickhouse_connect import common
 from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.binding import finalize_query
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import DatabaseError, DataError
@@ -699,7 +701,7 @@ def test_insert_query_id_is_not_shared_with_describe(
     insert_query_id = default_query_id if query_id_source == "client" else f"{table_name}_insert"
     insert_client = client_factory(autogenerate_query_id=autogenerate_query_id)
     if query_id_source != "insert":
-        insert_client.set_client_setting("query_id", default_query_id)
+        call(insert_client.set_client_setting, "query_id", default_query_id)
     settings = {"log_comment": table_name, "log_queries": 1}
     if query_id_source != "client":
         settings["query_id"] = insert_query_id
@@ -712,12 +714,13 @@ def test_insert_query_id_is_not_shared_with_describe(
         assert call(param_client.query, f"SELECT key FROM {table_name}").result_rows == [(79,)]
         for _ in range(50):
             call(param_client.command, "SYSTEM FLUSH LOGS")
+            # Older TCP servers reject bind names that match settings.
             rows = call(
                 param_client.query,
                 "SELECT query_kind, query_id FROM system.query_log "
-                "WHERE log_comment = {log_comment:String} AND type = 'QueryFinish' "
+                "WHERE log_comment = {test_log_comment:String} AND type = 'QueryFinish' "
                 "AND query_kind IN ('Describe', 'Insert') ORDER BY query_kind",
-                parameters={"log_comment": table_name},
+                parameters={"test_log_comment": table_name},
             ).result_rows
             if len(rows) == 2:
                 break
@@ -767,6 +770,8 @@ def test_insert_enum_names_with_backslash_escapes(
 
 @pytest.mark.parametrize("method", ["insert_arrow", pytest.param("insert", marks=pytest.mark.local_only)])
 def test_insert_quotes_qualified_table(param_client: Client, call, table_context, test_db, method):
+    if method == "insert_arrow" and isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        pytest.skip("Arrow inserts are unavailable over TCP")
     if method == "insert_arrow":
         pa = pytest.importorskip("pyarrow")
         arrow_table = pa.table({"id": pa.array([13], type=pa.uint64())})
@@ -812,6 +817,8 @@ def test_insert_quotes_qualified_table(param_client: Client, call, table_context
     ],
 )
 def test_insert_table_function_target(param_client: Client, call, table_context, test_db, test_config, method, target_kind):
+    if method == "insert_arrow" and isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        pytest.skip("Arrow inserts are unavailable over TCP")
     if method == "insert_arrow":
         pa = pytest.importorskip("pyarrow")
         arrow_table = pa.table({"id": pa.array([13], type=pa.uint64())})

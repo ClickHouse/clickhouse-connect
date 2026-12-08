@@ -1,9 +1,21 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 from tests.integration_tests import conftest
+
+
+@pytest.mark.parametrize("client_mode", ["sync", "async"])
+def test_client_factory_rejects_unknown_interface(client_mode, monkeypatch):
+    monkeypatch.setenv("CLICKHOUSE_CONNECT_TEST_INTERFACE", "http")
+    monkeypatch.setattr(conftest.common, "set_setting", Mock())
+    monkeypatch.setattr(conftest, "create_client", Mock())
+    test_config = next(conftest.test_config_fixture.__wrapped__())
+    with_factory = conftest.client_factory.__wrapped__(client_mode, test_config, Mock())
+    factory = next(with_factory)
+    with pytest.raises(ValueError, match="Unsupported test interface: unknown"):
+        factory(interface="unknown")
 
 
 @pytest.mark.parametrize("age_ms,drop", [(6 * 60 * 60 * 1000 - 1, False), (6 * 60 * 60 * 1000, False), (6 * 60 * 60 * 1000 + 1, True)])
@@ -76,11 +88,13 @@ def test_only_first_worker_sweeps_stale_functions(monkeypatch, worker, sweep):
     sweep_functions = Mock()
     monkeypatch.setattr(conftest, "drop_stale_test_databases", sweep_databases)
     monkeypatch.setattr(conftest, "drop_stale_test_functions", sweep_functions)
-    client = Mock()
-    client.query.return_value = SimpleNamespace(result_rows=[("user_database",)])
-    config = SimpleNamespace(docker=False, test_database="user_database")
-    fixture = conftest.test_client_fixture.__wrapped__(config, lambda: client)
+    client = MagicMock()
+    client.query.return_value = SimpleNamespace(first_row=(1,))
+    create_client = Mock(return_value=client)
+    config = SimpleNamespace(docker=False, cloud=False, test_database="user_database")
+    fixture = conftest.test_client_fixture.__wrapped__(config, create_client)
     assert next(fixture) is client
+    create_client.assert_called_once_with(database=None)
     fixture.close()
     assert sweep_databases.call_count == int(sweep)
     assert sweep_functions.call_count == int(sweep)
