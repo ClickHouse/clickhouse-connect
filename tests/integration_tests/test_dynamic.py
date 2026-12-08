@@ -665,6 +665,19 @@ def test_typed_variant_name_normalization(param_client: Client, call, table_cont
         assert result[0][1] == Decimal("1.50")
 
 
+@pytest.mark.local_only
+def test_insert_described_variant_named_tuple(param_client, call, table_context):
+    table = "test_insert_described_variant_named_tuple"
+    named_type = "Map(String, Tuple(a UInt8))"
+    unnamed_type = "Map(String, Tuple(UInt8))"
+    variant_type = f"Variant({named_type}, {unnamed_type})"
+    with table_context(table, ["key UInt8", f"v {variant_type}"], settings={"allow_suspicious_variant_types": 1}):
+        rows = [(13, typed_variant({"key": {"a": 13}}, named_type)), (79, typed_variant({"key": (79,)}, unnamed_type))]
+        call(param_client.insert, table, rows)
+        result = call(param_client.query, f"SELECT key, v, variantType(v) FROM {table} ORDER BY key")
+        assert result.result_rows == [(key, tagged.value, tagged.type_name) for key, tagged in rows]
+
+
 @pytest.mark.parametrize(
     "variant_type, rows",
     [
