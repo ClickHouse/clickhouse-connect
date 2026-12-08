@@ -95,6 +95,7 @@ where
 pub(super) unsafe fn fill_dynamic<'py, S>(
     py: Python<'py>,
     col: &DynamicColumn,
+    ctx: &ColumnCtx<'py>,
     rows: usize,
     sink: &mut S,
 ) -> PyResult<()>
@@ -150,11 +151,13 @@ where
         let positions = &destinations[starts[child_index]..starts[child_index + 1]];
         match child {
             DynamicChild::Typed { ch_type, values } => {
-                // Dynamic cells are type-erased at the driver boundary. As for
-                // Variant alternatives, finalize temporal leaves here instead
-                // of exposing raw ticks to a walker that cannot see the child
-                // type.
-                let child_ctx = prepare_column_ctx(py, ch_type, false)?;
+                // The plain path finalizes temporal leaves before erasing the child type.
+                let child_ctx = prepare_column_ctx_with_materializer(
+                    py,
+                    ch_type,
+                    false,
+                    ctx.materializer.as_ref(),
+                )?;
                 let mut scatter = |child_row: usize, item: *mut ffi::PyObject| {
                     sink(positions[child_row], item);
                 };
@@ -162,6 +165,28 @@ where
                 fill_column(py, values, &child_ctx, child.len(), &mut erased)?;
             }
             DynamicChild::Shared(values) => {
+                if values.is_empty() {
+                    continue;
+                }
+                if let Some(materializer) = &ctx.materializer {
+                    let blobs = PyList::new(
+                        py,
+                        (0..values.len())
+                            .map(|row| pyo3::types::PyBytes::new(py, values.value(row))),
+                    )?;
+                    let mut scatter = |row: usize, item| sink(positions[row], item);
+                    // Safety: each shared cell has a destination and scatter transfers ownership.
+                    materialize::apply_materializer(
+                        py,
+                        materializer,
+                        "Dynamic",
+                        blobs.as_any(),
+                        blobs.len(),
+                        "dynamic_shared",
+                        &mut scatter,
+                    )?;
+                    continue;
+                }
                 // Cells with the same descriptor share one prepared context
                 // per fill.
                 let mut ctx_cache: SharedCtxCache<'py> = Vec::new();

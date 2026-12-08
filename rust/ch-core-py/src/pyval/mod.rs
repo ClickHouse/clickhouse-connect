@@ -25,6 +25,7 @@ mod ctx;
 mod errors;
 mod fixed;
 mod json;
+mod materialize;
 mod ptr;
 mod qbit;
 mod scalar;
@@ -33,7 +34,8 @@ mod variant_dynamic;
 
 use containers::{fill_map, fill_tuple, point_list_owned_ptr, point_pair_slices};
 pub(crate) use ctx::{
-    prepare_column_ctx, resolve_default_timezone, ColumnCtx, DefaultTimezoneScope,
+    prepare_column_ctx, prepare_column_ctx_with_materializer, resolve_default_timezone, ColumnCtx,
+    DefaultTimezoneScope,
 };
 use ctx::{prepare_json_path, IpCtx, JsonPath, UuidCtx};
 use errors::*;
@@ -68,6 +70,18 @@ unsafe fn dict_new_presized(len: ffi::Py_ssize_t) -> *mut ffi::PyObject {
 /// keeps monomorphization finite while top-level fills stay static.
 type DynSink<'a> = &'a mut dyn FnMut(usize, *mut ffi::PyObject);
 
+fn is_materializer_leaf(col: &Column) -> bool {
+    !matches!(
+        col,
+        Column::Array(_)
+            | Column::Tuple(_)
+            | Column::Map(_)
+            | Column::Variant(_)
+            | Column::Dynamic(_)
+            | Column::Json(_)
+    )
+}
+
 /// Materialize `rows` cells of `col` into `sink`: bulk fixed-width and
 /// dictionary fills first, hoisted Tuple/Map fills next, per-cell fallback
 /// last with the validity branch hoisted.
@@ -81,6 +95,32 @@ type DynSink<'a> = &'a mut dyn FnMut(usize, *mut ffi::PyObject);
 /// every item alive until this call returns because Tuple fills write into
 /// containers after sinking them.
 pub(crate) unsafe fn fill_column<'py, S>(
+    py: Python<'py>,
+    col: &Column,
+    ctx: &ColumnCtx<'py>,
+    rows: usize,
+    sink: &mut S,
+) -> PyResult<()>
+where
+    S: FnMut(usize, *mut ffi::PyObject),
+{
+    if let Some(materializer) = &ctx.materializer {
+        if rows == 0 {
+            return Ok(());
+        }
+        match col {
+            Column::Array(array) => return materialize::fill_array(py, array, ctx, rows, sink),
+            Column::Tuple(tuple) => return materialize::fill_tuple(py, tuple, ctx, rows, sink),
+            _ if is_materializer_leaf(col) => {
+                return materialize::fill_leaf(py, col, ctx, rows, materializer, sink);
+            }
+            _ => {}
+        }
+    }
+    fill_column_values(py, col, ctx, rows, sink)
+}
+
+unsafe fn fill_column_values<'py, S>(
     py: Python<'py>,
     col: &Column,
     ctx: &ColumnCtx<'py>,
@@ -113,7 +153,7 @@ where
     match col {
         Column::Dictionary(dict) => fill_dictionary(py, dict, ctx, rows, sink),
         Column::Variant(c) => fill_variant(py, c, ctx, rows, sink),
-        Column::Dynamic(c) => fill_dynamic(py, c, rows, sink),
+        Column::Dynamic(c) => fill_dynamic(py, c, ctx, rows, sink),
         Column::Json(c) => fill_json(py, c, ctx, rows, sink),
         Column::Tuple(c) => fill_tuple(py, c, ctx, rows, sink),
         Column::Map(c) => fill_map(py, c, ctx, rows, sink),
@@ -146,7 +186,11 @@ where
 /// bulk fill machinery. The indexed slots accept Variant and Dynamic's
 /// child-major scatter while preserving logical row order for Map key/value
 /// runs. Error paths drop whatever was already produced.
-unsafe fn materialize_run<'py>(
+///
+/// # Safety
+///
+/// The Python token must be attached, and `ctx` and `rows` must match the column run.
+pub(crate) unsafe fn materialize_run<'py>(
     py: Python<'py>,
     col: &Column,
     ctx: &ColumnCtx<'py>,
@@ -167,8 +211,15 @@ unsafe fn materialize_run<'py>(
                     misordered.push(item);
                 }
             };
-            let mut erased: DynSink<'_> = &mut sink;
-            fill_column(py, col, ctx, rows, &mut erased)?;
+            match &ctx.materializer {
+                Some(materializer) if rows != 0 && is_materializer_leaf(col) => {
+                    materialize::fill_leaf(py, col, ctx, rows, materializer, &mut sink)?
+                }
+                _ => {
+                    let mut erased: DynSink<'_> = &mut sink;
+                    fill_column(py, col, ctx, rows, &mut erased)?;
+                }
+            }
         }
         if !misordered.is_empty() {
             return Err(PyValueError::new_err(

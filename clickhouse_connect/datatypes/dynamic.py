@@ -6,12 +6,31 @@ from urllib.parse import unquote
 
 from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs
 from clickhouse_connect.datatypes.binary_value import (
+    ARRAY,
+    CUSTOM,
     DATETIME64,
     DATETIME64_TZ,
     DATETIME_TZ,
+    DECIMAL32,
+    DECIMAL64,
+    DECIMAL128,
+    DECIMAL256,
+    DYNAMIC,
+    ENUM8,
+    ENUM16,
+    FIXED_STRING,
+    INTERVAL,
+    LOW_CARDINALITY,
+    MAP,
+    NAMED_TUPLE,
+    NULLABLE,
     SCALAR_TYPE_INDEXES,
     TIME64,
+    TUPLE,
     _decode_binary_value,
+)
+from clickhouse_connect.datatypes.binary_value import (
+    JSON as JSON_TYPE_INDEX,
 )
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.datatypes.string import String
@@ -407,8 +426,34 @@ _EXTENDED_PAYLOAD_SIZE = {
 # Type indexes routed through the recursive single-value decoder: supported
 # compounds plus the scalars the legacy path leaves as raw bytes.
 _BINARY_DECODER_DISCRIMINATORS = frozenset(
-    {0x1E, 0x1F, 0x20, 0x23, 0x26, 0x27, 0x2B, 0x30, DATETIME_TZ, DATETIME64, DATETIME64_TZ, TIME64}
+    {
+        CUSTOM,
+        ENUM8,
+        ENUM16,
+        FIXED_STRING,
+        INTERVAL,
+        DECIMAL32,
+        DECIMAL64,
+        DECIMAL128,
+        DECIMAL256,
+        ARRAY,
+        TUPLE,
+        NAMED_TUPLE,
+        NULLABLE,
+        LOW_CARDINALITY,
+        MAP,
+        DYNAMIC,
+        JSON_TYPE_INDEX,
+        DATETIME_TZ,
+        DATETIME64,
+        DATETIME64_TZ,
+        TIME64,
+    }
     | (SCALAR_TYPE_INDEXES.keys() - STANDARD_DISCRIMINATOR_TYPES.keys())
+)
+_CUSTOM_BINARY_TYPE_PREFIXES = tuple(
+    bytes((CUSTOM, len(name))) + name
+    for name in (b"Point", b"Ring", b"LineString", b"MultiPoint", b"Polygon", b"MultiLineString", b"MultiPolygon")
 )
 
 # Expected payload sizes for fixed-size discriminator types.
@@ -538,7 +583,9 @@ def decode_shared_variant_value(binary_data: bytes, ctx: QueryContext):
     if discriminator == 255:
         return None
 
-    if discriminator in _BINARY_DECODER_DISCRIMINATORS:
+    if discriminator in _BINARY_DECODER_DISCRIMINATORS and (
+        discriminator != CUSTOM or binary_data.startswith(_CUSTOM_BINARY_TYPE_PREFIXES)
+    ):
         try:
             return _decode_binary_value(binary_data, ctx, format_json=True)
         except Exception as e:  # noqa: BLE001 - preserve the legacy fallback for undecodable values

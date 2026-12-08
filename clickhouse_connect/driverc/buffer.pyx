@@ -16,6 +16,9 @@ from libc.string cimport memcpy
 from clickhouse_connect.driver.common import _close_async
 from clickhouse_connect.driver.exceptions import StreamCompleteException
 
+cdef extern from "Python.h":
+    const Py_ssize_t PY_SSIZE_T_MAX
+
 cdef union ull_wrapper:
     char* source
     unsigned long long int_value
@@ -46,6 +49,8 @@ cdef class ResponseBuffer:
         self.gen = source.gen
         self.buffer = NULL
         self.slice = <char*>PyMem_Malloc(self.slice_sz)
+        if self.slice == NULL:
+            raise MemoryError
         self._exception_tag = getattr(source, "exception_tag", None)
         self.open_marker = None
         self.close_marker = None
@@ -94,14 +99,16 @@ cdef class ResponseBuffer:
     @cython.wraparound(False)
     cdef char * read_bytes_c(self, unsigned long long sz) except NULL:
         cdef unsigned long long x, e, tail, cur_len, temp
-        cdef char* ptr
+        cdef char *ptr
+        cdef char *new_slice
         e = self.buf_sz
 
         if sz == 0:
             # self.buffer is NULL before the first chunk, and NULL here means "exception set"
             return self.slice
 
-        if self.buf_loc + sz <= e:
+        cur_len = e - self.buf_loc
+        if sz <= cur_len:
             # We still have "sz" unread bytes available in the buffer, return the currently loc and advance it
             temp = self.buf_loc
             self.buf_loc += sz
@@ -109,13 +116,20 @@ cdef class ResponseBuffer:
 
         # We need more data than is currently in the buffer, copy what's left into the temporary slice,
         # get a new buffer, and append what we need from the new buffer into that slice
-        cur_len = e - self.buf_loc
-        temp = self.slice_sz #
-        while temp < sz * 2:
+        if sz > <unsigned long long>PY_SSIZE_T_MAX:
+            raise OverflowError("Byte count exceeds Py_ssize_t range")
+        temp = self.slice_sz
+        while (temp >> 1) < sz:
+            if temp > (<unsigned long long>PY_SSIZE_T_MAX >> 1):
+                temp = max(temp, sz)
+                break
             temp <<= 1
         if temp > self.slice_sz:
+            new_slice = <char*>PyMem_Malloc(temp)
+            if new_slice == NULL:
+                raise MemoryError
             PyMem_Free(self.slice)
-            self.slice = <char*>PyMem_Malloc(temp)
+            self.slice = new_slice
             self.slice_sz = temp
         if cur_len > 0:
             memcpy(self.slice, self.buffer + self.buf_loc, cur_len)
@@ -167,11 +181,32 @@ cdef class ResponseBuffer:
             self.buf_sz = x
         return <unsigned char>chunk[0]
 
+    cdef inline unsigned long long _read_leb128_tail(self, unsigned char b) except? -1:
+        cdef unsigned long long sz = b & 0x7f
+        cdef int shift
+        for shift in range(7, 63, 7):
+            if self.buf_loc < self.buf_sz:
+                b = self.buffer[self.buf_loc]
+                self.buf_loc += 1
+            else:
+                b = self._read_byte_load()
+            sz |= (<unsigned long long>(b & 0x7f)) << shift
+            if (b & 0x80) == 0:
+                return sz
+        if self.buf_loc < self.buf_sz:
+            b = self.buffer[self.buf_loc]
+            self.buf_loc += 1
+        else:
+            b = self._read_byte_load()
+        if b > 1:
+            raise OverflowError("LEB128 value exceeds UInt64 range")
+        return sz | (<unsigned long long>b << 63)
+
     @cython.boundscheck(False)
     @cython.wraparound(False)
     cdef inline object _read_str_col(self, unsigned long long num_rows, char * encoding):
         cdef object column = PyTuple_New(num_rows), v
-        cdef unsigned long long x = 0, sz, shift
+        cdef unsigned long long x = 0, sz
         cdef unsigned char b
         cdef char* buf
         while x < num_rows:
@@ -185,18 +220,7 @@ cdef class ResponseBuffer:
             if (b & 0x80) == 0:
                 sz = b
             else:
-                sz = b & 0x7f
-                shift = 7
-                while 1:
-                    if self.buf_loc < self.buf_sz:
-                        b = self.buffer[self.buf_loc]
-                        self.buf_loc += 1
-                    else:
-                        b = self._read_byte_load()
-                    sz += (<unsigned long long>(b & 0x7f)) << shift
-                    if (b & 0x80) == 0:
-                        break
-                    shift += 7
+                sz = self._read_leb128_tail(b)
 
             buf = self.read_bytes_c(sz)
             if encoding:
@@ -215,48 +239,41 @@ cdef class ResponseBuffer:
     @cython.wraparound(False)
     cdef inline object _read_nullable_str_col(self, unsigned long long num_rows, char * encoding, object null_obj):
         cdef object column = PyTuple_New(num_rows), v
-        cdef unsigned long long x = 0, sz, shift
+        cdef unsigned long long x, sz
         cdef unsigned char b
         cdef char * buf
         cdef char * null_map = <char *> PyMem_Malloc(<size_t> num_rows)
-        memcpy(<void *> null_map, <void *> self.read_bytes_c(num_rows), num_rows)
-        for x in range(num_rows):
-            # Fast path: 1-byte varint covers most string lengths < 128
-            if self.buf_loc < self.buf_sz:
-                b = self.buffer[self.buf_loc]
-                self.buf_loc += 1
-            else:
-                b = self._read_byte_load()
+        if null_map == NULL:
+            raise MemoryError
+        try:
+            memcpy(null_map, self.read_bytes_c(num_rows), num_rows)
+            for x in range(num_rows):
+                # Fast path: 1-byte varint covers most string lengths < 128
+                if self.buf_loc < self.buf_sz:
+                    b = self.buffer[self.buf_loc]
+                    self.buf_loc += 1
+                else:
+                    b = self._read_byte_load()
 
-            if (b & 0x80) == 0:
-                sz = b
-            else:
-                sz = b & 0x7f
-                shift = 7
-                while 1:
-                    if self.buf_loc < self.buf_sz:
-                        b = self.buffer[self.buf_loc]
-                        self.buf_loc += 1
-                    else:
-                        b = self._read_byte_load()
-                    sz += (<unsigned long long>(b & 0x7f)) << shift
-                    if (b & 0x80) == 0:
-                        break
-                    shift += 7
+                if (b & 0x80) == 0:
+                    sz = b
+                else:
+                    sz = self._read_leb128_tail(b)
 
-            buf = self.read_bytes_c(sz)
-            if null_map[x]:
-                v = null_obj
-            elif encoding:
-                try:
-                    v = PyUnicode_Decode(buf, sz, encoding, errors)
-                except UnicodeDecodeError:
-                    v = PyBytes_FromStringAndSize(buf, sz).hex()
-            else:
-                v = PyBytes_FromStringAndSize(buf, sz)
-            PyTuple_SET_ITEM(column, x, v)
-            Py_INCREF(v)
-        PyMem_Free(<void *> null_map)
+                buf = self.read_bytes_c(sz)
+                if null_map[x]:
+                    v = null_obj
+                elif encoding:
+                    try:
+                        v = PyUnicode_Decode(buf, sz, encoding, errors)
+                    except UnicodeDecodeError:
+                        v = PyBytes_FromStringAndSize(buf, sz).hex()
+                else:
+                    v = PyBytes_FromStringAndSize(buf, sz)
+                PyTuple_SET_ITEM(column, x, v)
+                Py_INCREF(v)
+        finally:
+            PyMem_Free(null_map)
         return column
 
     @cython.boundscheck(False)
@@ -277,19 +294,15 @@ cdef class ResponseBuffer:
     @cython.boundscheck(False)
     @cython.wraparound(False)
     def read_leb128(self) -> int:
-        cdef:
-            unsigned long long sz = 0, shift = 0
-            unsigned char b
-        while 1:
-            if self.buf_loc < self.buf_sz:
-                b = self.buffer[self.buf_loc]
-                self.buf_loc += 1
-            else:
-                b = self._read_byte_load()
-            sz += (<unsigned long long>(b & 0x7f)) << shift
-            if (b & 0x80) == 0:
-                return sz
-            shift += 7
+        cdef unsigned char b
+        if self.buf_loc < self.buf_sz:
+            b = self.buffer[self.buf_loc]
+            self.buf_loc += 1
+        else:
+            b = self._read_byte_load()
+        if (b & 0x80) == 0:
+            return b
+        return self._read_leb128_tail(b)
 
     @cython.boundscheck(False)
     @cython.wraparound(False)
@@ -326,8 +339,11 @@ cdef class ResponseBuffer:
     @cython.wraparound(False)
     def read_array(self, t: str, unsigned long long num_rows) -> Iterable[Any]:
         cdef array.array template = array_templates[t]
+        cdef unsigned long long itemsize = template.ob_descr.itemsize
+        if num_rows > <unsigned long long>PY_SSIZE_T_MAX // itemsize:
+            raise OverflowError("Byte count exceeds Py_ssize_t range")
         cdef array.array result = array.clone(template, num_rows, 0)
-        cdef unsigned long long sz = result.itemsize * num_rows
+        cdef unsigned long long sz = itemsize * num_rows
         cdef char * b = self.read_bytes_c(sz)
         memcpy(result.data.as_voidptr, b, sz)
         if must_swap:
@@ -337,6 +353,8 @@ cdef class ResponseBuffer:
     @cython.boundscheck(False)
     @cython.wraparound(False)
     def read_bytes_col(self, unsigned long long sz, unsigned long long num_rows) -> Iterable[Any]:
+        if num_rows and sz > <unsigned long long>PY_SSIZE_T_MAX // num_rows:
+            raise OverflowError("Byte count exceeds Py_ssize_t range")
         cdef object column = PyTuple_New(num_rows)
         cdef char * b = self.read_bytes_c(sz * num_rows)
         for x in range(num_rows):
@@ -350,6 +368,8 @@ cdef class ResponseBuffer:
     @cython.wraparound(False)
     def read_fixed_str_col(self, unsigned long long sz, unsigned long long num_rows,
                            encoding:str ='utf8') -> Iterable[str]:
+        if num_rows and sz > <unsigned long long>PY_SSIZE_T_MAX // num_rows:
+            raise OverflowError("Byte count exceeds Py_ssize_t range")
         cdef object column = PyTuple_New(num_rows)
         cdef char * enc
         cdef char * b = self.read_bytes_c(sz * num_rows)

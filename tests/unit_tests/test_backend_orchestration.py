@@ -116,6 +116,26 @@ def test_sync_and_async_init_sequences_have_identical_operations_and_results():
     )
 
 
+def test_init_sequence_can_read_setting_types():
+    config = ClientConfig(probe_http_protocol=False, include_setting_types=True)
+    rows = [
+        {"name": "max_threads", "value": "8", "readonly": 0, "type": "MaxThreads"},
+        {"name": "SQL_profile_79", "value": "value", "readonly": 0, "type": "Custom"},
+    ]
+    responses = [("25.8.12.129", "UTC"), rows]
+    result, sync_backend, async_backend = _run_both(responses, config)
+
+    typed_settings_op = QueryOp("SELECT name, value, readonly, type FROM system.settings LIMIT 10000")
+    assert sync_backend.operations == async_backend.operations == [VERSION_OP, typed_settings_op]
+    assert result.builtin_settings == frozenset({"max_threads"})
+
+    invalid_responses = [responses[0], [{**rows[0], "type": None}]]
+    with pytest.raises(OperationalError, match="Unexpected row in server settings query"):
+        run_sync(init_sequence(config), FakeSyncExecutor(invalid_responses).execute)
+    with pytest.raises(OperationalError, match="Unexpected row in server settings query"):
+        run_in_new_loop(run_async(init_sequence(config), FakeAsyncExecutor(invalid_responses).execute))
+
+
 def test_unresolvable_server_timezone_falls_back_to_utc():
     result, _, _ = _run_both([("25.8.12.129", "Not/A-Timezone"), _server_settings(), PROTOCOL_RESPONSE])
 

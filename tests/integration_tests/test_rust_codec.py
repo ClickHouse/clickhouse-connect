@@ -21,6 +21,7 @@ from clickhouse_connect.driver.exceptions import (
     StreamFailureError,
 )
 from clickhouse_connect.driver.insert import InsertContext
+from tests.helpers import exact_cells
 from tests.integration_tests.conftest import nullable_tuple_settings, supports_multi_point, type_available
 
 pytest.importorskip("_ch_core")
@@ -255,7 +256,6 @@ def test_rust_codec_variant_round_trip_parity(client_factory, call, client_mode)
         assert rust_np.tolist() == python_np.tolist()
         rust_df = call(rust_client.query_df, query)
         python_df = call(python_client.query_df, query)
-        # Cells are objects; cell-type parity is a known divergence, so compare values only.
         assert list(rust_df.dtypes) == list(python_df.dtypes)
         assert rust_df.equals(python_df)
 
@@ -397,34 +397,26 @@ def test_rust_codec_dynamic_decode_parity(client_factory, call, consume_stream):
     assert [row[2] for row in rust_rows] == DYNAMIC_SHARED_TYPED
     assert [row[2] for row in python_rows] == DYNAMIC_SHARED_TYPED
 
-    # The python codec yields numpy datetimes in np and df modes where rust yields date.
-    python_shared = [None, np.datetime64("2024-01-02"), [1, 2, 3], "hello", 79, -0.5, True]
+    python_shared = [None, np.datetime64("2024-01-02", "D"), [1, 2, 3], "hello", 79, -0.5, True]
     # max_block_size=1 forces one row per block, exercising block-local child unification.
     for settings in (None, {"max_block_size": 1}):
         rust_np = call(rust_client.query_np, DYNAMIC_QUERY, settings=settings)
         python_np = call(python_client.query_np, DYNAMIC_QUERY, settings=settings)
         assert rust_np.dtype == python_np.dtype
-        for name in ("id", "d", "a", "t", "m"):
-            assert rust_np[name].tolist() == python_np[name].tolist()
-        assert rust_np["s"].tolist() == DYNAMIC_SHARED_TYPED
+        assert rust_np["s"].tolist() == python_shared
         assert python_np["s"].tolist() == python_shared
-
-        # np-scalar residue (FINDINGS.md finding 4): rust yields python-native
-        # scalars in object cells where python yields value-equal numpy scalars.
-        assert type(rust_np["d"].tolist()[2]) is int
-        assert isinstance(python_np["d"].tolist()[2], np.unsignedinteger)
+        assert exact_cells(rust_np.tolist()) == exact_cells(python_np.tolist())
+        assert isinstance(rust_np["d"][2], np.unsignedinteger)
 
         rust_df = call(rust_client.query_df, DYNAMIC_QUERY, settings=settings)
         python_df = call(python_client.query_df, DYNAMIC_QUERY, settings=settings)
         assert list(rust_df.dtypes) == list(python_df.dtypes)
-        for name in ("id", "d", "a", "t", "m"):
-            assert rust_df[name].tolist() == python_df[name].tolist()
-        assert rust_df["s"].tolist() == DYNAMIC_SHARED_TYPED
+        assert rust_df["s"].tolist() == python_shared
         assert python_df["s"].tolist() == python_shared
-
-        # np-scalar residue inside a container cell (FINDINGS.md finding 4).
-        assert type(rust_df["a"].tolist()[2][0]) is int
-        assert isinstance(python_df["a"].tolist()[2][0], np.unsignedinteger)
+        assert exact_cells(list(rust_df.itertuples(index=False, name=None))) == exact_cells(
+            list(python_df.itertuples(index=False, name=None))
+        )
+        assert isinstance(rust_df["a"].iloc[2][0], np.unsignedinteger)
 
     streamed = []
     consume_stream(call(rust_client.query_rows_stream, DYNAMIC_QUERY, settings={"max_block_size": 1}), streamed.append)
@@ -528,10 +520,14 @@ def test_rust_codec_json_round_trip_parity(client_factory, call, consume_stream,
         rust_np = call(rust_client.query_np, rust_query, settings=settings)
         python_np = call(python_client.query_np, python_query, settings=settings)
         assert rust_np.dtype == python_np.dtype
-        assert rust_np.tolist() == rust_result.result_rows
+        assert exact_cells(rust_np.tolist()) == exact_cells(python_np.tolist())
 
         rust_df = call(rust_client.query_df, rust_query, settings=settings)
-        assert list(rust_df.itertuples(index=False, name=None)) == rust_result.result_rows
+        python_df = call(python_client.query_df, python_query, settings=settings)
+        assert list(rust_df.dtypes) == list(python_df.dtypes)
+        assert exact_cells(list(rust_df.itertuples(index=False, name=None))) == exact_cells(
+            list(python_df.itertuples(index=False, name=None))
+        )
 
         streamed = []
         consume_stream(
@@ -1508,22 +1504,9 @@ def test_rust_codec_bfloat16_parity(client_factory, call, client_mode):
         "FROM numbers(4)"
     )
 
-    def assert_nested_equal(rust_value, python_value):
-        assert type(rust_value) is type(python_value)
-        if isinstance(rust_value, (list, tuple)):
-            assert len(rust_value) == len(python_value)
-            for rust_item, python_item in zip(rust_value, python_value):
-                assert_nested_equal(rust_item, python_item)
-        elif rust_value is python_value:
-            pass
-        elif isinstance(rust_value, (float, np.floating)) and np.isnan(rust_value):
-            assert np.isnan(python_value)
-        else:
-            assert rust_value == python_value
-
     rust_nested_np = call(rust_client.query_np, nested_query)
     python_nested_np = call(python_client.query_np, nested_query)
-    assert_nested_equal(rust_nested_np.tolist(), python_nested_np.tolist())
+    assert exact_cells(rust_nested_np.tolist()) == exact_cells(python_nested_np.tolist())
     assert [type(leaf) for leaf in rust_nested_np[0, 0]] == [np.float32, np.float32, np.float32]
     assert np.isnan(rust_nested_np[0, 0][1])
     assert isinstance(rust_nested_np[0, 1][0], np.float32) and np.isnan(rust_nested_np[0, 1][0])

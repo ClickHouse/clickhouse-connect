@@ -4,6 +4,7 @@ from email import policy
 from email.parser import BytesParser
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import pytest
@@ -699,6 +700,41 @@ class TestAsyncFilesMerge:
     def test_files_only_passthrough(self):
         files = {"_f1": ("f1", b"x")}
         assert _plan_files(make_plan(form_files=files)) is files
+
+
+def test_sync_http_progress_defaults_stay_local_to_the_request():
+    backend = make_sync_backend()
+    backend.send_progress = True
+    backend.progress_interval = "120000"
+    backend.params = {"send_progress_in_http_headers": "0"}
+    backend.http.request.return_value = SimpleNamespace(status=200, headers={"Content-Length": "0"})
+
+    backend.request(b"SELECT 13", {"http_headers_progress_interval_ms": "13000"}, server_wait=False)
+    backend.request(b"SELECT 13", {}, server_wait=False)
+
+    sent_params = [parse_qs(urlsplit(request.args[1]).query) for request in backend.http.request.call_args_list]
+    assert sent_params == [
+        {"send_progress_in_http_headers": ["0"], "http_headers_progress_interval_ms": ["13000"]},
+        {"send_progress_in_http_headers": ["0"], "http_headers_progress_interval_ms": ["120000"]},
+    ]
+    assert backend.params == {"send_progress_in_http_headers": "0"}
+
+
+def test_sync_http_transport_defaults_yield_to_client_settings():
+    backend = make_sync_backend()
+    backend.send_progress = True
+    backend.progress_interval = "120000"
+    backend.http.request.return_value = SimpleNamespace(status=200, headers={"Content-Length": "0"})
+
+    backend.request(b"SELECT 1", {})
+    backend.params = {"wait_end_of_query": "0"}
+    backend.request(b"SELECT 1", {})
+
+    sent_params = [parse_qs(urlsplit(request.args[1]).query) for request in backend.http.request.call_args_list]
+    assert sent_params == [
+        {"wait_end_of_query": ["1"], "send_progress_in_http_headers": ["1"], "http_headers_progress_interval_ms": ["120000"]},
+        {"wait_end_of_query": ["0"], "send_progress_in_http_headers": ["1"], "http_headers_progress_interval_ms": ["120000"]},
+    ]
 
 
 class TestSyncRequestTargetPath:
