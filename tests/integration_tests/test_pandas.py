@@ -641,6 +641,64 @@ def test_pandas_time64(test_config: TestConfig, param_client: Client, call, tabl
         assert _dtype_unit(df_res["t64_9"].dtype) == "ns"
 
 
+def test_pandas_timedelta_into_time64_keeps_nanoseconds(test_config: TestConfig, param_client: Client, call, table_context: Callable):
+    """pd.Timedelta values keep the digits up to the scale and are truncated toward zero, as toTime64 does."""
+    if test_config.cloud:
+        pytest.skip("Time64 types require settings change, but settings are locked in cloud, skipping tests.")
+    if not param_client.min_version("25.6"):
+        pytest.skip("Time64 requires ClickHouse 25.6+")
+
+    settings = {"enable_time_time64_type": 1}
+    ns = 3723 * 10**9 + 456_789_123  # 01:02:03.456789123
+    table_name = "time64_pd_timedelta"
+    with table_context(
+        table_name,
+        [
+            "id UInt8",
+            "v9 Time64(9)",
+            "v7 Time64(7)",
+            "v6 Time64(6)",
+            "v0 Time64(0)",
+            "a8 Array(Time64(8))",
+            "t9 Tuple(Time64(9))",
+            "m9 Map(String, Time64(9))",
+        ],
+        settings=settings,
+    ):
+        rows = [
+            [
+                13,
+                pd.Timedelta(ns, unit="ns"),
+                pd.Timedelta(ns, unit="ns"),
+                pd.Timedelta(-ns, unit="ns"),
+                pd.Timedelta(-999_999_999, unit="ns"),
+                [pd.Timedelta(ns, unit="ns"), pd.Timedelta(-ns, unit="ns")],
+                (pd.Timedelta(-ns, unit="ns"),),
+                {"user_1": pd.Timedelta(ns, unit="ns")},
+            ]
+        ]
+        call(param_client.insert, table_name, rows, column_names=["id", "v9", "v7", "v6", "v0", "a8", "t9", "m9"], settings=settings)
+        # insert_df gives each value as a pd.Timedelta for Time64(7), which has no NumPy unit
+        df = pd.DataFrame({"id": [79], "v7": pd.to_timedelta([ns], unit="ns"), "v6": pd.to_timedelta([-ns], unit="ns")})
+        call(param_client.insert_df, table_name, df, settings=settings)
+
+        result = call(
+            param_client.query,
+            f"SELECT id, toString(v9), toString(v7), toString(v6), toString(v0), arrayMap(x -> toString(x), a8), toString(t9.1), toString(m9['user_1']) FROM {table_name} ORDER BY id",
+            settings=settings,
+        ).result_rows
+        server = call(
+            param_client.query,
+            "SELECT toString(toTime64('01:02:03.456789123', 9)), toString(toTime64('01:02:03.456789123', 7)), "
+            "toString(toTime64('-01:02:03.456789123', 6)), toString(toTime64('-00:00:00.999999999', 0)), "
+            "[toString(toTime64('01:02:03.456789123', 8)), toString(toTime64('-01:02:03.456789123', 8))], "
+            "toString(toTime64('0', 9)), toString(toTime64('0', 0)), toString(toTime64('-01:02:03.456789123', 9))",
+            settings=settings,
+        ).first_row
+        v9, v7, v6, v0, a8, zero9, zero0, neg9 = server
+        assert result == [(13, v9, v7, v6, v0, a8, neg9, v9), (79, zero9, v7, v6, zero0, [], zero9, zero9)]
+
+
 def test_pandas_date_resolution_roundtrip(param_client: Client, call, table_context: Callable):
     """Verify Date columns return datetime64[s] resolution after insert/query roundtrip."""
     with table_context("test_date_res_rt", ["key UInt8", "dt Date", "ndt Nullable(Date)"]):

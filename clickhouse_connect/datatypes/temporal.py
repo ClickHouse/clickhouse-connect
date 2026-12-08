@@ -880,6 +880,10 @@ class Time64(TimeBase):
 
     def _timedelta_to_ticks(self, td: timedelta | numpy.timedelta64) -> int:
         """Convert timedelta to ticks with sub-second precision."""
+        if options.pd is not None and isinstance(td, options.pd.Timedelta):
+            # The timedelta fields of a pandas Timedelta have no nanoseconds, and for a negative value
+            # only days is negative. The NumPy value has every digit.
+            td = td.to_timedelta64()
         if isinstance(td, timedelta):
             total_us = (td.days * self._SECONDS_PER_DAY + td.seconds) * self._MICROS_PER_SECOND + td.microseconds
             scaled = total_us * self.precision
