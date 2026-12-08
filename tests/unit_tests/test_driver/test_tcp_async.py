@@ -1,5 +1,9 @@
 import asyncio
+import os
+import select
+import socket
 import ssl
+import struct
 from collections import deque
 from threading import Event
 from types import SimpleNamespace
@@ -80,8 +84,9 @@ def setup(monkeypatch):
         if start_reader:
             connection.reader_task = asyncio.create_task(backend._reader(connection))
 
-        async def feed(events=(), error=None):
-            await asyncio.sleep(0)
+        async def feed(events=(), error=None, *, idle=False):
+            if start_reader and not idle and connection.response is None:
+                await wait_for_response(connection)
             script.append((events, error))
             reader.feed_data(b"x")
             await asyncio.sleep(0)
@@ -96,9 +101,9 @@ def setup(monkeypatch):
     return create
 
 
-async def wait_for_response(case):
+async def wait_for_response(connection):
     async def wait():
-        while case.connection.response is None:
+        while connection.response is None:
             await asyncio.sleep(0)
 
     await asyncio.wait_for(wait(), 10)
@@ -157,7 +162,7 @@ async def test_reader_stream_end(setup, failure):
 @pytest.mark.asyncio
 async def test_idle_bytes_retire_connection(setup):
     case = setup()
-    await case.feed()
+    await case.feed(idle=True)
     assert case.connection.dead and case.writer.aborted
     await case.backend.close()
 
@@ -194,7 +199,6 @@ async def test_exchange_waits_or_rejects_open_stream(setup, streaming):
             assert not second.done()
             await case.feed([("EndOfStream", None)])
             assert await asyncio.to_thread(list, result.source.gen) == [_ROWS]
-            await wait_for_response(case)
             await case.feed([("EndOfStream", None)])
             assert (await asyncio.wait_for(second, 10)).columns == []
     finally:
@@ -275,7 +279,7 @@ async def test_read_retries_only_before_response(setup, monkeypatch, partial_res
     runtime = QueryRuntime(retryable=True, retries=1)
     query = asyncio.create_task(case.backend.execute_query(QueryContext(), runtime, "SELECT 13"))
     try:
-        await wait_for_response(case)
+        await wait_for_response(case.connection)
         if partial_response:
             await case.feed()
         case.reader.feed_eof()
@@ -360,6 +364,72 @@ async def test_idle_connection_is_checked_before_reuse(setup, monkeypatch, idle)
         await case.backend.close()
         replacement.backend._connection = None
         await replacement.backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["alive", "fin", "rst", "pending", "buffered", "unavailable", "closing"])
+async def test_idle_socket_probe(setup, monkeypatch, state):
+    if os.name == "nt" and state in ("fin", "rst", "pending"):
+        pytest.skip("The socket peek requires a Unix file descriptor")
+    if state == "rst":
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            peer = socket.create_connection(server.getsockname())
+            sock, _ = server.accept()
+    else:
+        sock, peer = socket.socketpair()
+
+    with sock, peer:
+        sock.setblocking(False)
+        case = setup(start_reader=state in ("pending", "buffered"))
+        monkeypatch.setattr(case.writer, "get_extra_info", lambda _: sock)
+        loop = asyncio.get_running_loop()
+
+        if state == "fin":
+            peer.shutdown(socket.SHUT_WR)
+        elif state == "rst":
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            peer.close()
+        elif state in ("pending", "buffered"):
+            peer.sendall(b"x")
+            case.connection.engine.feed = lambda _: ([("Exception", (47, "DB::Exception", "idle exception"))], None)
+
+            def deliver():
+                if sock.fileno() >= 0:
+                    case.reader.feed_data(sock.recv(1))
+
+            if state == "buffered":
+                loop.call_soon(deliver)
+            else:
+                loop.call_soon(loop.call_soon, loop.call_soon, deliver)
+        elif state in ("unavailable", "closing"):
+            monkeypatch.setattr(case.writer, "get_extra_info", lambda _: SimpleNamespace(fileno=lambda: -1))
+            if state == "unavailable":
+                loop.call_soon(loop.call_soon, case.reader.feed_eof)
+            else:
+                monkeypatch.setattr(case.writer, "is_closing", lambda: True)
+
+        if state in ("fin", "rst", "pending"):
+            assert select.select([sock], [], [], 2)[0]
+
+        async def redial(_timeout):
+            assert case.writer.aborted
+            raise OperationalError("redial")
+
+        monkeypatch.setattr(case.module, "create_engine", lambda *_: None)
+        monkeypatch.setattr(case.backend, "_dial", redial)
+        exchange = await case.backend._acquire()
+        try:
+            if state == "alive":
+                assert await case.backend._ensure_connection(exchange) is case.connection
+            elif state in ("pending", "buffered"):
+                with pytest.raises(DatabaseError, match="idle exception"):
+                    await case.backend._ensure_connection(exchange)
+            else:
+                with pytest.raises(OperationalError, match="redial"):
+                    await case.backend._ensure_connection(exchange)
+        finally:
+            case.backend._release(exchange)
+            await case.backend.close()
 
 
 @pytest.mark.asyncio

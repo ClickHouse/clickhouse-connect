@@ -619,11 +619,13 @@ async def create_async_client(
     :param connector_limit_per_host: Maximum number of connections per host. Defaults to 20.
     :param keepalive_timeout: Time limit on idle keepalive connections. Defaults to 30 seconds. Explicit non-None
       connector arguments take precedence over DSN and generic_args values; generic_args take precedence over the DSN.
-    :param kwargs: Recognized keyword arguments (used by the async HTTP client), see below
+    :param kwargs: Recognized keyword arguments for the selected interface, see below
 
-    :param compress: Enable compression for ClickHouse HTTP inserts and query results.  True advertises every available
-      method and compresses inserts with lz4, or zstd when lz4 is not installed.  A str of 'lz4', 'zstd', 'br', or 'gzip'
-      can be used to use a specific compression type
+    :param compress: Enable compression for inserts and query results.  For HTTP, True advertises every available
+      method and compresses inserts with lz4, or zstd when lz4 is not installed.  Use 'lz4', 'zstd', 'br', or 'gzip'
+      to select a codec.  For TCP, True uses the server's configured response codec. The server defaults to LZ4
+      before ClickHouse 26.9 and ZSTD from 26.9. 'lz4' or 'zstd' requests that response codec.
+      Compressed TCP inserts always use LZ4.
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
     :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
     :param send_receive_timeout: Read timeout in seconds for http connection

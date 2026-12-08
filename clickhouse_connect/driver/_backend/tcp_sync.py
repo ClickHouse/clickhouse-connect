@@ -17,7 +17,6 @@ from zoneinfo import ZoneInfoNotFoundError
 from clickhouse_connect.driver import tzutil
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
 from clickhouse_connect.driver._backend.tcpcommon import (
-    _BINARY_TYPE_SETTING,
     _CLIENT_SET_EXCLUSIONS,
     ConnectionState,
     _DataBlock,
@@ -43,8 +42,11 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     render_command,
     request_defaults,
     request_settings,
+    response_timezone,
     select_database_target,
     server_error,
+    socket_read_state,
+    validate_client_setting,
 )
 from clickhouse_connect.driver._backend.tcpinsert import insert_statement, queue_insert_write, validate_insert_schema
 from clickhouse_connect.driver.binding import _format_identifier, _query_is_insert
@@ -291,9 +293,11 @@ class TcpSyncBackend:
                 data = self._recv_nowait(sock, timeout)
         except OSError:
             return False
-        if data is None:
+        state = socket_read_state(data)
+        if state == "alive":
             return True
-        if data:
+        if state == "pending":
+            assert data
             try:
                 events, _ = conn.engine.feed(data)
             except (EOFError, RuntimeError) as ex:
@@ -517,8 +521,7 @@ class TcpSyncBackend:
             context.block_info = True
             context.protocol_revision = conn.revision
             context.show_clickhouse_errors = self.show_clickhouse_errors
-            session_timezone = next((value for name, value, _ in settings if name == "session_timezone"), conn.session_timezone)
-            timezone = session_timezone or conn.timezone
+            timezone = response_timezone(conn, settings)
             columns: list[dict[str, Any]] | None = None
             while first is not None:
                 _, header, column_count, row_count = first
@@ -716,12 +719,7 @@ class TcpSyncBackend:
         raise _unsupported("raw streams")
 
     def set_client_setting(self, key: str, value: str) -> None:
-        if key == "role":
-            raise _unsupported("the role setting")
-        if key.startswith("param_"):
-            raise ProgrammingError(f"{key} is a query parameter and cannot be sent as a client setting")
-        if key == _BINARY_TYPE_SETTING and value.lower() not in ("0", "false"):
-            raise ProgrammingError(f'{_BINARY_TYPE_SETTING} accepts only "0"')
+        validate_client_setting(key, value)
         with self._state:
             self._settings[key] = value
             if key == "quota_key":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -9,7 +10,12 @@ from clickhouse_connect import common
 from clickhouse_connect.driver._asyncbackendclient import AsyncBackendClient
 from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver._backend.tcp_async import TcpAsyncBackend
-from clickhouse_connect.driver._backend.tcpcommon import TCP_TRANSPORT_SETTINGS, _unsupported
+from clickhouse_connect.driver._backend.tcpcommon import (
+    TCP_TRANSPORT_SETTINGS,
+    _unsupported,
+    negotiate_tcp_compression,
+    pin_tcp_response_method,
+)
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, coerce_show_clickhouse_errors, format_uri_host
 from clickhouse_connect.driver.exceptions import NotSupportedError
@@ -25,6 +31,8 @@ if TYPE_CHECKING:
 
     from clickhouse_connect.driver.external import ExternalData
     from clickhouse_connect.driver.insert import InsertContext
+
+logger = logging.getLogger(__name__)
 
 
 class TcpAsyncClient(AsyncBackendClient):
@@ -52,6 +60,7 @@ class TcpAsyncClient(AsyncBackendClient):
         query_retries: int = 2,
         client_name: str | None = None,
         quota_key: str = "",
+        compress: bool | str | None = True,
         secure: bool = False,
         verify: bool | str = True,
         ca_cert: str | None = None,
@@ -65,6 +74,7 @@ class TcpAsyncClient(AsyncBackendClient):
         show_clickhouse_errors: bool | str | None = None,
         rename_response_column: str | None = None,
     ) -> None:
+        compression, self._response_method = negotiate_tcp_compression(compress)
         ssl_context = None
         if secure:
             verify, _ = _normalize_tls_options(verify, tls_mode)
@@ -78,6 +88,7 @@ class TcpAsyncClient(AsyncBackendClient):
             send_receive_timeout=send_receive_timeout,
             client_name=client_name,
             quota_key=quota_key,
+            compression=compression,
             ssl_context=ssl_context,
             server_host_name=server_host_name,
         )
@@ -104,6 +115,7 @@ class TcpAsyncClient(AsyncBackendClient):
     def _apply_init_result(self, result: InitializationResult) -> None:
         self._backend._builtin_settings = result.builtin_settings
         super()._apply_init_result(result)
+        pin_tcp_response_method(self, self._response_method, logger)
 
     def _prepare_insert_context(self, context: InsertContext) -> None:
         context.protocol_revision = self.protocol_version

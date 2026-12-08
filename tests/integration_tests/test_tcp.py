@@ -1,9 +1,11 @@
 import asyncio
 import gc
 import os
+import select
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import sleep
 from uuid import uuid4
 from weakref import ref
 
@@ -538,12 +540,12 @@ def test_tcp_readonly(tcp_factory, test_client, test_db):
 
 @pytest.mark.local_only
 @pytest.mark.parametrize("compress,profile", [("zstd", "LZ4"), ("lz4", "ZSTD")])
-def test_tcp_response_method_readonly(tcp_factory, test_client, caplog, compress, profile):
+def test_tcp_response_method_readonly(tcp_client_factory, call, test_client, caplog, compress, profile):
     user = f"tcp_compression_{uuid4().hex}"
     test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS readonly=1, network_compression_method='{profile}'")
     try:
-        tcp = tcp_factory(username=user, password="", database="default", compress=compress)
-        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == profile
+        tcp = tcp_client_factory(username=user, password="", database="default", compress=compress)
+        assert call(tcp.command, "SELECT upper(getSetting('network_compression_method'))") == profile
         assert sum("network_compression_method" in message for message in caplog.messages) == 1
     finally:
         test_client.command(f"DROP USER {user}")
@@ -670,23 +672,25 @@ def observe_tcp_wire(monkeypatch):
 
 
 @pytest.mark.local_only
-@pytest.mark.parametrize("client_mode", ["sync"], indirect=True)
 @pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
 @pytest.mark.parametrize("compress,method", [(False, None), ("lz4", "LZ4"), ("zstd", "ZSTD")], ids=["off", "lz4", "zstd"])
-def test_tcp_engine_compression(tcp_factory, request, client_mode, tls, compress, method, observe_tcp_wire):
-    tcp = request.getfixturevalue("tcp_tls_factory")(ca_cert=_CA_CERT, compress=compress) if tls else tcp_factory(compress=compress)
+def test_tcp_engine_compression(tcp_client_factory, request, call, consume_stream, tls, compress, method, observe_tcp_wire):
+    factory = request.getfixturevalue("tcp_tls_factory") if tls else tcp_client_factory
+    tcp = factory(compress=compress, **({"ca_cert": _CA_CERT} if tls else {}))
     if method:
-        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == method
-    tcp.command("CREATE TEMPORARY TABLE compression_data (id UInt64, label String) ENGINE = Memory")
+        assert call(tcp.command, "SELECT upper(getSetting('network_compression_method'))") == method
+    call(tcp.command, "CREATE TEMPORARY TABLE compression_data (id UInt64, label String) ENGINE = Memory")
 
     wire = observe_tcp_wire(tcp)
     payload_size = (1 << 20) + 80
     payload = "x" * payload_size
-    with tcp.query_row_block_stream(
+    stream = call(
+        tcp.query_row_block_stream,
         f"SELECT number, if(number = 0, repeat('xx', {payload_size // 2}), 'short') FROM numbers(7)",
         settings={"max_block_size": 2},
-    ) as stream:
-        blocks = list(stream)
+    )
+    blocks = []
+    consume_stream(stream, blocks.append)
     assert len(blocks) > 1
     assert [row for block in blocks for row in block] == [(0, payload), *((n, "short") for n in range(1, 7))]
 
@@ -695,10 +699,8 @@ def test_tcp_engine_compression(tcp_factory, request, client_mode, tls, compress
         has_zstd = b"\x28\xb5\x2f\xfd" in wire.received
         assert has_zstd == (compress == "zstd")
     wire.sent = 0
-    assert (
-        tcp.insert("compression_data", [(13, payload)], column_names=["id", "label"], column_type_names=["UInt64", "String"]).written_rows
-        == 1
-    )
+    summary = call(tcp.insert, "compression_data", [(13, payload)], column_names=["id", "label"], column_type_names=["UInt64", "String"])
+    assert summary.written_rows == 1
     # Count Native traffic between the socket and engine, before TLS framing.
     if compress:
         assert 0 < received < payload_size // 10
@@ -706,7 +708,7 @@ def test_tcp_engine_compression(tcp_factory, request, client_mode, tls, compress
     else:
         assert received > payload_size
         assert wire.sent > payload_size
-    assert tcp.query("SELECT * FROM compression_data").result_rows == [(13, payload)]
+    assert call(tcp.query, "SELECT * FROM compression_data").result_rows == [(13, payload)]
 
 
 @pytest.mark.local_only
@@ -773,9 +775,7 @@ def test_tcp_insert_schema_mismatch(tcp_client_factory, call, tcp_insert_table):
 
 @pytest.mark.local_only
 @pytest.mark.parametrize("compress", [False, "lz4", "zstd"], ids=["off", "lz4", "zstd"])
-def test_tcp_insert_server_exception(tcp_client_factory, call, client_mode, tcp_insert_table, compress, observe_tcp_wire):
-    if compress and client_mode == "async":
-        pytest.skip("Async TCP compression is not wired yet")
+def test_tcp_insert_server_exception(tcp_client_factory, call, tcp_insert_table, compress, observe_tcp_wire):
     tcp = tcp_client_factory(compress=compress, send_receive_timeout=15)
     connection = tcp._backend._connection
     context = call(
@@ -799,6 +799,32 @@ def test_tcp_insert_server_exception(tcp_client_factory, call, client_mode, tcp_
         payload_size = 1 << 16
         assert call(tcp.query, f"SELECT repeat('x', {payload_size})").first_row == ("x" * payload_size,)
         assert 0 < len(wire.received) < payload_size // 10
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
+def test_tcp_recovers_after_idle_timeout(tcp_client_factory, request, call, client_mode, tls):
+    factory = request.getfixturevalue("tcp_tls_factory") if tls else tcp_client_factory
+    tcp = factory(settings={"idle_connection_timeout": 1}, query_retries=0, **({"ca_cert": _CA_CERT} if tls else {}))
+
+    async def command(sql):
+        result = tcp.command(sql)
+        return await result if client_mode == "async" else result
+
+    async def exercise():
+        assert await command("SELECT 13") == 13
+        connection = tcp._backend._connection
+        # Keep the event loop from reading the idle close before reuse.
+        sleep(1.5)
+        sock = connection.writer.get_extra_info("socket") if client_mode == "async" else connection.sock
+        assert select.select([sock], [], [], 10)[0]
+        assert await command("SELECT 79") == 79
+        assert tcp._backend._connection is not connection
+
+    if client_mode == "async":
+        call(exercise)
+    else:
+        asyncio.run(exercise())
 
 
 @pytest.mark.local_only

@@ -1,24 +1,25 @@
-"""Asynchronous, uncompressed ClickHouse native TCP transport."""
+"""Asynchronous ClickHouse native TCP transport."""
 
 from __future__ import annotations
 
 import asyncio
 import gc
 import logging
+import os
+import socket
 import ssl
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from weakref import finalize
 from zoneinfo import ZoneInfoNotFoundError
 
 from clickhouse_connect.driver import tzutil
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
 from clickhouse_connect.driver._backend.tcpcommon import (
-    _BINARY_TYPE_SETTING,
     _CLIENT_SET_EXCLUSIONS,
     ConnectionState,
     _Exchange,
@@ -43,8 +44,11 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     render_command,
     request_defaults,
     request_settings,
+    response_timezone,
     select_database_target,
     server_error,
+    socket_read_state,
+    validate_client_setting,
 )
 from clickhouse_connect.driver._backend.tcpinsert import insert_statement, queue_insert_write, validate_insert_schema
 from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue
@@ -208,6 +212,7 @@ class TcpAsyncBackend:
         send_receive_timeout: float,
         client_name: str | None,
         quota_key: str,
+        compression: bool = False,
         ssl_context: ssl.SSLContext | None = None,
         server_host_name: str | None = None,
     ) -> None:
@@ -217,7 +222,7 @@ class TcpAsyncBackend:
         self._server_host_name = server_host_name or host
         self._connect_timeout = connect_timeout
         self._io_timeout = send_receive_timeout
-        self._hello = client_hello(client_name, username, password, quota_key, compression=False)
+        self._hello = client_hello(client_name, username, password, quota_key, compression=compression)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._changed = asyncio.Event()
         self._closed = False
@@ -477,19 +482,57 @@ class TcpAsyncBackend:
         except OSError as ex:
             raise _TransportError(f"TCP connect failed: {ex}") from ex
 
+    @staticmethod
+    def _peek(writer: asyncio.StreamWriter) -> Literal["dead", "alive", "pending"] | None:
+        """Peek at the raw socket. Windows transports use the yield fallback."""
+        transport_socket = writer.get_extra_info("socket")
+        if transport_socket is None or os.name == "nt":
+            return None
+        try:
+            fd = os.dup(transport_socket.fileno())
+        except (OSError, ValueError):
+            return None
+        try:
+            sock = socket.socket(fileno=fd)
+        except (OSError, ValueError):
+            os.close(fd)
+            return None
+        with sock:
+            try:
+                sock.setblocking(False)
+            except OSError:
+                return None
+            try:
+                data = sock.recv(1, socket.MSG_PEEK)
+            except BlockingIOError:
+                data = None
+            except OSError:
+                data = b""
+        return socket_read_state(data)
+
     async def _ensure_connection(self, exchange: _AsyncExchange, timeout: float | None = None) -> _Connection:
+        """Reuse or dial. On transports without a usable fd, yield twice."""
         conn = self._connection
         if conn is not None and conn.quota_key != self._hello["quota_key"]:
             self._discard()
             conn = None
         if conn is not None:
             await asyncio.sleep(0)
+            state = self._peek(conn.writer)
+            # The transport can feed the stream before the reader task runs.
+            await asyncio.sleep(0)
+            if state == "pending":
+                # Python 3.10 TLS needs another turn to report EOF.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
             if exchange.closed:
                 raise OperationalError(_CLOSED)
             if conn.idle_error is not None:
                 raise conn.idle_error
             if (
-                not conn.dead
+                state != "dead"
+                and not conn.dead
+                and not conn.writer.is_closing()
                 and not conn.reader.at_eof()
                 and conn.reader.exception() is None
                 and (
@@ -664,8 +707,7 @@ class TcpAsyncBackend:
             context.block_info = True
             context.protocol_revision = conn.revision
             context.show_clickhouse_errors = self.show_clickhouse_errors
-            session_timezone = next((value for name, value, _ in settings if name == "session_timezone"), conn.session_timezone)
-            timezone = session_timezone or conn.timezone
+            timezone = response_timezone(conn, settings)
             if kind != "Blocks":
                 return QueryExecution(columns=response.columns or [], summary=exchange.summary, response_tz_name=timezone)
             source = TcpAsyncSource(self, exchange, payload)
@@ -836,12 +878,7 @@ class TcpAsyncBackend:
         raise _unsupported("raw streams")
 
     def set_client_setting(self, key: str, value: str) -> None:
-        if key == "role":
-            raise _unsupported("the role setting")
-        if key.startswith("param_"):
-            raise ProgrammingError(f"{key} is a query parameter and cannot be sent as a client setting")
-        if key == _BINARY_TYPE_SETTING and value.lower() not in ("0", "false"):
-            raise ProgrammingError(f'{_BINARY_TYPE_SETTING} accepts only "0"')
+        validate_client_setting(key, value)
         if self._active is not None or self._connection is not None:
             try:
                 self._check_loop()
