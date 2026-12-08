@@ -53,6 +53,21 @@ def test_insert(param_client: Client, call, test_table_engine: str):
 
 
 @pytest.mark.local_only
+def test_insert_described_named_tuples(param_client, call, table_context):
+    table = "test_insert_described_named_tuples"
+    map_type = "Map(String, Tuple(a UInt8))"
+    tuple_type = "Tuple(a Tuple(b UInt8, c String), d UInt8)"
+    row = (13, {"key": {"a": 79}}, {"a": {"b": 13, "c": "value"}, "d": 79})
+    with table_context(table, ["key UInt8", f"m {map_type}", f"t {tuple_type}"]):
+        context = call(param_client.create_insert_context, table, data=[row])
+        assert [column_type.name for column_type in context.column_types] == [
+            get_from_name(name).name for name in ("UInt8", map_type, tuple_type)
+        ]
+        call(param_client.data_insert, context)
+        assert call(param_client.query, f"SELECT * FROM {table}").result_rows == [row]
+
+
+@pytest.mark.local_only
 @pytest.mark.parametrize("native_codec", ["python", "rust"])
 def test_insert_serialization_error_after_async_insert_ack(client_factory, call, table_context, native_codec):
     if native_codec == "rust":
