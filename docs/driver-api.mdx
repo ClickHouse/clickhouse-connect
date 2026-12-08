@@ -33,7 +33,7 @@ Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install
 | `dsn` | str or None | `None` | Connection URL. Explicit keyword arguments take precedence over values parsed from the DSN. Percent-encode reserved characters in credentials and database names. |
 | `settings` | dict or None | `None` | ClickHouse settings applied to every request made by the client. |
 | `headers` | dict or None | `None` | HTTP headers applied to every request, including client initialization. User headers are applied after driver defaults and can override them. |
-| `compress` | bool or str | `True` | Enable compression or select `"lz4"`, `"zstd"`, `"br"`, or `"gzip"`. See [Compression](/integrations/language-clients/python/additional-options#compression). |
+| `compress` | bool, str, or None | `True` | Enable compression or select a codec. See [HTTP compression](/integrations/language-clients/python/additional-options#compression) and [TCP compression](#tcp-supported-methods-and-options). |
 | `query_limit` | int | `0` | Default row limit appended to eligible queries. Zero means unlimited. Stream large results instead of materializing them all in memory. |
 | `query_retries` | int | `2` | Retry budget for eligible reads through query methods. See [HTTP retries](#http-retries) for connection-close retries, commands, and inserts, and [Native TCP interface](#tcp-sessions-and-reconnects) for TCP. |
 | `connect_timeout` | int for sync, float for async | `10` | Timeout in seconds for establishing a new connection. Waiting for a free connection pool slot is excluded. The async client accepts fractional seconds. |
@@ -175,7 +175,13 @@ The TCP interface is experimental. While it is experimental, these behaviors may
 
 TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `insert`, `insert_df`, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
 
-`get_client` accepts these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. `compress` and `compression` are accepted and ignored, so TCP traffic is not compressed. Other arguments, such as `session_id`, `headers`, and `pool_mgr`, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
+`get_client` accepts these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `compress`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. Other arguments, such as `session_id`, `headers`, and `pool_mgr`, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
+
+Compression is on by default. With `compress=True`, the server picks the response codec from its `network_compression_method` setting. The server default is LZ4 before ClickHouse 26.9 and ZSTD from 26.9. `compress="lz4"` and `compress="zstd"` select the response codec. If the server uses a different codec, the client sets the `network_compression_method` client setting. If the client cannot change the setting, it logs one warning and uses the server's codec. Compressed uploads always use LZ4. An explicit `network_compression_method` value in `settings`, a `ch_` argument, or the DSN takes priority.
+
+Pass `compress=False`, `None`, or `""` to turn compression off. The `compression` alias and DSN options such as `?compress=zstd` or `?compress=false` also work. If you set both `compress` and `compression`, `compress` takes priority. Codec names are case-sensitive. The HTTP codecs `"gzip"`, `"br"`, and `"deflate"` and unknown codec names raise `ProgrammingError`. TCP compression runs in `clickhouse-connect-core` and does not require the `lz4` extra.
+
+On a remote server, a query that follows an idle gap of more than a fraction of a second can take a few extra round trips while the network ramps up its sending rate. This applies to HTTP and TCP alike and is not a client setting.
 
 TLS accepts `verify`, `ca_cert`, `client_cert`, `client_cert_key`, and `server_host_name`. Verification is on by default. On TCP, `verify="proxy"` verifies the server like `verify=True` and implies `tls_mode="proxy"`, as on HTTPS. `server_host_name` sets the name for SNI and certificate verification. ClickHouse tries to authenticate the named user with the client certificate before password authentication. A client certificate needs a `username` unless `tls_mode` is `"strict"` or `"proxy"`, as on HTTPS. Otherwise TCP ignores `tls_mode`. The server tries the client certificate whenever one is sent, so `"strict"` and `"proxy"` do not turn certificate authentication off.
 
@@ -213,6 +219,7 @@ Read-only queries, including those sent through `command`, retry up to `query_re
 
 #### Known differences from HTTP {#tcp-known-differences-from-http}
 
+- An insert takes one more round trip than on HTTP, because the client waits for the table schema from the server before it sends data. On a high-latency link this adds that latency to each insert.
 - Server errors have a numeric `code` and message. The symbolic error name is not available.
 - `command` renders results in the client, so some values are spelled differently from HTTP. `Dynamic` and `Time` values can differ, `DateTime64` fractions always have six digits, and `output_format_*` settings are ignored. Totals and extremes rows are dropped.
 - On servers before 26.7, a query parameter whose name is also a setting name, such as `limit`, fails. Rename the parameter or use HTTP.

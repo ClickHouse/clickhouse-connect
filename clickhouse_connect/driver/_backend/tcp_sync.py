@@ -1,4 +1,4 @@
-"""Synchronous, uncompressed ClickHouse native TCP transport."""
+"""Synchronous ClickHouse native TCP transport."""
 
 from __future__ import annotations
 
@@ -142,6 +142,7 @@ class TcpSyncBackend:
         send_receive_timeout: float,
         client_name: str | None,
         quota_key: str,
+        compression: bool,
         ssl_context: ssl.SSLContext | None = None,
         server_host_name: str | None = None,
     ) -> None:
@@ -151,7 +152,7 @@ class TcpSyncBackend:
         self._server_host_name = server_host_name or host
         self._connect_timeout = connect_timeout
         self._io_timeout = send_receive_timeout
-        self._hello = client_hello(client_name, username, password, quota_key)
+        self._hello = client_hello(client_name, username, password, quota_key, compression=compression)
         self._state = Condition()
         self._active: _Exchange | None = None
         self._connection: _Connection | None = None
