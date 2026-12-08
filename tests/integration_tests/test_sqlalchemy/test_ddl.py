@@ -7,7 +7,7 @@ from sqlalchemy import Column, Integer, MetaData, select, text
 from sqlalchemy.engine.base import Engine
 from sqlalchemy.orm import declarative_base
 
-from clickhouse_connect import common, dbapi
+from clickhouse_connect import dbapi
 from clickhouse_connect.cc_sqlalchemy import final
 from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import (
     UUID,
@@ -39,7 +39,6 @@ from tests.integration_tests.conftest import TestConfig
 
 def test_create_database(test_engine: Engine, test_config: TestConfig, test_db: str):
     if test_db:
-        common.set_setting("invalid_setting_action", "drop")
         with test_engine.begin() as conn:
             create_db = f"create_db_{test_db}"
             if not test_engine.dialect.has_database(conn, create_db):
@@ -58,7 +57,6 @@ class ColorEnum(PyEnum):
 
 
 def test_create_table(test_engine: Engine, test_db: str, test_table_engine: str):
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         table_cls = engine_map[test_table_engine]
         metadata = db.MetaData(schema=test_db)
@@ -99,7 +97,6 @@ def test_create_table(test_engine: Engine, test_db: str, test_table_engine: str)
 
 
 def test_declarative(test_engine: Engine, test_db: str, test_table_engine: str):
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS users_test"))
         table_cls = engine_map[test_table_engine]
@@ -119,7 +116,6 @@ def test_declarative(test_engine: Engine, test_db: str, test_table_engine: str):
 
 
 def test_final_modifier_replacing_merge_tree(test_engine: Engine, test_db: str):
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         metadata = db.MetaData(schema=test_db)
 
@@ -157,7 +153,6 @@ def test_final_modifier_replacing_merge_tree(test_engine: Engine, test_db: str):
 
 def test_final_modifier_error_cases(test_engine: Engine, test_db: str):
     """Test FINAL modifier error handling"""
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         metadata = db.MetaData(schema=test_db)
 
@@ -208,7 +203,6 @@ def test_final_modifier_error_cases(test_engine: Engine, test_db: str):
 
 def test_expression_sorting_key(test_engine: Engine, test_db: str):
     """Create a MergeTree with a function-expression sorting key and confirm the server reflects it."""
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS expr_sorting_key_test"))
         metadata = MetaData(schema=test_db)
@@ -235,7 +229,6 @@ def test_expression_sorting_key(test_engine: Engine, test_db: str):
 
 def test_desc_sorting_key(test_engine: Engine, test_db: str):
     """DESC sorting keys are stable from ClickHouse 26.6; verify end-to-end where supported."""
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         if not conn.connection.driver_connection.client.min_version("26.6"):
             pytest.skip("DESC sorting keys are experimental before ClickHouse 26.6")
@@ -260,7 +253,6 @@ def test_desc_sorting_key(test_engine: Engine, test_db: str):
 
 def test_engine_clause_string_literal_roundtrip(test_engine: Engine, test_db: str):
     """A backslash string literal in an engine clause must use ClickHouse escaping so the server accepts it."""
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS engine_literal_test"))
         metadata = MetaData(schema=test_db)
@@ -282,7 +274,6 @@ def test_engine_clause_string_literal_roundtrip(test_engine: Engine, test_db: st
 
 def test_qbit_table(test_engine: Engine, test_db: str, test_table_engine: str, test_config: TestConfig):
     """Test QBit type DDL and basic operations"""
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         if test_config.cloud:
             pytest.skip("QBit type requires allow_experimental_qbit_type setting, but settings are locked in cloud")

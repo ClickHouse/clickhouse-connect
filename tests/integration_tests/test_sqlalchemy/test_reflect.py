@@ -7,7 +7,6 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.sql.elements import TextClause
 
-from clickhouse_connect import common
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import sqla_type_from_name
 from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import Geometry, MultiPoint, Point, SimpleAggregateFunction, UInt32
 from clickhouse_connect.datatypes.format import clear_all_formats, set_default_formats
@@ -16,7 +15,6 @@ from tests.integration_tests.conftest import supports_multi_point
 
 
 def test_basic_reflection(test_engine: Engine):
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         metadata = db.MetaData(schema="system")
         table = db.Table("tables", metadata, autoload_with=test_engine)
@@ -27,7 +25,6 @@ def test_basic_reflection(test_engine: Engine):
 
 
 def test_full_table_reflection(test_engine: Engine, test_db: str):
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.reflect_test"))
         conn.execute(
@@ -45,7 +42,6 @@ def test_full_table_reflection(test_engine: Engine, test_db: str):
 
 
 def test_types_reflection(test_engine: Engine, test_db: str):
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.sqlalchemy_types_test"))
         conn.execute(text(f"CREATE TABLE {test_db}.sqlalchemy_types_test (key UInt32, pt Point) ENGINE MergeTree ORDER BY key"))
@@ -66,7 +62,6 @@ def test_geometry_reflection(test_engine: Engine, test_db: str, test_client):
     if resolved_type != "Geometry":
         pytest.skip(f"Geometry is not supported by server {test_client.server_version}")
 
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         try:
             conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.sqlalchemy_geometry_test"))
@@ -85,7 +80,6 @@ def test_multi_point_reflection(test_engine: Engine, test_db: str, test_client):
     if not supports_multi_point(test_client):
         pytest.skip(f"MultiPoint is not supported by server {test_client.server_version}")
 
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         try:
             conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.sqlalchemy_multi_point_test"))
@@ -161,15 +155,12 @@ def test_column_expression_reflection(test_engine: Engine, test_db: str):
 
 
 def test_table_exists(test_engine: Engine):
-    common.set_setting("invalid_setting_action", "drop")
     inspector = inspect(test_engine)
     assert inspector.has_table(table_name="columns", schema="system")
     assert not inspector.has_table(table_name="nope", schema="fake_db")
 
 
 def test_direct_inspector_reflection(test_engine: Engine, monkeypatch):
-    common.set_setting("invalid_setting_action", "drop")
-
     inspector = inspect(test_engine)
     pool_events = []
 
@@ -222,8 +213,6 @@ def test_direct_inspector_reflection(test_engine: Engine, monkeypatch):
 
 
 def test_reflection_column_filters(test_engine: Engine):
-    common.set_setting("invalid_setting_action", "drop")
-
     table = Table("tables", MetaData(schema="system"), autoload_with=test_engine, include_columns=["name"])
     assert [column.name for column in table.columns] == ["name"]
 
@@ -233,7 +222,6 @@ def test_reflection_column_filters(test_engine: Engine):
 
 
 def test_get_schema_names(test_engine: Engine):
-    common.set_setting("invalid_setting_action", "drop")
     inspector = inspect(test_engine)
     schema_names = inspector.get_schema_names()
     assert isinstance(schema_names, list)
@@ -242,7 +230,6 @@ def test_get_schema_names(test_engine: Engine):
 
 
 def test_get_table_names(test_engine: Engine, test_db: str):
-    common.set_setting("invalid_setting_action", "drop")
     inspector = inspect(test_engine)
     system_tables = inspector.get_table_names(schema="system")
     assert isinstance(system_tables, list)
@@ -257,7 +244,6 @@ def test_metadata_reflect(test_engine: Engine, test_db: str):
     The dialect does not reflect a primary key: ClickHouse PRIMARY KEY /
     ORDER BY is not a uniqueness guarantee, so the identity key is left for
     application code to declare explicitly."""
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.reflect_pk_test"))
         conn.execute(
@@ -281,7 +267,6 @@ def test_metadata_reflect(test_engine: Engine, test_db: str):
 
 def test_user_declared_primary_key(test_engine: Engine, test_db: str):
     """A user-declared primary key on a pre-declared column survives reflection."""
-    common.set_setting("invalid_setting_action", "drop")
     with test_engine.begin() as conn:
         conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.reflect_user_pk_test"))
         conn.execute(
@@ -308,7 +293,6 @@ def test_reflection_with_string_bytes_format(test_engine: Engine, test_db: str):
     Metadata queries force String -> string decode (same as core _INTERNAL_QUERY_FORMATS).
     User SELECT data still returns bytes. Closes #920.
     """
-    common.set_setting("invalid_setting_action", "drop")
     table_name = "reflect_bytes_fmt"
     try:
         with test_engine.begin() as conn:
