@@ -14,7 +14,8 @@ use ch_core_rs::schema::ChType;
 use crate::buffers::{column_buffers, ColumnBuffers};
 use crate::decoder::{buffer_to_vec, decode_err, decode_options};
 use crate::pyval::{
-    fill_column, prepare_column_ctx, resolve_default_timezone, ColumnCtx, DefaultTimezoneScope,
+    fill_column, materialize_run, prepare_column_ctx, prepare_column_ctx_with_materializer,
+    resolve_default_timezone, ColumnCtx, DefaultTimezoneScope,
 };
 
 /// Wrapper to make ArrowArrayStream Send-safe for PyCapsule.
@@ -222,12 +223,14 @@ impl ColBatch {
     }
 
     /// Get column `index` as a single Python list, concatenated across chunks.
-    #[pyo3(signature = (index, raw_time_ticks = false))]
+    /// `leaf_materializer(type_name, values, storage)` converts each nonempty typed leaf.
+    #[pyo3(signature = (index, raw_time_ticks = false, leaf_materializer = None))]
     fn column_data<'py>(
         &self,
         py: Python<'py>,
         index: usize,
         raw_time_ticks: bool,
+        leaf_materializer: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         if index >= self.inner.num_columns() {
             return Err(PyValueError::new_err(format!(
@@ -237,7 +240,12 @@ impl ColBatch {
         }
 
         let _scope = DefaultTimezoneScope::enter(self.default_timezone.clone());
-        let ctx = prepare_column_ctx(py, &self.inner.schema.fields[index].ch_type, raw_time_ticks)?;
+        let ctx = prepare_column_ctx_with_materializer(
+            py,
+            &self.inner.schema.fields[index].ch_type,
+            raw_time_ticks,
+            leaf_materializer,
+        )?;
         column_to_pylist(py, &self.inner.chunks, index, &ctx)
     }
 
@@ -500,6 +508,16 @@ fn column_to_pylist<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     check_column_shape(chunks, col_idx)?;
     let total_rows: usize = chunks.iter().map(|c| c.num_rows).sum();
+    if ctx.materializer.is_some() {
+        let mut values = Vec::with_capacity(total_rows);
+        for chunk in chunks {
+            // Safety: the held Python token and check_column_shape validate each fill.
+            values.extend(unsafe {
+                materialize_run(py, &chunk.columns[col_idx], ctx, chunk.num_rows)?
+            });
+        }
+        return PyList::new(py, values);
+    }
     unsafe {
         let list_ptr = ffi::PyList_New(total_rows as ffi::Py_ssize_t);
         if list_ptr.is_null() {

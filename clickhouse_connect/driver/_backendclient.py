@@ -69,6 +69,11 @@ class SyncBackendClient(Client):
             query_result._interrupt_on_close = True
         return cast(QueryResult, query_result)
 
+    def _prepare_insert_context(self, context: InsertContext) -> None:
+        context.protocol_revision = 0
+        if context.compression is None:
+            context.compression = self.write_compression
+
     def data_insert(self, context: InsertContext) -> QuerySummary:
         """
         See BaseClient doc_string for this method
@@ -77,8 +82,9 @@ class SyncBackendClient(Client):
             logger.debug("No data included in insert, skipping")
             return QuerySummary()
 
-        if context.compression is None:
-            context.compression = self.write_compression
+        self._prepare_insert_context(context)
+        context.insert_exception = None
+        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         threaded = self._transform.threaded_insert
         active_source = None
         if threaded:
@@ -107,13 +113,18 @@ class SyncBackendClient(Client):
                 return active_source.gen
             return self._transform.build_insert(context)
 
-        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         try:
-            return QuerySummary(self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen))
+            summary = self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen)
         finally:
             if active_source is not None:
-                active_source.close()
+                active_source.close(timeout=None)
             context.data = None
+            serializer_error = context.insert_exception
+            context.insert_exception = None
+
+        if serializer_error is not None:
+            raise serializer_error
+        return QuerySummary(summary)
 
     def raw_insert(
         self,

@@ -962,6 +962,8 @@ class AsyncBackendClient(Client):
             logger.debug("No data included in insert, skipping")
             return QuerySummary()
 
+        context.protocol_revision = 0
+        context.insert_exception = None
         if context.compression is None:
             context.compression = self.write_compression
 

@@ -1,7 +1,7 @@
 import datetime
-import decimal
 import json
 from collections.abc import Callable
+from decimal import Decimal
 from ipaddress import IPv4Address
 from uuid import UUID
 
@@ -82,8 +82,8 @@ def test_variant(param_client: Client, call, table_context: Callable):
     ):
         data = [
             [1, 58322, None],
-            [2, "a string", decimal.Decimal("55.20")],
-            [3, UUID("bef56f14-0870-4f82-a35e-9a47eff45a5b"), decimal.Decimal("777.25")],
+            [2, "a string", Decimal("55.20")],
+            [3, UUID("bef56f14-0870-4f82-a35e-9a47eff45a5b"), Decimal("777.25")],
             [4, [120, 250], IPv4Address("243.12.55.44")],
         ]
         call(param_client.insert, "basic_variants", data)
@@ -91,7 +91,7 @@ def test_variant(param_client: Client, call, table_context: Callable):
         assert result[0][1] == 58322
         assert result[1][1] == "a string"
         assert result[2][1] == UUID("bef56f14-0870-4f82-a35e-9a47eff45a5b")
-        assert result[2][2] == decimal.Decimal("777.25")
+        assert result[2][2] == Decimal("777.25")
         assert result[3][1] == [120, 250]
         assert result[3][2] == IPv4Address("243.12.55.44")
 
@@ -261,8 +261,7 @@ def test_dynamic_shared_variant_table_values(param_client: Client, call, table_c
         assert result[0][1] == datetime.date(2024, 1, 2)
         assert result[2][1] == [1, 2, 3]
         assert result[3][1] == "hello"
-        # Decimal has no single-value decoder and keeps the raw fallback
-        assert isinstance(result[4][1], bytes)
+        assert result[4][1] == result[4][2] == Decimal("1.50")
 
 
 @pytest.mark.parametrize(
@@ -660,10 +659,10 @@ def test_variant_in_tuple(param_client: Client, call, table_context: Callable):
 
 def test_typed_variant_name_normalization(param_client: Client, call, table_context: Callable):
     with table_context("variant_norm", ["key Int32", "v1 Variant(Decimal(10, 2), String)"]):
-        data = [[1, typed_variant(decimal.Decimal("1.50"), "Decimal(10,2)")]]
+        data = [[1, typed_variant(Decimal("1.50"), "Decimal(10,2)")]]
         call(param_client.insert, "variant_norm", data)
         result = call(param_client.query, "SELECT * FROM variant_norm ORDER BY key").result_set
-        assert result[0][1] == decimal.Decimal("1.50")
+        assert result[0][1] == Decimal("1.50")
 
 
 @pytest.mark.parametrize(

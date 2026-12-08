@@ -4,7 +4,7 @@ use ch_core_rs::native::decode::decode_next_block;
 use ch_core_rs::native::varint::ByteReader;
 use ch_tcp_proto::{
     ClientHello, Connection, Event, FailureKind, InsertBlockError, ProtocolError, Query,
-    ServerHello, State, DEFAULT_MAX_BLOCK_BYTES,
+    ServerHello, SettingKind, State, DEFAULT_MAX_BLOCK_BYTES,
 };
 use pyo3::exceptions::{PyEOFError, PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -91,8 +91,36 @@ impl TcpConnection {
             .with_query_id(query_id)
             .with_os_user(self.os_user.as_str())
             .with_hostname(self.client_hostname.as_str());
-        for (name, value) in query_pairs(settings)? {
-            query = query.with_setting(name, value);
+        if let Some(settings) = settings {
+            for entry in settings.try_iter()? {
+                let entry = entry?;
+                let (name, value, kind) = match entry.cast::<PyTuple>()?.len() {
+                    2 => {
+                        let (name, value) = entry.extract::<(String, String)>()?;
+                        (name, value, SettingKind::Important)
+                    }
+                    3 => {
+                        let (name, value, kind) = entry.extract::<(String, String, &str)>()?;
+                        let kind = match kind {
+                            "important" => SettingKind::Important,
+                            "optional" => SettingKind::Optional,
+                            "custom" => SettingKind::Custom,
+                            _ => {
+                                return Err(PyValueError::new_err(format!(
+                                    "Unknown TCP setting kind {kind:?}"
+                                )))
+                            }
+                        };
+                        (name, value, kind)
+                    }
+                    length => {
+                        return Err(PyValueError::new_err(format!(
+                            "TCP setting tuples must have 2 or 3 items, got {length}"
+                        )))
+                    }
+                };
+                query = query.with_setting_kind(name, value, kind);
+            }
         }
         for (name, value) in query_pairs(parameters)? {
             query = query.with_parameter(name, value);

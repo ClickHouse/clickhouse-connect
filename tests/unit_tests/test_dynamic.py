@@ -119,6 +119,22 @@ def test_dynamic_shared_compound_values(encoded, expected):
     assert dynamic.decode_shared_variant_value(encoded, QueryContext()) == expected
 
 
+@pytest.mark.parametrize("decode", [dynamic.decode_shared_variant_value, dynamic.decode_shared_data_value])
+@pytest.mark.parametrize("read_format,expected", [("native", "00ff80"), ("bytes", b"\x00\xff\x80")])
+def test_dynamic_shared_non_utf8_string(decode, read_format, expected):
+    ctx = QueryContext(query_formats={"String": read_format})
+    assert decode(b"\x15\x03\x00\xff\x80", ctx) == expected
+
+
+@pytest.mark.parametrize("decode", [dynamic.decode_shared_variant_value, dynamic.decode_shared_data_value])
+def test_shared_string_bytes_with_numpy_string_limit(decode):
+    np = pytest.importorskip("numpy")
+    ctx = QueryContext(query_formats={"String": "bytes"}, use_numpy=True, max_str_len=4)
+    value = decode(b"\x15\x08abcdefgh", ctx)
+    assert isinstance(value, np.str_)
+    assert value == "abcd"
+
+
 @pytest.mark.parametrize("shape", ["scalar", "array", "tuple", "array_tuple", "nullable"])
 @pytest.mark.parametrize("formatted", [False, True])
 @pytest.mark.parametrize(
@@ -196,7 +212,7 @@ def test_dynamic_shared_scalar_values(shape, formatted, type_bytes, payload, typ
         pytest.param(b"\x1e", b"\x1e", id="truncated-type"),
         pytest.param(b"\x1e\x01\x02\x0d", b"\x1e\x01\x02\x0d", id="truncated-array"),
         pytest.param(b"\x1e\x01\x01\x0d\xff", b"\x1e\x01\x01\x0d\xff", id="trailing-bytes"),
-        pytest.param(b"\x1f\x01\x16\x01x", b"\x1f\x01\x16\x01x", id="unsupported-nested-type"),
+        pytest.param(b"\x1f\x01\x2a", b"\x1f\x01\x2a", id="unsupported-nested-type"),
         pytest.param(b"\x27\x15", "\x27\x15", id="printable-truncated-type"),
         pytest.param(b"\x27\x15\x01\x00z", "\x27\x15\x01\x00z", id="printable-trailing-bytes"),
         pytest.param(b"\x0f\x0c", b"\x0f\x0c", id="truncated-date"),
@@ -211,7 +227,16 @@ def test_dynamic_shared_compound_fallback(encoded, expected):
     assert dynamic.decode_shared_variant_value(encoded, QueryContext()) == expected
 
 
-@pytest.mark.parametrize("prefix", [" ", "#", "&", "'", "+", "0", "-"])
+@pytest.mark.parametrize("prefix", [" ", "#", "&", "'", "+", "0", "-", ","])
 def test_dynamic_shared_plain_string(prefix):
     value = prefix + "user_1"
     assert dynamic.decode_shared_variant_value(value.encode(), QueryContext()) == value
+
+
+@pytest.mark.parametrize("value", [b",user_1", b"," + b"u" * 256])
+def test_dynamic_plain_comma_string_skips_binary_decoder(monkeypatch, value):
+    def unexpected_decode(*_args, **_kwargs):
+        pytest.fail("Plain text must not enter the binary decoder")
+
+    monkeypatch.setattr(dynamic, "_decode_binary_value", unexpected_decode)
+    assert dynamic.decode_shared_variant_value(value, QueryContext()) == value.decode("utf8")

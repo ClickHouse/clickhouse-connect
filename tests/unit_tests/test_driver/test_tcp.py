@@ -5,9 +5,13 @@ from types import SimpleNamespace
 import certifi
 import pytest
 
+from clickhouse_connect import get_client
 from clickhouse_connect.driver import create_async_client, create_client
+from clickhouse_connect.driver._backend import tcp_sync, tcpcommon
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.buffer import ResponseBuffer
 from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
+from clickhouse_connect.driver.models import SettingDef
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.transform import NativeTransform
 
@@ -196,7 +200,8 @@ def test_tcp_ignored_options_warn_once(monkeypatch, caplog):
     from clickhouse_connect.driver import _tcpclient
 
     class FakeClient:
-        def __init__(self, *args, native_codec=None, secure=False):
+        def __init__(self, *args, compress=True, native_codec=None, secure=False):
+            assert compress is True
             self.native_codec = native_codec
 
     monkeypatch.setattr(_tcpclient, "TcpClient", FakeClient)
@@ -211,6 +216,97 @@ def test_tcp_ignored_options_warn_once(monkeypatch, caplog):
     )
     assert client.native_codec == "python"
     assert caplog.messages == ["Ignoring arguments with no TCP meaning: form_encode_query_params, headers, http_proxy, pool_mgr"]
+
+
+@pytest.mark.parametrize(
+    "compress,expected",
+    [
+        (True, (True, None)),
+        (False, (False, None)),
+        (None, (False, None)),
+        ("", (False, None)),
+        ("false", (False, None)),
+        ("lz4", (True, "LZ4")),
+        ("zstd", (True, "ZSTD")),
+        ("LZ4", None),
+        ("gzip", None),
+    ],
+)
+def test_tcp_compression_mapping(compress, expected):
+    if expected is None:
+        with pytest.raises(ProgrammingError, match="lz4.*zstd"):
+            tcpcommon.negotiate_tcp_compression(compress)
+    else:
+        assert tcpcommon.negotiate_tcp_compression(compress) == expected
+
+
+@pytest.fixture
+def tcp_compression_engine(monkeypatch):
+    engine_args = []
+
+    def create_engine(**kwargs):
+        engine_args.append(kwargs)
+
+    def connect(backend):
+        tcpcommon.create_engine(backend._engine, backend._hello)
+        return 54460
+
+    monkeypatch.setattr(tcp_sync, "engine_factory", lambda: create_engine)
+    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "connect", connect)
+    monkeypatch.setattr(TcpClient, "_init_common_settings", lambda *_: None)
+    return engine_args
+
+
+@pytest.mark.parametrize(
+    "options,enabled",
+    [
+        ({}, True),
+        ({"compress": False}, False),
+        ({"dsn": "tcp://localhost?compress=false"}, False),
+        ({"dsn": "tcp://localhost?compress=lz4"}, True),
+        ({"generic_args": {"compression": False}}, False),
+        ({"compress": True, "compression": False}, True),
+    ],
+)
+def test_tcp_compression_reaches_engine(options, enabled, tcp_compression_engine):
+    get_client(interface="tcp", native_codec="python", **options)
+    assert tcp_compression_engine[0].get("compression") is enabled
+
+
+def test_tcp_rejects_http_compression(tcp_compression_engine):
+    with pytest.raises(ProgrammingError, match="lz4.*zstd"):
+        get_client(interface="tcp", native_codec="python", compress="gzip")
+    assert not tcp_compression_engine
+
+
+@pytest.mark.parametrize(
+    "compress,current,readonly,settings,expected,warns",
+    [
+        ("zstd", "LZ4", 0, {}, "ZSTD", False),
+        ("zstd", "LZ4", 1, {}, None, True),
+        ("zstd", "LZ4", 1, {"network_compression_method": "LZ4"}, None, False),
+        ("zstd", "ZSTD", 0, {}, None, False),
+        ("zstd", "ZSTD", 1, {}, None, False),
+        ("zstd", "ZSTD", 0, {"network_compression_method": "LZ4"}, "LZ4", False),
+        ("lz4", "ZSTD", 0, {}, "LZ4", False),
+        ("lz4", "ZSTD", 1, {}, None, True),
+        ("lz4", "lz4", 1, {}, None, False),
+        ("true", "ZSTD", 0, {}, None, False),
+    ],
+)
+def test_tcp_response_method_setting(compress, current, readonly, settings, expected, warns, tcp_compression_engine, monkeypatch, caplog):
+    name = "network_compression_method"
+
+    def discover(client, _tz_source):
+        client.server_settings = {name: SettingDef(name, current, readonly)}
+
+    monkeypatch.setattr(TcpClient, "_init_common_settings", discover)
+    client = get_client(dsn=f"tcp://localhost?compress={compress}", native_codec="python", settings=settings)
+
+    assert client.get_client_setting(name) == expected
+    warnings = [message for message in caplog.messages if name in message]
+    assert len(warnings) == int(warns)
+    assert tcp_compression_engine[0].get("compression") is True
 
 
 @pytest.mark.parametrize("block_info,use_numpy", [(False, False), (True, True)])

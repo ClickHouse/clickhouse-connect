@@ -33,7 +33,7 @@ Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install
 | `dsn` | str or None | `None` | Connection URL. Explicit keyword arguments take precedence over values parsed from the DSN. Percent-encode reserved characters in credentials and database names. |
 | `settings` | dict or None | `None` | ClickHouse settings applied to every request made by the client. |
 | `headers` | dict or None | `None` | HTTP headers applied to every request, including client initialization. User headers are applied after driver defaults and can override them. |
-| `compress` | bool or str | `True` | Enable compression or select `"lz4"`, `"zstd"`, `"br"`, or `"gzip"`. See [Compression](/integrations/language-clients/python/additional-options#compression). |
+| `compress` | bool, str, or None | `True` | Enable compression or select a codec. See [HTTP compression](/integrations/language-clients/python/additional-options#compression) and [TCP compression](#tcp-supported-methods-and-options). |
 | `query_limit` | int | `0` | Default row limit appended to eligible queries. Zero means unlimited. Stream large results instead of materializing them all in memory. |
 | `query_retries` | int | `2` | Retry budget for eligible reads through query methods. See [HTTP retries](#http-retries) for connection-close retries, commands, and inserts, and [Native TCP interface](#tcp-sessions-and-reconnects) for TCP. |
 | `connect_timeout` | int for sync, float for async | `10` | Timeout in seconds for establishing a new connection. Waiting for a free connection pool slot is excluded. The async client accepts fractional seconds. |
@@ -173,9 +173,15 @@ The TCP interface is experimental. While it is experimental, these behaviors may
 
 #### Supported methods and options {#tcp-supported-methods-and-options}
 
-TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
+TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `insert`, `insert_df`, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
 
-`get_client` accepts these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. `compress` and `compression` are accepted and ignored, so TCP traffic is not compressed. Other arguments, such as `session_id`, `headers`, and `pool_mgr`, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
+`get_client` accepts these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `compress`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. Other arguments, such as `session_id`, `headers`, and `pool_mgr`, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
+
+Compression is on by default. With `compress=True`, the server picks the response codec from its `network_compression_method` setting. The server default is LZ4 before ClickHouse 26.9 and ZSTD from 26.9. `compress="lz4"` and `compress="zstd"` select the response codec. If the server uses a different codec, the client sets the `network_compression_method` client setting. If the client cannot change the setting, it logs one warning and uses the server's codec. Compressed uploads always use LZ4. An explicit `network_compression_method` value in `settings`, a `ch_` argument, or the DSN takes priority.
+
+Pass `compress=False`, `None`, or `""` to turn compression off. The `compression` alias and DSN options such as `?compress=zstd` or `?compress=false` also work. If you set both `compress` and `compression`, `compress` takes priority. Codec names are case-sensitive. The HTTP codecs `"gzip"`, `"br"`, and `"deflate"` and unknown codec names raise `ProgrammingError`. TCP compression runs in `clickhouse-connect-core` and does not require the `lz4` extra.
+
+On a remote server, a query that follows an idle gap of more than a fraction of a second can take a few extra round trips while the network ramps up its sending rate. This applies to HTTP and TCP alike and is not a client setting.
 
 TLS accepts `verify`, `ca_cert`, `client_cert`, `client_cert_key`, and `server_host_name`. Verification is on by default. On TCP, `verify="proxy"` verifies the server like `verify=True` and implies `tls_mode="proxy"`, as on HTTPS. `server_host_name` sets the name for SNI and certificate verification. ClickHouse tries to authenticate the named user with the client certificate before password authentication. A client certificate needs a `username` unless `tls_mode` is `"strict"` or `"proxy"`, as on HTTPS. Otherwise TCP ignores `tls_mode`. The server tries the client certificate whenever one is sent, so `"strict"` and `"proxy"` do not turn certificate authentication off.
 
@@ -185,13 +191,13 @@ These features raise `NotSupportedError`:
 
 - `get_async_client`
 - `access_token`, `token_provider`, and `set_access_token`
-- the `insert`, `insert_df`, `insert_arrow`, `insert_df_arrow`, and `raw_insert` methods
+- the `insert_arrow`, `insert_df_arrow`, and `raw_insert` methods, and `insert_file`
 - `raw_query`, `raw_stream`, and the Arrow query methods
 - external data and `command` with `data`
 - the `role` setting and a per-call `quota_key` setting
 - `FORMAT` and `INTO OUTFILE` clauses in `command`
 
-The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, and reflection work. Inserts and the async SQLAlchemy engine raise `NotSupportedError`. This path does not have full test coverage yet.
+The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy engine raises `NotSupportedError`. This path does not have full test coverage yet.
 
 A TCP client has one connection. Calls from other threads wait for the current call to finish. While a streaming result is open, query and command calls on the same client raise `ProgrammingError` and `ping` returns `False`. Consume or close the stream first. Closing a stream before its end closes the connection, and the next call opens a new one.
 
@@ -200,10 +206,10 @@ A TCP client has one connection. Calls from other threads wait for the current c
 A TCP connection is a server session. `SET` statements and temporary tables persist on it like they do in an HTTP session. As on HTTP, a client `database` is selected again before each call, so a SQL `USE` lasts until the next call. Without a client `database`, a SQL `USE` stays in effect.
 
 - Client settings, including `settings`, `set_client_setting`, DSN settings, and `ch_` arguments, are sent in one `SET` statement each time a connection opens. A changed client setting is sent before the next call. The `readonly` client setting is the exception and goes with each query. An invalid client setting raises `DatabaseError` when the client is created or on the next call, and `ping` returns `False` until it is fixed.
-- Per-call `settings` go with each query.
-- A query that fails with a server error keeps the connection and its session state. The exception is a query that sends settings with the query, meaning per-call settings or the client `readonly` setting, and fails before it returns data. The server then closes the connection, and the session state is lost.
-- Per-call custom settings, such as `SQL_` names, fail. Set them on the client or in a `SETTINGS` clause.
-- When the connection was closed, the next call opens a new one. This happens after a server restart, a network error, an idle timeout on the server, a read, write, or ping timeout, a stream closed before its end, or a change to the `quota_key` client setting. The client logs a warning when it finds that the server closed the connection. A new connection loses `SET` state and temporary tables. Client settings are sent again. Without a client `database`, the last successful `USE` is run again, so the database is kept. If that `USE` fails, the call raises the error and later calls use the client `database`.
+- Per-call `settings` go with each query. This includes custom settings that use a prefix the server allows, such as `SQL_`.
+- A query that fails with a server error keeps the connection and its session state, unless the query sends settings over TCP and the error is the first server response. Then the client closes the connection and the session state is lost. This applies to per-call settings and the client `readonly` setting. It covers any error in the first response, such as an unknown setting name, a bad setting value, a locked setting, or a missing column.
+- A failed `insert` or `insert_df` closes the connection if the column names do not match the table, serialization fails, or the server returns an error after the upload starts. A server error before the upload starts follows the query rule above.
+- When the connection was closed, the next call opens a new one. This happens after an insert failure that closes the connection, a server restart, a network error, an idle timeout on the server, a read, write, or ping timeout, a stream closed before its end, or a change to the `quota_key` client setting. The client logs a warning when it finds that the server closed the connection. A new connection loses `SET` state and temporary tables. Client settings are sent again. Without a client `database`, the last successful `USE` is run again, so the database is kept. If that `USE` fails, the call raises the error and later calls use the client `database`.
 - `close()` forgets the database from `USE`. `close_connections()` keeps it.
 - `USE {db:Identifier}` works with per-call parameters only.
 - Behind a load balancer, a reconnect can reach a different server. Temporary tables and other session state from the earlier server are not there.
@@ -213,11 +219,13 @@ Read-only queries, including those sent through `command`, retry up to `query_re
 
 #### Known differences from HTTP {#tcp-known-differences-from-http}
 
+- An insert takes one more round trip than on HTTP, because the client waits for the table schema from the server before it sends data. On a high-latency link this adds that latency to each insert.
 - Server errors have a numeric `code` and message. The symbolic error name is not available.
 - `command` renders results in the client, so some values are spelled differently from HTTP. `Dynamic` and `Time` values can differ, `DateTime64` fractions always have six digits, and `output_format_*` settings are ignored. Totals and extremes rows are dropped.
 - On servers before 26.7, a query parameter whose name is also a setting name, such as `limit`, fails. Rename the parameter or use HTTP.
 - A `SET session_timezone` statement does not change how the client reads timezone-less `DateTime` values.
 - The `run_query_in_background` client setting is not supported.
+- The `QuerySummary` from `insert` and `insert_df` is built by the client. It has `written_rows`, set to the number of rows sent, and `query_id`. The server counters that HTTP returns are missing, so `written_bytes()` is `0`.
 
 ### HTTP retries {#http-retries}
 
@@ -817,7 +825,7 @@ For the common use case of inserting multiple records into ClickHouse, there is 
 | `context` | `InsertContext` | `None` | Reusable insert context. See [InsertContexts](/integrations/language-clients/python/advanced-inserting#insertcontexts). |
 | `transport_settings` | dict | `None` | HTTP headers added to this request. |
 
-This method returns `QuerySummary`. Its `summary` dictionary contains values reported by the server. `written_rows` is a convenience property, while `written_bytes()` and `query_id()` return the corresponding values. An insert failure raises an exception.
+This method returns `QuerySummary`. Over HTTP, its `summary` dictionary contains values reported by the server. Over TCP, see [Known differences from HTTP](#tcp-known-differences-from-http). `written_rows` is a convenience property, while `written_bytes()` and `query_id()` return the corresponding values. An insert failure raises an exception.
 
 For specialized insert methods that work with Pandas DataFrames, PyArrow Tables, and Arrow-backed DataFrames, see [Advanced Inserting (Specialized Insert Methods)](/integrations/language-clients/python/advanced-inserting#specialized-insert-methods).
 
