@@ -625,8 +625,34 @@ class SharedVariant(String):
         return column
 
 
+def _split_shared_path(value: str) -> tuple[str, str]:
+    """Split the "path type" argument of a JSON SHARED directive.
+
+    The path may be a compound identifier whose parts are backtick or double quoted, such as `a`.`b` or `a`.b,
+    so quoting is tracked per part and only whitespace outside of a quote ends the path.
+    """
+    quote = None
+    end = 0
+    while end < len(value):
+        char = value[end]
+        if quote:
+            if char == "\\":
+                end += 1
+            elif char == quote:
+                if value[end + 1 : end + 2] == quote:
+                    end += 1
+                else:
+                    quote = None
+        elif char in ("`", '"'):
+            quote = char
+        elif char.isspace():
+            break
+        end += 1
+    return value[:end], value[end:].lstrip()
+
+
 class JSON(ClickHouseType):
-    __slots__ = "typed_paths", "typed_types", "skips", "skip_paths", "skip_regexps"
+    __slots__ = "typed_paths", "typed_types", "shared_paths", "skips", "skip_paths", "skip_regexps"
     python_type = dict
     valid_formats = "string", "native"
     _data_size = json_sample_size
@@ -636,6 +662,7 @@ class JSON(ClickHouseType):
     max_dynamic_types = 0
     typed_paths: list[str]
     typed_types: list[ClickHouseType]
+    shared_paths: list[str]
     skips: list[str]
     skip_paths: list[str]
     skip_regexps: list[str]
@@ -647,7 +674,7 @@ class JSON(ClickHouseType):
 
     def __init__(self, type_def: TypeDef):
         limits: dict[str, int] = {}
-        typed: list[tuple[str, ClickHouseType]] = []
+        typed: list[tuple[str, ClickHouseType, bool]] = []
         skip_paths: set[str] = set()
         skip_regexps: list[str] = []
         for raw_key, raw_value in zip(type_def.keys, type_def.values):
@@ -671,14 +698,19 @@ class JSON(ClickHouseType):
                     skip_regexps.append(_decode_ch_string_literal(literal))
                 else:
                     skip_paths.add(unescape_identifier(value))
+            elif key.upper() == "SHARED":
+                # SHARED only changes how MergeTree parts store the path, the Native bytes match a plain typed path
+                path, type_name = _split_shared_path(value)
+                typed.append((unescape_identifier(path), get_from_name(type_name), True))
             else:
-                typed.append((unescape_identifier(key), get_from_name(value)))
+                typed.append((unescape_identifier(key), get_from_name(value), False))
 
         typed.sort(key=lambda item: item[0])
         sorted_skip_paths = sorted(skip_paths)
         skip_regexps.sort()
-        self.typed_paths = [path for path, _ in typed]
-        self.typed_types = [ch_type for _, ch_type in typed]
+        self.typed_paths = [path for path, _, _ in typed]
+        self.typed_types = [ch_type for _, ch_type, _ in typed]
+        self.shared_paths = [path for path, _, shared in typed if shared]
         self.skip_paths = sorted_skip_paths
         self.skip_regexps = skip_regexps
         self.skips = [_format_identifier(path) for path in sorted_skip_paths]
@@ -695,11 +727,16 @@ class JSON(ClickHouseType):
                 keys.append(key)
                 values.append(limit_value)
                 parts.append(f"{key} = {limit_value}")
-        for path, ch_type in typed:
+        for path, ch_type, shared in typed:
             quoted_path = _format_identifier(path)
-            keys.append(quoted_path)
-            values.append(ch_type.name)
-            parts.append(f"{quoted_path} {ch_type.name}")
+            if shared:
+                keys.append("SHARED")
+                values.append(f"{quoted_path} {ch_type.name}")
+                parts.append(f"SHARED {quoted_path} {ch_type.name}")
+            else:
+                keys.append(quoted_path)
+                values.append(ch_type.name)
+                parts.append(f"{quoted_path} {ch_type.name}")
         for path in sorted_skip_paths:
             quoted_path = _format_identifier(path)
             keys.append("SKIP")

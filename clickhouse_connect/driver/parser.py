@@ -174,6 +174,10 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     return tuple(sorted_keys), tuple(sorted_values)
 
 
+# JSON type directives whose argument is more than one token, so the whitespace inside it is kept
+_SPACED_DIRECTIVES = ("SKIP", "SHARED")
+
+
 def parse_columns(expr: str, preserve_names: bool = False):
     """
     Parse a ClickHouse column list of the form (col1 String, col2 Array(Tuple(String, Int32))).  This also handles
@@ -211,20 +215,20 @@ def parse_columns(expr: str, preserve_names: bool = False):
                         names.append(label if preserve_names else unescape_identifier(label))
                         label = ""
                         named = True
-                        char = "=" if preserve_names and names[-1].upper() == "SKIP" and char == "=" else ""
-                    elif preserve_names and named and names[-1].upper() == "SKIP":
+                        char = "=" if preserve_names and names[-1].upper() in _SPACED_DIRECTIVES and char == "=" else ""
+                    elif preserve_names and named and names[-1].upper() in _SPACED_DIRECTIVES:
                         if char.isspace():
                             char = "" if not label or label.endswith(" ") else " "
                     else:
                         char = ""
                 elif char == ",":
-                    columns.append(label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label)
+                    columns.append(label.rstrip() if preserve_names and named and names[-1].upper() in _SPACED_DIRECTIVES else label)
                     named = False
                     label = ""
                     continue
                 elif char == ")":
                     if label or named or columns:
-                        columns.append(label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label)
+                        columns.append(label.rstrip() if preserve_names and named and names[-1].upper() in _SPACED_DIRECTIVES else label)
                     break
             if char in ("'", '"', "`"):
                 quote = char
