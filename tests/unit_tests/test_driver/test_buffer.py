@@ -1,3 +1,7 @@
+import os
+import subprocess
+import sys
+
 import pytest
 from clickhouse_connect.driverc.buffer import ResponseBuffer as CResponseBuffer
 
@@ -70,6 +74,62 @@ def test_read_leb128_large_values(value):
     assert c_result == value
     assert py_result == value
     assert c_result == py_result
+
+
+@pytest.mark.parametrize("reader", ["varint", "string", "nullable-string"])
+def test_compiled_buffer_rejects_overflowing_leb128(reader):
+    encoded = b"\x80" * 9 + b"\x02"
+    if reader == "nullable-string":
+        encoded = b"\x00" + encoded
+    buff = bytes_source(encoded, cls=CResponseBuffer)
+    with pytest.raises(OverflowError, match="LEB128"):
+        if reader == "varint":
+            buff.read_leb128()
+        else:
+            buff.read_str_col(1, "utf8", nullable=reader == "nullable-string")
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("read_array", ("q", sys.maxsize // 8 + 1)),
+        ("read_bytes_col", (sys.maxsize // 2 + 1, 2)),
+        ("read_fixed_str_col", (sys.maxsize // 2 + 1, 2)),
+    ],
+)
+def test_compiled_buffer_rejects_oversized_column(method, args):
+    buff = bytes_source(b"", cls=CResponseBuffer)
+    with pytest.raises(OverflowError, match="Byte count"):
+        getattr(buff, method)(*args)
+
+
+def test_compiled_buffer_handles_corrupt_shared_string_length():
+    code = """
+import sys
+from clickhouse_connect.datatypes.binary_value import _decode_binary_value
+from clickhouse_connect.driver.ctypes import RespBuffCls
+from clickhouse_connect.driver.query import QueryContext
+from clickhouse_connect.driverc.buffer import ResponseBuffer
+
+assert RespBuffCls is ResponseBuffer
+if sys.platform == "linux":
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = 2**30
+    resource.setrlimit(resource.RLIMIT_AS, (limit if soft == resource.RLIM_INFINITY else min(soft, limit), hard))
+
+data = bytes.fromhex("1e1501a4b1e1948ebc316a465521")
+try:
+    _decode_binary_value(data, QueryContext())
+except (MemoryError, OverflowError):
+    pass
+else:
+    raise AssertionError("Invalid shared String length was accepted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], env={**os.environ, "CLICKHOUSE_CONNECT_USE_C": "1"}, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_read_strings():

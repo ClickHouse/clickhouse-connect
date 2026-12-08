@@ -6,9 +6,44 @@ use super::*;
 ///
 /// # Safety
 ///
-/// `root` must be a live exact dict and `value` a live Python object. The GIL
-/// must be held.
+/// Python must be attached. `root` must be a live exact dict and `value` a live
+/// Python object.
 unsafe fn set_json_path(
+    py: Python<'_>,
+    root: *mut ffi::PyObject,
+    path: &JsonPath<'_>,
+    value: *mut ffi::PyObject,
+    with_materializer: bool,
+) -> PyResult<()> {
+    if !with_materializer {
+        return set_json_path_raw(py, root, path, value);
+    }
+    let Some((last, parents)) = path.keys.split_last() else {
+        return Err(json_shape_err());
+    };
+    let mut current = Bound::from_borrowed_ptr(py, root).cast_into::<PyDict>()?;
+    for key in parents {
+        current = match current.get_item(key)? {
+            Some(child) if !child.is_none() => child.cast_into::<PyDict>().map_err(|_| {
+                PyValueError::new_err("Malformed payload: JSON paths collide at a non-object value")
+            })?,
+            _ => {
+                let child = PyDict::new(py);
+                current.set_item(key, &child)?;
+                child
+            }
+        };
+    }
+    current.set_item(last, Bound::from_borrowed_ptr(py, value))
+}
+
+/// Use borrowed path objects when no materializer can run.
+///
+/// # Safety
+///
+/// Python must be attached. `root` must be a private exact dict and `value` a
+/// live object. No callbacks can run while the row dictionaries are filled.
+unsafe fn set_json_path_raw(
     py: Python<'_>,
     root: *mut ffi::PyObject,
     path: &JsonPath<'_>,
@@ -68,7 +103,13 @@ unsafe fn fill_json_path_column<'py>(
             discarded.push(item);
             return;
         }
-        if let Err(path_err) = set_json_path(py, containers[row], path, item.as_ptr()) {
+        if let Err(path_err) = set_json_path(
+            py,
+            containers[row],
+            path,
+            item.as_ptr(),
+            ctx.materializer.is_some(),
+        ) {
             err = Some(path_err);
             discarded.push(item);
         }
@@ -84,6 +125,7 @@ unsafe fn fill_json_path_column<'py>(
 unsafe fn fill_json_dynamic_path<'py>(
     py: Python<'py>,
     column: &DynamicColumn,
+    ctx: &ColumnCtx<'py>,
     path: &JsonPath<'py>,
     rows: usize,
     containers: &[*mut ffi::PyObject],
@@ -100,12 +142,18 @@ unsafe fn fill_json_dynamic_path<'py>(
             discarded.push(item);
             return;
         }
-        if let Err(path_err) = set_json_path(py, containers[row], path, item.as_ptr()) {
+        if let Err(path_err) = set_json_path(
+            py,
+            containers[row],
+            path,
+            item.as_ptr(),
+            ctx.materializer.is_some(),
+        ) {
             err = Some(path_err);
             discarded.push(item);
         }
     };
-    fill_dynamic(py, column, rows, &mut path_sink)?;
+    fill_dynamic(py, column, ctx, rows, &mut path_sink)?;
     if let Some(err) = err {
         return Err(err);
     }
@@ -162,8 +210,8 @@ where
     }
 
     let estimated_keys = json_estimated_keys(structured);
-    // Borrowed pointers after `sink` takes ownership; the sink contract keeps
-    // every valid-row dict alive until this fill returns.
+    let mut retained = ctx.materializer.as_ref().map(|_| Vec::with_capacity(rows));
+    // The plain path borrows the containers from the sink until this fill returns.
     let mut containers: Vec<*mut ffi::PyObject> = Vec::with_capacity(rows);
     for row in 0..rows {
         let item = if validity.is_some_and(|bitmap| !bitmap.is_valid(row)) {
@@ -171,6 +219,10 @@ where
         } else {
             ptr_to_result(py, dict_new_presized(estimated_keys))?
         };
+        if let Some(retained) = &mut retained {
+            // Safety: item is an owned reference until the sink takes it below.
+            retained.push(Bound::from_borrowed_ptr(py, item));
+        }
         containers.push(item);
         sink(row, item);
     }
@@ -185,7 +237,7 @@ where
 
     for (path_name, dynamic) in &structured.dynamic {
         let path = prepare_json_path(py, path_name)?;
-        fill_json_dynamic_path(py, dynamic, &path, rows, &containers, validity)?;
+        fill_json_dynamic_path(py, dynamic, ctx, &path, rows, &containers, validity)?;
     }
 
     if structured.shared_offsets.len() != rows.saturating_add(1)
@@ -193,6 +245,48 @@ where
     {
         return Err(json_shape_err());
     }
+    let count = structured.shared_values.len();
+    let converted_shared = if let Some(materializer) =
+        ctx.materializer.as_ref().filter(|_| count != 0)
+    {
+        let blobs = PyList::new(
+            py,
+            (0..count)
+                .map(|index| pyo3::types::PyBytes::new(py, structured.shared_values.value(index))),
+        )?;
+        let paths = PyList::new(
+            py,
+            (0..count)
+                .map(|index| pyo3::types::PyBytes::new(py, structured.shared_paths.value(index))),
+        )?;
+        let mut values = Vec::with_capacity(count);
+        let mut names = Vec::with_capacity(count);
+        // Safety: apply_materializer transfers one owned reference for each item.
+        let mut value_sink = |_: usize, item| values.push(Bound::from_owned_ptr(py, item).unbind());
+        materialize::apply_materializer(
+            py,
+            materializer,
+            "JSON",
+            blobs.as_any(),
+            count,
+            "json_shared",
+            &mut value_sink,
+        )?;
+        // Safety: apply_materializer transfers one owned reference for each path.
+        let mut path_sink = |_: usize, item| names.push(Bound::from_owned_ptr(py, item).unbind());
+        materialize::apply_materializer(
+            py,
+            materializer,
+            "String",
+            paths.as_any(),
+            count,
+            "json_shared_path",
+            &mut path_sink,
+        )?;
+        Some((values, names))
+    } else {
+        None
+    };
     let mut path_cache: JsonPathCache<'py> = Vec::new();
     let mut value_ctx_cache: SharedCtxCache<'py> = Vec::new();
     for (row, &container) in containers.iter().enumerate() {
@@ -206,19 +300,30 @@ where
         if validity.is_some_and(|bitmap| !bitmap.is_valid(row)) {
             continue;
         }
-        for index in start..end {
-            let path = cached_json_path(py, &mut path_cache, structured.shared_paths.value(index))?;
-            let item = Bound::from_owned_ptr(
-                py,
-                shared_cell_owned_ptr(
+        if let Some((values, paths)) = &converted_shared {
+            for index in start..end {
+                let path_name = paths[index].bind(py).cast::<PyString>()?;
+                let path = cached_json_path(py, &mut path_cache, path_name.to_str()?.as_bytes())?;
+                let item = values[index].bind(py);
+                if !item.is_none() {
+                    set_json_path(py, container, path, item.as_ptr(), true)?;
+                }
+            }
+        } else {
+            for index in start..end {
+                let path =
+                    cached_json_path(py, &mut path_cache, structured.shared_paths.value(index))?;
+                let item = Bound::from_owned_ptr(
                     py,
-                    structured.shared_values.value(index),
-                    Some(&mut value_ctx_cache),
-                )?,
-            );
-            // JSON nulls are absent paths, matching the Python codec.
-            if item.as_ptr() != ffi::Py_None() {
-                set_json_path(py, container, path, item.as_ptr())?;
+                    shared_cell_owned_ptr(
+                        py,
+                        structured.shared_values.value(index),
+                        Some(&mut value_ctx_cache),
+                    )?,
+                );
+                if !item.is_none() {
+                    set_json_path(py, container, path, item.as_ptr(), false)?;
+                }
             }
         }
     }
@@ -372,7 +477,7 @@ pub(super) unsafe fn json_value_owned_ptr<'py>(
                     py,
                     column_value_to_owned_ptr(py, column, child_ctx, row, None)?,
                 );
-                set_json_path(py, root.as_ptr(), path, item.as_ptr())?;
+                set_json_path(py, root.as_ptr(), path, item.as_ptr(), false)?;
             }
             for (path_name, dynamic) in &structured.dynamic {
                 let item =
@@ -386,7 +491,7 @@ pub(super) unsafe fn json_value_owned_ptr<'py>(
                             &prepared
                         }
                     };
-                    set_json_path(py, root.as_ptr(), path, item.as_ptr())?;
+                    set_json_path(py, root.as_ptr(), path, item.as_ptr(), false)?;
                 }
             }
             if structured.shared_offsets.len() <= row + 1 {
@@ -425,10 +530,64 @@ pub(super) unsafe fn json_value_owned_ptr<'py>(
                     )?,
                 );
                 if item.as_ptr() != ffi::Py_None() {
-                    set_json_path(py, root.as_ptr(), path, item.as_ptr())?;
+                    set_json_path(py, root.as_ptr(), path, item.as_ptr(), false)?;
                 }
             }
             Ok(root.into_ptr())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dotted_paths_replace_values_and_preserve_siblings() {
+        Python::initialize();
+        Python::attach(|py| {
+            let root = PyDict::new(py);
+            root.set_item("nested", py.None()).unwrap();
+            for (path, value) in [
+                ("nested.branch.first", 13i64),
+                ("nested.branch.second", 79),
+                ("nested.branch.first", 5),
+            ] {
+                let path = prepare_json_path(py, path).unwrap();
+                let value = value.into_pyobject(py).unwrap();
+                unsafe { set_json_path(py, root.as_ptr(), &path, value.as_ptr(), false).unwrap() };
+            }
+            let nested = root
+                .get_item("nested")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            let branch = nested
+                .get_item("branch")
+                .unwrap()
+                .unwrap()
+                .cast_into::<PyDict>()
+                .unwrap();
+            assert_eq!(branch.len(), 2);
+            assert_eq!(
+                branch
+                    .get_item("first")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                5
+            );
+            assert_eq!(
+                branch
+                    .get_item("second")
+                    .unwrap()
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                79
+            );
+        });
     }
 }

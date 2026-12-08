@@ -104,12 +104,42 @@ column names and types even when every chunk is empty.
 
 ## Exits
 
+### Typed leaf materialization
+
+`ColBatch.column_data(index, leaf_materializer=callback)` adds an optional exit
+before typed leaves are assembled into containers or scattered into Variant/Dynamic.
+The callback receives `(type_name, values, storage)` and returns a sized iterable
+with the same number of cells. Empty leaves do not invoke it. The binding retains
+completed child values until their parents are assembled.
+Results use iteration order. Default sequence iterators can use indexed reads
+without changing that order.
+
+`storage` is `native` for a list of native leaf values. Temporal values in
+`native` lists are raw integer ticks. Nullable temporal leaves always use
+`native`. `native_buffer` carries `(kind, bytes, rows)`
+with owned primitive bytes.
+`dynamic_shared` and `json_shared` carry lists of original self-describing binary
+values and use the pseudo type names `Dynamic` and `JSON`. `json_shared_path`
+carries path-name bytes with pseudo type name `String`. Native String leaves
+are already decoded UTF-8 strings, with invalid bytes rendered as hex.
+LowCardinality dictionaries are converted once and gathered by dictionary index.
+Their callbacks receive dictionary slots. Nullable dictionaries pass `None` in
+slot zero when a row references it. Otherwise, the binding omits slot zero.
+
+The Python driver caches each typed leaf policy for the query. It owns NumPy
+scalar classes, temporal units, Pandas finalization, and null sentinels. Top-level
+leaves that already match Python keep `column_data(index)` and their existing
+finalizer. Drivers that use binding API 3 remain compatible with this core.
+
 ### Private column buffers
 
 `COLUMN_BUFFER_API_VERSION = 1` identifies an additive capability alongside
-the unchanged binding API 3, first packaged in core 0.2.1. The driver checks
-both versions before it selects either Rust codec mode. Non-nullable
-8-64-bit integer, Float32/64, and Boolean converters consume these buffers directly.
+binding API 3, first packaged in core 0.2.1. Both remain required for Rust.
+The separate optional `LEAF_MATERIALIZER_API_VERSION = 1` capability enables
+NumPy/Pandas typed leaf conversion. Without it, the driver routes these queries
+to Python or rejects them in strict mode. Plain queries and inserts remain
+available. Non-nullable 8-64-bit integer, Float32/64, and Boolean converters
+consume these buffers directly.
 Extended Pandas output uses the public `IntegerArray` values/mask constructor
 for nullable integers and float64 arrays with NaN for nullable Float32/64.
 Primitive numeric SimpleAggregateFunction aliases retain their existing null-promotion
@@ -131,7 +161,7 @@ preserves valid NaT scalars separately from SQL NULL. Pandas retains the existin
 all-null and timezone policies.
 Timezone-local values outside the nanosecond range keep the original object
 conversion, including its Pandas-version-dependent range errors.
-Other nullable dates and timestamps keep their Python-object conversion paths.
+Other nullable date and timestamp adapters also use typed buffers when their dtype and null policy permit it.
 Scalar DateTime64 precision validation also covers nullable and alias forms.
 Array(Time/Time64) adapters rebuild nested lists from offsets and duration
 leaves. LowCardinality(Time) adapters gather duration values through each

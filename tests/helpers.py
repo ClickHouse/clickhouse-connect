@@ -11,12 +11,31 @@ from clickhouse_connect.driverc.buffer import ResponseBuffer
 
 from clickhouse_connect.datatypes.base import ClickHouseType
 from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.driver import options
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.transform import NativeTransform
 from clickhouse_connect.tools.datagen import RandomValueDef, random_ascii_str, random_col_data
 
 PROJECT_ROOT_DIR = Path(__file__).parent.parent
 TCP_UINT8_BLOCK = b"\x01\x00\x02\xff\xff\xff\xff\x00\x01\x02\x01n\x05UInt8\x00\x0d\x4f"
+
+
+def exact_cells(value):
+    np, pd = options.np, options.pd
+    if isinstance(value, dict):
+        return type(value), tuple((exact_cells(key), exact_cells(item)) for key, item in value.items())
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return type(value), tuple(exact_cells(item) for item in value)
+    if value is pd.NA or value is pd.NaT:
+        return type(value)
+    if isinstance(value, (np.datetime64, np.timedelta64)):
+        return type(value), str(value.dtype), int(value.astype("int64"))
+    if isinstance(value, pd.Timestamp):
+        return type(value), value.unit, value.value, str(value.tz)
+    if isinstance(value, (float, np.floating)) and np.isnan(value):
+        return type(value), "nan"
+    return type(value), value
+
 
 # The in-band exception block a streaming ClickHouse server writes into an HTTP response body when a
 # query fails mid-stream. The exact byte layout is authoritative: captured from a real server

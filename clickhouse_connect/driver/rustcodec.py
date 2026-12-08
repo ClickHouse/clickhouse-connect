@@ -41,6 +41,8 @@ from clickhouse_connect.driver.types import ByteSource, Closable
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+_BINDING_ERROR_PREFIXES = ("Malformed payload:", "internal error:")
+
 NativeCodec = Literal["python", "rust", "rust_strict"]
 
 _VALID_CODECS = ("python", "rust", "rust_strict")
@@ -51,6 +53,8 @@ REQUIRED_COLUMN_BUFFER_API_VERSION = 1
 # Optional capability: StreamDecoder(default_timezone=...) materializes timezone-less DateTime/DateTime64 in a
 # named zone. Older cores lack it and keep routing ambient-timezone queries to Python.
 DEFAULT_TIMEZONE_API_VERSION = 1
+# Optional capability for NumPy and pandas leaf conversion.
+LEAF_MATERIALIZER_API_VERSION = 1
 
 _versions_logged = False
 
@@ -70,12 +74,13 @@ def _log_versions_once(resolved: str, core: Any) -> None:
         return
     _versions_logged = True
     logger.info(
-        "native_codec=%s using clickhouse-connect-core %s (binding API %s, column buffer API %s, default timezone API %s), clickhouse-connect %s",
+        "native_codec=%s using clickhouse-connect-core %s (binding API %s, column buffer API %s, default timezone API %s, leaf materializer API %s), clickhouse-connect %s",
         resolved,
         getattr(core, "__version__", "unknown"),
         getattr(core, "BINDING_API_VERSION", 0),
         getattr(core, "COLUMN_BUFFER_API_VERSION", 0),
         getattr(core, "DEFAULT_TIMEZONE_API_VERSION", 0),
+        getattr(core, "LEAF_MATERIALIZER_API_VERSION", 0),
         common.version(),
     )
 
@@ -171,6 +176,8 @@ def _rust_query_ineligible_reason(context: QueryContext) -> str | None:
         context.use_numpy or _ambient_timezone_name(context) is None or not _core_supports_default_timezone()
     ):
         return "ambient timezone"
+    if context.use_numpy and getattr(_ch_core_module(), "LEAF_MATERIALIZER_API_VERSION", 0) < LEAF_MATERIALIZER_API_VERSION:
+        return "NumPy/pandas leaf materialization capability"
     return None
 
 
@@ -212,8 +219,6 @@ def _unsupported_decode_error(ex: Exception) -> NotSupportedError:
 
 
 def _binding_value_error(ex: ValueError) -> Error:
-    # The binding raises NotImplementedError for unsupported input (handled separately at
-    # each call site), so any ValueError from it is malformed data.
     return DataError(str(ex))
 
 
@@ -313,6 +318,13 @@ class _RustNativeTransform:
         if reason is not None:
             if self.strict:
                 source.close()
+                if reason == "NumPy/pandas leaf materialization capability":
+                    raise NotSupportedError(
+                        'native_codec="rust_strict" requires a newer clickhouse-connect-core with the '
+                        "NumPy/pandas leaf materialization capability. "
+                        "Upgrade it with pip install --upgrade clickhouse-connect-core, "
+                        'or use native_codec="python" or "rust"'
+                    )
                 raise NotSupportedError(f'native_codec="rust_strict" does not support {reason}; use native_codec="python" or "rust"')
             logger.info("Native codec fallback to Python for query: %s", reason)
             return NativeTransform.parse_response(source, context)
@@ -469,6 +481,8 @@ class _RustNativeTransform:
             raise _unsupported_decode_error(ex) from ex
         except ValueError as ex:
             read_source.close()
+            if context.use_numpy and not str(ex).startswith(_BINDING_ERROR_PREFIXES):
+                raise
             raise _binding_value_error(ex) from ex
         except Exception:
             read_source.close()
@@ -487,7 +501,9 @@ class _RustNativeTransform:
                         raise _unsupported_decode_error(ex) from ex
                     except ValueError as ex:
                         read_source.close()
-                        raise _binding_value_error(ex) from ex
+                        if str(ex).startswith(_BINDING_ERROR_PREFIXES):
+                            raise _binding_value_error(ex) from ex
+                        raise
                     except Exception:
                         read_source.close()
                         raise

@@ -116,6 +116,10 @@ pub(crate) struct ColumnCtx<'py> {
     pub(super) time_scale: u64,
     /// Materialize Time/Time64 leaves as raw signed ticks instead of timedelta.
     pub(super) raw_time_ticks: bool,
+    /// Optional callback that converts a typed leaf before assembly.
+    pub(crate) materializer: Option<Bound<'py, PyAny>>,
+    /// Declared type name passed to the leaf callback.
+    pub(super) type_name: Option<String>,
     /// Enum value -> pre-built label string, for an Enum8/Enum16 column; `None`
     /// for any other type. A value missing from the map materializes as None,
     /// matching clickhouse-connect's `int_map.get(value, None)`.
@@ -219,6 +223,15 @@ pub(crate) fn prepare_column_ctx<'py>(
     ch_type: &ChType,
     raw_time_ticks: bool,
 ) -> PyResult<ColumnCtx<'py>> {
+    prepare_column_ctx_with_materializer(py, ch_type, raw_time_ticks, None)
+}
+
+pub(crate) fn prepare_column_ctx_with_materializer<'py>(
+    py: Python<'py>,
+    ch_type: &ChType,
+    raw_time_ticks: bool,
+    materializer: Option<&Bound<'py, PyAny>>,
+) -> PyResult<ColumnCtx<'py>> {
     // Unwrap LowCardinality to reach the value type before inner() strips any
     // Nullable, so LowCardinality(DateTime(tz)) still applies timezone policy.
     let resolved = match ch_type {
@@ -232,7 +245,12 @@ pub(crate) fn prepare_column_ctx<'py>(
     // has already stripped any LowCardinality/Nullable, so Nullable(Point)
     // reaches here as Geo(Point).
     if let Some(delegate) = resolved.physical_delegate() {
-        return prepare_column_ctx(py, &delegate, raw_time_ticks);
+        let mut ctx =
+            prepare_column_ctx_with_materializer(py, &delegate, raw_time_ticks, materializer)?;
+        if materializer.is_some() && ctx.element.is_none() && ctx.fields.is_none() {
+            ctx.type_name = Some(ch_type.to_string());
+        }
+        return Ok(ctx);
     }
 
     let enum_names = match resolved {
@@ -336,7 +354,12 @@ pub(crate) fn prepare_column_ctx<'py>(
     // which transparently covers every element shape (Nullable, LowCardinality,
     // nested Array, temporal-with-tz, enum, uuid, ip, decimal).
     let element = match resolved {
-        ChType::Array(elem) => Some(Box::new(prepare_column_ctx(py, elem, raw_time_ticks)?)),
+        ChType::Array(elem) => Some(Box::new(prepare_column_ctx_with_materializer(
+            py,
+            elem,
+            raw_time_ticks,
+            materializer,
+        )?)),
         _ => None,
     };
 
@@ -349,7 +372,9 @@ pub(crate) fn prepare_column_ctx<'py>(
         ChType::Tuple(elements) => {
             let fields = elements
                 .iter()
-                .map(|(_, t)| prepare_column_ctx(py, t, raw_time_ticks))
+                .map(|(_, t)| {
+                    prepare_column_ctx_with_materializer(py, t, raw_time_ticks, materializer)
+                })
                 .collect::<PyResult<Vec<_>>>()?;
             let named = !elements.is_empty() && elements.iter().all(|(name, _)| name.is_some());
             // `named` guarantees every element has a name; the empty-string
@@ -369,24 +394,27 @@ pub(crate) fn prepare_column_ctx<'py>(
         }
         ChType::Map(key, value) => {
             let fields = vec![
-                prepare_column_ctx(py, key, raw_time_ticks)?,
-                prepare_column_ctx(py, value, raw_time_ticks)?,
+                prepare_column_ctx_with_materializer(py, key, raw_time_ticks, materializer)?,
+                prepare_column_ctx_with_materializer(py, value, raw_time_ticks, materializer)?,
             ];
             (Some(fields), None, None)
         }
-        // Variant alternatives always materialize finalized values; the
-        // driver's raw-ticks materializer does not walk Variant cells.
+        // The plain path finalizes temporal leaves before erasing the alternative type.
         ChType::Variant(alternatives) => {
             let fields = alternatives
                 .iter()
-                .map(|alternative| prepare_column_ctx(py, alternative, false))
+                .map(|alternative| {
+                    prepare_column_ctx_with_materializer(py, alternative, false, materializer)
+                })
                 .collect::<PyResult<Vec<_>>>()?;
             (Some(fields), None, None)
         }
         ChType::Json { typed_paths, .. } => {
             let fields = typed_paths
                 .iter()
-                .map(|(_, ch_type)| prepare_column_ctx(py, ch_type, raw_time_ticks))
+                .map(|(_, ch_type)| {
+                    prepare_column_ctx_with_materializer(py, ch_type, raw_time_ticks, materializer)
+                })
                 .collect::<PyResult<Vec<_>>>()?;
             let paths = typed_paths
                 .iter()
@@ -402,7 +430,13 @@ pub(crate) fn prepare_column_ctx<'py>(
         fromtimestamp,
         precision,
         time_scale,
-        raw_time_ticks,
+        raw_time_ticks: raw_time_ticks || materializer.is_some(),
+        materializer: materializer.cloned(),
+        type_name: materializer
+            .filter(|_| {
+                element.is_none() && fields.is_none() && !matches!(resolved, ChType::Dynamic { .. })
+            })
+            .map(|_| ch_type.to_string()),
         enum_names,
         uuid,
         ip,

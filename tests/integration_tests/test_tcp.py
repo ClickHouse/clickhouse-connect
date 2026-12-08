@@ -537,6 +537,19 @@ def test_tcp_readonly(tcp_factory, test_client, test_db):
 
 
 @pytest.mark.local_only
+@pytest.mark.parametrize("compress,profile", [("zstd", "LZ4"), ("lz4", "ZSTD")])
+def test_tcp_response_method_readonly(tcp_factory, test_client, caplog, compress, profile):
+    user = f"tcp_compression_{uuid4().hex}"
+    test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS readonly=1, network_compression_method='{profile}'")
+    try:
+        tcp = tcp_factory(username=user, password="", database="default", compress=compress)
+        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == profile
+        assert sum("network_compression_method" in message for message in caplog.messages) == 1
+    finally:
+        test_client.command(f"DROP USER {user}")
+
+
+@pytest.mark.local_only
 def test_tcp_ddl_and_insert_text(tcp_factory, test_client):
     tcp = tcp_factory()
     table = f"tcp_{uuid4().hex}"
@@ -626,6 +639,76 @@ def tcp_insert_table(table_context):
         yield table
 
 
+@pytest.fixture
+def observe_tcp_wire(monkeypatch):
+    def observe(tcp):
+        connection = tcp._backend._connection
+        engine = connection.engine
+
+        class ObservedEngine:
+            def __init__(self):
+                self.received = bytearray()
+                self.sent = 0
+
+            def feed(self, data):
+                self.received.extend(data)
+                return engine.feed(data)
+
+            def take_output(self):
+                data = engine.take_output()
+                self.sent += len(data)
+                return data
+
+            def __getattr__(self, name):
+                return getattr(engine, name)
+
+        observed = ObservedEngine()
+        monkeypatch.setattr(connection, "engine", observed)
+        return observed
+
+    return observe
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("client_mode", ["sync"], indirect=True)
+@pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
+@pytest.mark.parametrize("compress,method", [(False, None), ("lz4", "LZ4"), ("zstd", "ZSTD")], ids=["off", "lz4", "zstd"])
+def test_tcp_engine_compression(tcp_factory, request, client_mode, tls, compress, method, observe_tcp_wire):
+    tcp = request.getfixturevalue("tcp_tls_factory")(ca_cert=_CA_CERT, compress=compress) if tls else tcp_factory(compress=compress)
+    if method:
+        assert tcp.command("SELECT upper(getSetting('network_compression_method'))") == method
+    tcp.command("CREATE TEMPORARY TABLE compression_data (id UInt64, label String) ENGINE = Memory")
+
+    wire = observe_tcp_wire(tcp)
+    payload_size = (1 << 20) + 80
+    payload = "x" * payload_size
+    with tcp.query_row_block_stream(
+        f"SELECT number, if(number = 0, repeat('xx', {payload_size // 2}), 'short') FROM numbers(7)",
+        settings={"max_block_size": 2},
+    ) as stream:
+        blocks = list(stream)
+    assert len(blocks) > 1
+    assert [row for block in blocks for row in block] == [(0, payload), *((n, "short") for n in range(1, 7))]
+
+    received = len(wire.received)
+    if compress:
+        has_zstd = b"\x28\xb5\x2f\xfd" in wire.received
+        assert has_zstd == (compress == "zstd")
+    wire.sent = 0
+    assert (
+        tcp.insert("compression_data", [(13, payload)], column_names=["id", "label"], column_type_names=["UInt64", "String"]).written_rows
+        == 1
+    )
+    # Count Native traffic between the socket and engine, before TLS framing.
+    if compress:
+        assert 0 < received < payload_size // 10
+        assert 0 < wire.sent < payload_size // 10
+    else:
+        assert received > payload_size
+        assert wire.sent > payload_size
+    assert tcp.query("SELECT * FROM compression_data").result_rows == [(13, payload)]
+
+
 @pytest.mark.local_only
 def test_tcp_insert_blocks(tcp, call, tcp_insert_table):
     rows = [(13, "user_1"), (17, "user_2"), (79, "user_3")]
@@ -689,8 +772,12 @@ def test_tcp_insert_schema_mismatch(tcp_client_factory, call, tcp_insert_table):
 
 
 @pytest.mark.local_only
-def test_tcp_insert_server_exception(tcp_client_factory, call, tcp_insert_table):
-    tcp = tcp_client_factory()
+@pytest.mark.parametrize("compress", [False, "lz4", "zstd"], ids=["off", "lz4", "zstd"])
+def test_tcp_insert_server_exception(tcp_client_factory, call, client_mode, tcp_insert_table, compress, observe_tcp_wire):
+    if compress and client_mode == "async":
+        pytest.skip("Async TCP compression is not wired yet")
+    tcp = tcp_client_factory(compress=compress, send_receive_timeout=15)
+    connection = tcp._backend._connection
     context = call(
         tcp.create_insert_context,
         tcp_insert_table,
@@ -705,6 +792,13 @@ def test_tcp_insert_server_exception(tcp_client_factory, call, tcp_insert_table)
 
     assert error.value.code == 6
     assert call(tcp.command, "SELECT 79") == 79
+    assert tcp._backend._connection is not connection
+    if compress:
+        assert call(tcp.command, "SELECT upper(getSetting('network_compression_method'))") == compress.upper()
+        wire = observe_tcp_wire(tcp)
+        payload_size = 1 << 16
+        assert call(tcp.query, f"SELECT repeat('x', {payload_size})").first_row == ("x" * payload_size,)
+        assert 0 < len(wire.received) < payload_size // 10
 
 
 @pytest.mark.local_only

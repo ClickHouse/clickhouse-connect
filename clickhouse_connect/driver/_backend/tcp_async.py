@@ -217,7 +217,7 @@ class TcpAsyncBackend:
         self._server_host_name = server_host_name or host
         self._connect_timeout = connect_timeout
         self._io_timeout = send_receive_timeout
-        self._hello = client_hello(client_name, username, password, quota_key)
+        self._hello = client_hello(client_name, username, password, quota_key, compression=False)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._changed = asyncio.Event()
         self._closed = False
