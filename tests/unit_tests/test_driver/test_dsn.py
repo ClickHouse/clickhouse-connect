@@ -1,3 +1,5 @@
+import pytest
+
 from clickhouse_connect.driver import _parse_connection_params
 
 
@@ -45,6 +47,32 @@ def test_explicit_keyword_arguments_override_dsn_query_parameters():
     kwargs = {"query_limit": 7, "client_name": "explicit"}
     parse("http://host:8123/db?query_limit=5&client_name=from_dsn&connect_timeout=3", kwargs=kwargs)
     assert kwargs == {"query_limit": 7, "client_name": "explicit", "connect_timeout": "3"}
+
+
+@pytest.mark.parametrize(
+    "explicit, dsn_option",
+    (
+        ({"compression": "zstd"}, "compress=lz4"),
+        ({"compress": "zstd"}, "compression=lz4"),
+    ),
+)
+def test_explicit_compress_alias_overrides_other_dsn_spelling(explicit, dsn_option):
+    kwargs = dict(explicit)
+    parse(f"http://host:8123/db?{dsn_option}", kwargs=kwargs)
+    assert kwargs == {"compress": "zstd"}
+
+
+@pytest.mark.parametrize(
+    "explicit, dsn_option",
+    (
+        ({}, "compression=lz4"),
+        ({"compression": None}, "compress=lz4"),
+    ),
+)
+def test_dsn_compress_alias_applies_without_explicit_value(explicit, dsn_option):
+    kwargs = dict(explicit)
+    parse(f"http://host:8123/db?{dsn_option}", kwargs=kwargs)
+    assert kwargs["compress"] == "lz4"
 
 
 def test_none_keyword_argument_falls_through_to_dsn_query_parameter():
