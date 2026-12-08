@@ -17,6 +17,7 @@ from clickhouse_connect.driver.transform import NativeTransform
 from clickhouse_connect.tools.datagen import RandomValueDef, random_ascii_str, random_col_data
 
 PROJECT_ROOT_DIR = Path(__file__).parent.parent
+TCP_UINT8_BLOCK = b"\x01\x00\x02\xff\xff\xff\xff\x00\x01\x02\x01n\x05UInt8\x00\x0d\x4f"
 
 
 def exact_cells(value):

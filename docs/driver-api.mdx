@@ -15,13 +15,13 @@ Pass arguments by keyword for client factories and methods with many optional pa
 
 ## Client initialization {#client-initialization}
 
-Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install the `async` extra and await `clickhouse_connect.get_async_client` to create a native `AsyncClient`.
+Use `clickhouse_connect.get_client` for a synchronous client or await `clickhouse_connect.get_async_client` for an asynchronous client. Async HTTP needs the `async` extra. Async native TCP needs the `tcp` extra.
 
 ### Connection arguments {#connection-arguments}
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `interface` | str | `"http"` | `"http"` or `"https"`. The synchronous factory also accepts the experimental `"chdb"` backend and the experimental [native interface](#native-tcp-interface) with `"tcp"` or `"tcps"`. |
+| `interface` | str | `"http"` | `"http"`, `"https"`, or the experimental [native interface](#native-tcp-interface) with `"tcp"` or `"tcps"`. The synchronous factory also accepts the experimental `"chdb"` backend. |
 | `host` | str | `"localhost"` | ClickHouse server hostname or IP address. |
 | `port` | int or None | By interface | Defaults to 8123 for HTTP, 8443 for HTTPS, 9000 for plain TCP, or 9440 for TCP with TLS. Passing `None` requests the default. |
 | `username` | str or None | `"default"` | ClickHouse user name. The aliases `user` and `user_name` are also accepted. |
@@ -37,15 +37,15 @@ Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install
 | `query_limit` | int | `0` | Default row limit appended to eligible queries. Zero means unlimited. Stream large results instead of materializing them all in memory. |
 | `query_retries` | int | `2` | Retry budget for eligible reads through query methods. See [HTTP retries](#http-retries) for connection-close retries, commands, and inserts, and [Native TCP interface](#tcp-sessions-and-reconnects) for TCP. |
 | `connect_timeout` | int for sync, float for async | `10` | Timeout in seconds for establishing a new connection. Waiting for a free connection pool slot is excluded. The async client accepts fractional seconds. |
-| `send_receive_timeout` | int for sync, float for async | `300` | Socket read timeout in seconds. The async client accepts fractional seconds. |
+| `send_receive_timeout` | int for sync, float for async | `300` | Socket read timeout in seconds. For TCP, it also limits how long a socket write can stall. The async client accepts fractional seconds. |
 | `client_name` | str or None | `None` | Prefix added to the HTTP User-Agent for identification in `system.query_log`. |
-| `session_id` | str or None | Generated for sync | Explicit ClickHouse session ID. Synchronous clients generate one by default; async clients do not. |
-| `autogenerate_session_id` | bool or None | Global setting for sync, `False` for async | Override automatic session ID generation. Disable it on a client shared by concurrent operations unless session state is required. |
+| `session_id` | str or None | Generated for sync HTTP | Explicit ClickHouse session ID for HTTP. Synchronous HTTP clients generate one by default. |
+| `autogenerate_session_id` | bool or None | Global setting for sync HTTP, `False` for async HTTP | Override automatic HTTP session ID generation. Disable it on a client shared by concurrent operations unless session state is required. |
 | `autogenerate_query_id` | bool or None | Global setting, `True` | Override automatic UUID query ID generation. |
 | `http_proxy` | str or None | Environment/default | Per-client HTTP proxy address. |
 | `https_proxy` | str or None | Environment/default | Per-client HTTPS proxy address. |
 | `pool_mgr` | `urllib3.PoolManager` or None | Shared per process | Custom pool manager for the synchronous client only. |
-| `dedicated_pool` | bool | `False` | Give the synchronous HTTP client its own connection pool. Cannot be combined with `pool_mgr`. Accepted without effect by the async client. Ignored when passed directly to the chDB factory. |
+| `dedicated_pool` | bool | `False` | Give the synchronous HTTP client its own connection pool. Cannot be combined with `pool_mgr`. Accepted without effect by the async HTTP client. Ignored when passed directly to the chDB factory. |
 | `tz_source` | str or None | `"auto"` | Fallback timezone source for columns without timezone metadata: `"auto"`, `"server"`, or `"local"`. |
 | `tz_mode` | str or None | `"naive_utc"` | UTC result policy: `"naive_utc"`, `"aware"`, or `"schema"`. See [Time zones](/integrations/language-clients/python/advanced-querying#time-zones). |
 | `show_clickhouse_errors` | bool, boolean string, `"scrub"`, or None | `True` | Controls `str(exc)` for server errors, transport errors, and mid-stream `StreamFailureError`. `True` includes the request URL and server version trailer. `"scrub"` keeps the SQL error text and symbolic name but strips the host/URL and `(version ...)` trailer. `False` returns a generic message (`code` is still set for server errors). Boolean strings are accepted. Other strings raise `ProgrammingError`. For transport errors, `__cause__` and tracebacks still contain the original transport exception. |
@@ -56,7 +56,7 @@ Use `clickhouse_connect.get_client` to create a synchronous `Client`, or install
 
 Both synchronous and asynchronous HTTP factories convert string values from DSN query parameters or `generic_args` for the following client options: `connect_timeout`, `send_receive_timeout`, `query_limit`, and `query_retries` become the numeric types shown above; `autogenerate_query_id`, `autogenerate_session_id`, `form_encode_query_params`, and `dedicated_pool` become booleans. Invalid string values for these options raise `ProgrammingError`.
 
-The async factory also accepts `connector_limit=100`, `connector_limit_per_host=20`, and `keepalive_timeout=30.0` to configure its aiohttp connection pool. Pass them as direct keywords, DSN query parameters, or through `generic_args`, which is used internally for SQLAlchemy `connect_args`. String values for these connector options are converted to the documented numeric types. Invalid selected string values raise `ProgrammingError`. Explicit non-`None` keywords take precedence over `generic_args`, then the DSN. It does not accept `pool_mgr`. The synchronous chDB backend accepts `path` and `chdb_options`; see [Embedded chDB backend](#embedded-chdb-backend).
+For HTTP, the async factory also accepts `connector_limit=100`, `connector_limit_per_host=20`, and `keepalive_timeout=30.0` to configure its aiohttp connection pool. Pass them as direct keywords, DSN query parameters, or through `generic_args`, which is used internally for SQLAlchemy `connect_args`. String values for these connector options are converted to the documented numeric types. Invalid selected string values raise `ProgrammingError`. Explicit non-`None` keywords take precedence over `generic_args`, then the DSN. The async HTTP factory does not accept `pool_mgr`. The synchronous chDB backend accepts `path` and `chdb_options`; see [Embedded chDB backend](#embedded-chdb-backend).
 
 ### HTTPS/TLS arguments {#httpstls-arguments}
 
@@ -67,7 +67,7 @@ The async factory also accepts `connector_limit=100`, `connector_limit_per_host=
 | `client_cert` | str or None | `None` | PEM client certificate, including intermediates when required. |
 | `client_cert_key` | str or None | `None` | Private key path when the key is not included in `client_cert`. |
 | `server_host_name` | str or None | `None` | TLS certificate/SNI hostname when it differs from `host`, such as through a tunnel or private endpoint. |
-| `tls_mode` | str or None | `None` | `"mutual"` uses ClickHouse mutual TLS authentication. `"proxy"` and `"strict"` send the certificate at the TLS layer without enabling ClickHouse certificate authentication headers. The default `None` behaves as `"mutual"` when a client certificate is provided. |
+| `tls_mode` | str or None | `None` | For HTTPS, `"mutual"` uses ClickHouse mutual TLS authentication. `"proxy"` and `"strict"` send the certificate at the TLS layer without enabling ClickHouse certificate authentication headers. The default `None` behaves as `"mutual"` when a client certificate is provided. See [Native TCP interface](#native-tcp-interface) for TCP behavior. |
 
 ### Settings argument {#settings-argument}
 
@@ -152,7 +152,7 @@ The default is an in-memory database. Pass `path="/data/my_chdb"` or use `dsn="c
 
 ### Native TCP interface {#native-tcp-interface}
 
-The synchronous factory can connect over the ClickHouse native TCP protocol. Select it with `interface="tcp"` or a `tcp://` DSN. The default port is 9000. Enable TLS with the `secure=True` keyword argument, `interface="tcps"`, or a `tcps://` DSN. TLS defaults to port 9440, the native port on ClickHouse Cloud. Port 9440 always selects TLS, even with `secure=False`.
+Both client factories support the ClickHouse native TCP protocol. Select it with `interface="tcp"` or a `tcp://` DSN. The default port is 9000. Enable TLS with the `secure=True` keyword argument, `interface="tcps"`, or a `tcps://` DSN. TLS defaults to port 9440, the native port on ClickHouse Cloud. Port 9440 always selects TLS, even with `secure=False`.
 
 ```python
 import clickhouse_connect
@@ -165,7 +165,26 @@ with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
 client = clickhouse_connect.get_client(dsn="tcp://default:password@localhost:9000/default")
 ```
 
-The TCP interface needs `clickhouse-connect-core` 0.3.0 or later. Install it with `pip install "clickhouse-connect[tcp]"`. Without a compatible core, client creation raises `ImportError`. TCP clients use the [Rust codec](/integrations/language-clients/python/rust-codec) unless you pass `native_codec="python"`. The `native_codec` common setting and environment variable do not change this default.
+Use `get_async_client` to query over TCP in an asyncio application.
+
+```python
+import asyncio
+
+import clickhouse_connect
+
+
+async def main():
+    async with await clickhouse_connect.get_async_client(host="localhost", interface="tcp") as client:
+        result = await client.query("SELECT 1")
+        print(result.result_rows)
+
+
+asyncio.run(main())
+```
+
+A `tcp://` DSN without `interface` returns the TCP client at runtime but is typed as `AsyncClient`. Pass `interface="tcp"` or `"tcps"` to get the TCP client type.
+
+The TCP interface needs `clickhouse-connect-core` 0.3.0 or later. Install it with `pip install "clickhouse-connect[tcp]"`. Both TCP clients work without `aiohttp`. Without a compatible core, client creation raises `ImportError`. TCP clients use the [Rust codec](/integrations/language-clients/python/rust-codec) unless you pass `native_codec="python"`. The `native_codec` common setting and environment variable do not change this default.
 
 <Note>
 The TCP interface is experimental. While it is experimental, these behaviors may change in a minor release: defaults such as compression, `command()` result rendering, error naming, and reconnect behavior.
@@ -175,7 +194,7 @@ The TCP interface is experimental. While it is experimental, these behaviors may
 
 TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `insert`, `insert_df`, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
 
-`get_client` accepts these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `compress`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. Other arguments, such as `session_id`, `headers`, and `pool_mgr`, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
+Both factories accept these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `compress`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. Other arguments, such as `session_id`, `headers`, `pool_mgr`, and the HTTP connector limits, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
 
 Compression is on by default. With `compress=True`, the server picks the response codec from its `network_compression_method` setting. The server default is LZ4 before ClickHouse 26.9 and ZSTD from 26.9. `compress="lz4"` and `compress="zstd"` select the response codec. If the server uses a different codec, the client sets the `network_compression_method` client setting. If the client cannot change the setting, it logs one warning and uses the server's codec. Compressed uploads always use LZ4. An explicit `network_compression_method` value in `settings`, a `ch_` argument, or the DSN takes priority.
 
@@ -183,23 +202,28 @@ Pass `compress=False`, `None`, or `""` to turn compression off. The `compression
 
 On a remote server, a query that follows an idle gap of more than a fraction of a second can take a few extra round trips while the network ramps up its sending rate. This applies to HTTP and TCP alike and is not a client setting.
 
-TLS accepts `verify`, `ca_cert`, `client_cert`, `client_cert_key`, and `server_host_name`. Verification is on by default. On TCP, `verify="proxy"` verifies the server like `verify=True` and implies `tls_mode="proxy"`, as on HTTPS. `server_host_name` sets the name for SNI and certificate verification. ClickHouse tries to authenticate the named user with the client certificate before password authentication. A client certificate needs a `username` unless `tls_mode` is `"strict"` or `"proxy"`, as on HTTPS. Otherwise TCP ignores `tls_mode`. The server tries the client certificate whenever one is sent, so `"strict"` and `"proxy"` do not turn certificate authentication off.
+TLS accepts `verify`, `ca_cert`, `client_cert`, `client_cert_key`, and `server_host_name`. Verification is on by default. On TCP, `verify="proxy"` verifies the server like `verify=True` and defaults `tls_mode` to `"proxy"`, as on HTTPS. `server_host_name` sets the name for SNI and certificate verification. ClickHouse tries to authenticate the named user with the client certificate before password authentication. A client certificate needs a `username` unless `tls_mode` is `"strict"` or `"proxy"`, as on HTTPS. Otherwise TCP ignores `tls_mode`. The server tries the client certificate whenever one is sent, so `"strict"` and `"proxy"` do not turn certificate authentication off.
 
-TCP connect and the TLS handshake each get their own `connect_timeout`. On a single address, opening the TLS socket can take about twice `connect_timeout` before the ClickHouse Hello exchange begins.
+In the synchronous client, TCP connect and the TLS handshake each get their own `connect_timeout`. On a single address, opening the TLS socket can take about twice `connect_timeout` before the ClickHouse Hello exchange begins. In the asynchronous client, socket connect and the TLS handshake share one `connect_timeout`.
 
 These features raise `NotSupportedError`:
 
-- `get_async_client`
 - `access_token`, `token_provider`, and `set_access_token`
-- the `insert_arrow`, `insert_df_arrow`, and `raw_insert` methods, and `insert_file`
+- the `insert_arrow`, `insert_df_arrow`, and `raw_insert` methods, and the `insert_file` and `insert_file_async` helpers
 - `raw_query`, `raw_stream`, and the Arrow query methods
 - external data and `command` with `data`
 - the `role` setting and a per-call `quota_key` setting
 - `FORMAT` and `INTO OUTFILE` clauses in `command`
 
-The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy engine raises `NotSupportedError`. This path does not have full test coverage yet.
+The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy dialect raises `NotSupportedError` when opening a TCP connection. This path does not have full test coverage yet.
 
-A TCP client has one connection. Calls from other threads wait for the current call to finish. While a streaming result is open, query and command calls on the same client raise `ProgrammingError` and `ping` returns `False`. Consume or close the stream first. Closing a stream before its end closes the connection, and the next call opens a new one.
+A TCP client has one connection. Calls wait for the current operation to finish, with no limit on that wait. While a streaming result is open, other queries, commands, and inserts on the same client raise `ProgrammingError`, and `ping` returns `False`. Consume or close the stream first. If the client has not finished reading the response when you close a stream, it closes the connection. The next call opens a new one.
+
+Use an async TCP client's I/O methods and `set_client_setting` on the event loop that opened its connection. Calls from another loop raise `ProgrammingError`, and `ping` returns `False`. After the connection closes, the next connection can open on a different loop.
+
+`await client.close_connections()` closes an idle connection. If an operation is active, the call returns and the connection closes when the operation finishes or you close its stream. `await client.close()` interrupts the active operation and closes the client. Later queries, commands, and inserts raise `ProgrammingError`, and `ping` returns `False`.
+
+The async client reads and writes Native blocks on the event loop. Very large blocks can delay other tasks on that loop.
 
 #### Sessions and reconnects {#tcp-sessions-and-reconnects}
 
@@ -209,7 +233,7 @@ A TCP connection is a server session. `SET` statements and temporary tables pers
 - Per-call `settings` go with each query. This includes custom settings that use a prefix the server allows, such as `SQL_`.
 - A query that fails with a server error keeps the connection and its session state, unless the query sends settings over TCP and the error is the first server response. Then the client closes the connection and the session state is lost. This applies to per-call settings and the client `readonly` setting. It covers any error in the first response, such as an unknown setting name, a bad setting value, a locked setting, or a missing column.
 - A failed `insert` or `insert_df` closes the connection if the column names do not match the table, serialization fails, or the server returns an error after the upload starts. A server error before the upload starts follows the query rule above.
-- When the connection was closed, the next call opens a new one. This happens after an insert failure that closes the connection, a server restart, a network error, an idle timeout on the server, a read, write, or ping timeout, a stream closed before its end, or a change to the `quota_key` client setting. The client logs a warning when it finds that the server closed the connection. A new connection loses `SET` state and temporary tables. Client settings are sent again. Without a client `database`, the last successful `USE` is run again, so the database is kept. If that `USE` fails, the call raises the error and later calls use the client `database`.
+- When the connection was closed, the next call opens a new one. This happens after an insert failure that closes the connection, a server restart, a network error, an idle timeout on the server, a read, write, or ping timeout, a stream closed before the full response arrives, or a change to the `quota_key` client setting. The client logs a warning when it finds that the server closed the connection. A new connection loses `SET` state and temporary tables. Client settings are sent again. Without a client `database`, the last successful `USE` is run again, so the database is kept. If that `USE` fails, the call raises the error and later calls use the client `database`.
 - `close()` forgets the database from `USE`. `close_connections()` keeps it.
 - `USE {db:Identifier}` works with per-call parameters only.
 - Behind a load balancer, a reconnect can reach a different server. Temporary tables and other session state from the earlier server are not there.
@@ -252,7 +276,7 @@ Creating a ClickHouse Connect client is an expensive operation that involves est
 - **Reuse clients**: Create clients once at application startup and reuse them throughout the application lifetime
 - **Avoid frequent creation**: Don't create a new client for each query or request
 - **Clean up properly**: Always close clients when shutting down to release connection pool resources
-- **Share when possible**: A single client can handle many concurrent queries through its connection pool (see threading notes below)
+- **Share when possible**: An HTTP client can handle concurrent queries through its connection pool (see threading notes below). A TCP client handles one operation at a time.
 
 ### Basic patterns {#basic-patterns}
 
@@ -381,6 +405,8 @@ Multiple clients are appropriate for:
 Use `client.ping(timeout=1.5)` to check whether the server is reachable. It returns `True` when the check succeeds and `False` for network failures. Use `await client.ping(timeout=1.5)` with an async client.
 
 `timeout` accepts a positive number of seconds. Omitting it or passing `None` uses 3 seconds, independently of `connect_timeout` and `send_receive_timeout`. The synchronous HTTP client applies it separately to connection and read operations. The async HTTP client uses it as the total request timeout. Both HTTP clients raise `ProgrammingError` for zero or negative values. The chDB client ignores `timeout`.
+
+For TCP, `timeout` does not limit how long `ping` waits for an active operation. For zero or negative values, async TCP raises `ProgrammingError` and sync TCP returns `False`.
 
 ## Common method arguments {#common-method-arguments}
 
@@ -977,7 +1003,7 @@ For information on using ClickHouse Connect in multithreaded, multiprocess, and 
 
 ## AsyncClient {#asyncclient}
 
-For native asyncio usage, see [Advanced Usage (AsyncClient)](/integrations/language-clients/python/advanced-usage#asyncclient).
+For asyncio over HTTP, see [Advanced Usage (AsyncClient)](/integrations/language-clients/python/advanced-usage#asyncclient). For asyncio over TCP, see [Native TCP interface](#native-tcp-interface).
 
 ## Managing ClickHouse session IDs {#managing-clickhouse-session-ids}
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import logging
 import socket
 import struct
 from collections.abc import Callable, Mapping
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Context, Decimal, localcontext
 from math import copysign, isfinite
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from clickhouse_connect import common
@@ -50,6 +51,9 @@ from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.rustcodec import _ch_core_module
 from clickhouse_connect.driver.transform import format_stream_error
 
+if TYPE_CHECKING:
+    from clickhouse_connect.driver.client import Client
+
 TCP_TRANSPORT_SETTINGS = frozenset(
     {
         "database",
@@ -76,6 +80,7 @@ _PROGRESS_KEYS = ("read_rows", "read_bytes", "total_rows_to_read", "written_rows
 _PROTOCOL_REVISION = 54460
 _BLOCK_INFO_SIZE = 8
 _BINARY_TYPE_SETTING = "output_format_native_encode_types_in_binary_format"
+_NETWORK_COMPRESSION_METHOD = "network_compression_method"
 _DataBlock = tuple[bytes, ByteArraySource, int, int]
 _WireSetting = tuple[str, str, Literal["important", "custom"]]
 _TSV_ESCAPES = (
@@ -418,6 +423,37 @@ def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | 
     if not compress or compress in ("False", "false", "0"):
         return False, None
     raise ProgrammingError(f"Unsupported TCP compression method {compress!r}. Supported methods: lz4, zstd")
+
+
+def pin_tcp_response_method(client: Client, response_method: str | None, logger: logging.Logger) -> None:
+    name = _NETWORK_COMPRESSION_METHOD
+    setting = client.server_settings.get(name)
+    if response_method and name not in (client._initial_settings or {}) and (setting is None or setting.value.upper() != response_method):
+        if client._setting_status(name).is_writable:
+            client.set_client_setting(name, response_method)
+        else:
+            logger.warning("Cannot select %s for TCP responses. The server controls network_compression_method.", response_method)
+
+
+def socket_read_state(data: bytes | None) -> Literal["dead", "alive", "pending"]:
+    """Classify a nonblocking read. None means it would block."""
+    if data is None:
+        return "alive"
+    return "pending" if data else "dead"
+
+
+def validate_client_setting(key: str, value: str) -> None:
+    if key == "role":
+        raise _unsupported("the role setting")
+    if key.startswith("param_"):
+        raise ProgrammingError(f"{key} is a query parameter and cannot be sent as a client setting")
+    if key == _BINARY_TYPE_SETTING and value.lower() not in ("0", "false"):
+        raise ProgrammingError(f'{_BINARY_TYPE_SETTING} accepts only "0"')
+
+
+def response_timezone(conn: ConnectionState, settings: list[_WireSetting]) -> str | None:
+    session_timezone = next((value for name, value, _ in settings if name == "session_timezone"), conn.session_timezone)
+    return session_timezone or conn.timezone
 
 
 def client_hello(client_name: str | None, username: str, password: str, quota_key: str, *, compression: bool) -> dict[str, str | int]:
