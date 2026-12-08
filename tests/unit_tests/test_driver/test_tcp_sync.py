@@ -33,6 +33,7 @@ from clickhouse_connect.driver.exceptions import (
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.rustcodec import _make_native_transform
+from tests.helpers import TCP_UINT8_BLOCK as _ROWS
 
 _FIXTURES = Path(__file__).resolve().parents[3] / "rust/ch-core-py/tests/fixtures/tcp"
 _CERT_DIR = Path(__file__).resolve().parents[3] / ".docker/clickhouse/single_node_tls/certificates"
@@ -83,7 +84,6 @@ def _script_hello(sock, engine, hello, handshake=True):
 
 
 _HEADER = _block(0, ("n", "UInt8", b""))
-_ROWS = _block(2, ("n", "UInt8", b"\x0d\x4f"))
 _EMPTY = _block(0)
 
 
@@ -1886,3 +1886,23 @@ def test_failed_override_keeps_session_database(scripted):
     backend.close_connections()
     peer(replay)
     assert _query(backend).columns == []
+
+
+@pytest.mark.parametrize(
+    "retryable,insert_text,sent,response_started,retries,expected",
+    [
+        (False, False, True, False, 1, False),
+        (True, True, True, False, 1, False),
+        (True, False, True, True, 1, False),
+        (True, False, False, True, 1, True),
+        (True, False, True, False, 0, False),
+        (True, False, True, False, 1, True),
+    ],
+)
+def test_tcp_retry_predicate(retryable, insert_text, sent, response_started, retries, expected):
+    from clickhouse_connect.driver._backend.tcpcommon import _Exchange, can_retry
+
+    exchange = _Exchange(response_started=response_started)
+    assert (
+        can_retry(QueryRuntime(retryable=retryable), exchange, insert_text=insert_text, sent=sent, attempt=0, retries=retries) is expected
+    )

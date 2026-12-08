@@ -7,7 +7,9 @@ import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import _asyncbackendclient as asyncclient
+from clickhouse_connect.driver import _tcpasyncclient as tcpasyncclient
 from clickhouse_connect.driver.asyncclient import AsyncClient
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.streaming import StreamingInsertSource
 from clickhouse_connect.driver.transform import NativeTransform
@@ -22,7 +24,7 @@ class FalseySerializerError(Exception):
         return False
 
 
-def make_client_context(monkeypatch):
+def make_client_context(monkeypatch, client=None):
     sources = []
 
     class NoopInsertSource:
@@ -41,9 +43,36 @@ def make_client_context(monkeypatch):
             pass
 
     monkeypatch.setattr(asyncclient, "StreamingInsertSource", NoopInsertSource)
-    client = AsyncClient(interface="http", host="localhost", port=8123)
+    if client is None:
+        client = AsyncClient(interface="http", host="localhost", port=8123)
     context = InsertContext("test_table", ["value"], [get_from_name("Int64")], data=[[13]])
     return client, context, sources
+
+
+@pytest.mark.parametrize("backend_error_type", [DatabaseError, OperationalError])
+@pytest.mark.asyncio
+async def test_tcp_insert_serializer_error_precedence(monkeypatch, backend_error_type):
+    backend_error = backend_error_type("backend insert failed")
+    serializer_error = DataError("serializer failed")
+    monkeypatch.setattr(tcpasyncclient, "TcpAsyncBackend", lambda **kwargs: AsyncMock())
+    tcp = tcpasyncclient.TcpAsyncClient(host="localhost", native_codec="python")
+    tcp.protocol_version = 54460
+    client, context, sources = make_client_context(monkeypatch, tcp)
+
+    async def execute_data_insert(_context, _runtime, body, _retry_body):
+        await anext(body, None)
+        sources[-1].insert_exception = serializer_error
+        raise backend_error
+
+    client._backend.execute_data_insert = AsyncMock(side_effect=execute_data_insert)
+    expected_error = serializer_error if backend_error_type is OperationalError else backend_error
+
+    with pytest.raises(type(expected_error)) as caught:
+        await client.data_insert(context)
+
+    assert caught.value is expected_error
+    assert context.empty
+    assert context.insert_exception is None
 
 
 @pytest.mark.asyncio

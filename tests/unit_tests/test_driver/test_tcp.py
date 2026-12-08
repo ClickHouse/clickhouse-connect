@@ -1,4 +1,5 @@
 import ssl
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -186,10 +187,75 @@ def test_tcp_requires_compatible_binding(monkeypatch, core):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("options", [{"interface": "tcp"}, {"dsn": "tcp://host"}])
-async def test_tcp_async_unsupported(options):
-    with pytest.raises(NotSupportedError, match="async"):
-        await create_async_client(**options)
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"dsn": "tcp://user_1:p%40ss@host:19000/db%2Dname?query_retries=3&SQL_name=x", "compress": "lz4"},
+        {"interface": "tcp", "generic_args": {"secure": True, "ch_max_threads": 3}, "connector_limit": 5},
+        {"interface": "tcps", "headers": {"X-Test": "ignored"}, "pool_mgr": object(), "compression": "zstd"},
+    ],
+)
+async def test_tcp_factory_parity(monkeypatch, caplog, options):
+    from clickhouse_connect.driver import _tcpasyncclient, _tcpclient
+
+    class FakeClient:
+        def __init__(self, *args, secure=False, query_retries=2):
+            self.options = (args, secure, query_retries)
+            self.initialized = False
+
+        async def _initialize(self):
+            self.initialized = True
+
+    monkeypatch.setattr(_tcpclient, "TcpClient", FakeClient)
+    monkeypatch.setattr(_tcpasyncclient, "TcpAsyncClient", FakeClient)
+    sync = create_client(**options)
+    messages = caplog.messages
+    caplog.clear()
+    client = await create_async_client(**options)
+    assert client.initialized
+    assert client.options == sync.options
+    assert caplog.messages == messages
+
+
+def test_tcp_async_import_without_aiohttp():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import asyncio
+import importlib.abc
+import sys
+
+class NoAiohttp(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "aiohttp" or fullname.startswith("aiohttp."):
+            raise ModuleNotFoundError("blocked", name=fullname)
+
+sys.meta_path.insert(0, NoAiohttp())
+from clickhouse_connect import get_async_client
+from clickhouse_connect.driver import _tcpasyncclient
+
+class TcpClient:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def _initialize(self):
+        pass
+
+_tcpasyncclient.TcpAsyncClient = TcpClient
+assert isinstance(asyncio.run(get_async_client(interface="tcp")), TcpClient)
+try:
+    asyncio.run(get_async_client())
+except ImportError as exc:
+    assert str(exc) == "Async support requires aiohttp. Install with: pip install clickhouse-connect[async]"
+else:
+    raise AssertionError("HTTP unexpectedly imported")
+""",
+        ],
+        check=True,
+        timeout=20,
+    )
 
 
 def test_tcp_ignored_options_warn_once(monkeypatch, caplog):
