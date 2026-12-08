@@ -3,7 +3,6 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DatabaseError as SQLAlchemyDatabaseError
 
-from clickhouse_connect import common
 from clickhouse_connect.driver.exceptions import DatabaseError as DriverDatabaseError
 
 test_query = """
@@ -15,7 +14,6 @@ test_query = """
 
 
 def test_dsn_config(test_engine: Engine):
-    common.set_setting("invalid_setting_action", "drop")
     client = test_engine.raw_connection().driver_connection.client
     assert client.http.connection_pool_kw["cert_reqs"] == "CERT_REQUIRED"
     assert "use_skip_indexes" in client.params
@@ -25,7 +23,6 @@ def test_dsn_config(test_engine: Engine):
 
 
 def test_cursor(test_engine: Engine):
-    common.set_setting("invalid_setting_action", "drop")
     raw_conn = test_engine.raw_connection()
     cursor = raw_conn.cursor()
     sql = test_query
@@ -39,8 +36,6 @@ def test_cursor(test_engine: Engine):
 
 
 def test_execute(test_engine: Engine):
-    common.set_setting("invalid_setting_action", "drop")
-
     with test_engine.begin() as conn:
         sql = test_query
         rows = list(row for row in conn.execute(text(sql)))
