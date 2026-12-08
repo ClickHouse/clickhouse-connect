@@ -563,26 +563,27 @@ ARROW_STREAM_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 
 class ArrowStreamTail:
     """
-    File-like wrapper for an ArrowStream response that remembers the last bytes it read.
+    File-like wrapper for an ArrowStream response that remembers its last two reads.
 
     The pyarrow stream reader ends with no error when the input stops after a complete message, so a response that
     is cut at a record batch boundary looks like a complete result. `check_end` tells those apart by looking for the
-    end-of-stream marker.
+    end-of-stream marker. pyarrow reads the marker as its own two 4 byte reads, so comparing the last two reads, and not
+    just the last 8 bytes, keeps a record batch that happens to end with the same 8 bytes from passing as the marker.
     """
 
     def __init__(self, source):
         self.source = source
-        self.tail = b""
+        self.last_reads: tuple[bytes, ...] = ()
 
     def read(self, size: int = -1) -> bytes:
         data = self.source.read(size)
         if data:
-            self.tail = (self.tail + data)[-len(ARROW_STREAM_END) :]
+            self.last_reads = (self.last_reads + (data,))[-2:]
         return data
 
     def check_end(self) -> None:
         """Raise StreamFailureError if the response ended without the end-of-stream marker."""
-        if self.tail != ARROW_STREAM_END:
+        if self.last_reads != (ARROW_STREAM_END[:4], ARROW_STREAM_END[4:]):
             raise StreamFailureError("Arrow stream ended unexpectedly: the end-of-stream marker is missing")
 
     def __getattr__(self, name: str):
