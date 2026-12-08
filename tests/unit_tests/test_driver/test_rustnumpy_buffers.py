@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver import rustnumpy
+from clickhouse_connect.driver import rustcodec, rustnumpy
 from clickhouse_connect.driver.npquery import NumpyResult
 from clickhouse_connect.driver.query import QueryContext
 
@@ -388,6 +388,8 @@ def test_nested_nullable_integer_alias_dataframe(core, leaf, extended, chunks, d
 def test_nullable_numeric_dataframe_boundary(core, monkeypatch, block_count, streaming, extended):
     np = pytest.importorskip("numpy")
     pd = pytest.importorskip("pandas")
+    if getattr(core, "LEAF_MATERIALIZER_API_VERSION", 0) < rustcodec.LEAF_MATERIALIZER_API_VERSION:
+        pytest.skip("Requires the Rust leaf materializer for Array(Int32)")
     type_names = ["Nullable(UInt64)", "Nullable(Float32)", "Nullable(Bool)", "Array(Int32)"]
     types = [get_from_name(name) for name in type_names]
     columns = [[2**64 - 1, None, 2**63 + 13], [-0.0, None, float("nan")], [True, None, False], [[13], [], [79]]]

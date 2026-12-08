@@ -356,7 +356,15 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-core-smoke
-        run: docker compose -f docker-compose.yml up -d --wait clickhouse
+        run: |
+          docker compose -f docker-compose.yml up -d --wait clickhouse clickhouse_tls
+          timeout 60s bash -c '
+            until docker compose exec -T clickhouse clickhouse-client --query "SELECT 1" &&
+                  docker compose exec -T clickhouse_tls clickhouse-client --secure --port 9440 \
+                    --accept-invalid-certificate --query "SELECT 1"; do
+              sleep 1
+            done
+          '
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
         with:
@@ -398,6 +406,27 @@ jobs:
           assert client.query("SELECT val FROM core_smoke ORDER BY id").result_columns[0] == ["a", "b"]
           print("smoke ok")
           EOF
+      - name: Qualify the wheel with live TCP and TLS
+        env:
+          QUALIFICATION_PUBLISH_TYPE: ${{ inputs.publish_type }}
+        run: |
+          unreleased=()
+          if [ "$QUALIFICATION_PUBLISH_TYPE" = build ]; then
+            unreleased=(--unreleased-tcp)
+          fi
+          python .github/scripts/qualify_core_wheel.py \
+            --core-wheels wheelhouse --driver-wheel qualification-driver/*.whl \
+            --output "$RUNNER_TEMP/core-live-qualification" \
+            --live-tcp 127.0.0.1:9000 --live-tls-port 10840 "${unreleased[@]}"
+      - name: Upload live qualification records
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qualification-live-tcp
+          path: |
+            ${{ runner.temp }}/core-live-qualification/*.json
+            ${{ runner.temp }}/core-live-qualification/*.xml
+          if-no-files-found: warn
       - name: Stop ClickHouse
         if: ${{ always() && hashFiles('docker-compose.yml') != '' }}
         env:
