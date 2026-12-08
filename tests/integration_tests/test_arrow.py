@@ -6,6 +6,7 @@ import pytest
 
 from clickhouse_connect.driver import Client
 from clickhouse_connect.driver.binding import quote_identifier
+from clickhouse_connect.driver.exceptions import DatabaseError
 from clickhouse_connect.driver.options import arrow
 
 
@@ -72,6 +73,28 @@ def test_arrow_insert_quoted_identifiers(param_client, call, table_context, test
             assert result.result_rows == [(13,), (79,)]
     finally:
         call(param_client.command, f"DROP DATABASE {quoted_database}")
+
+
+@pytest.mark.parametrize("input_kind", ["arrow", "pandas"])
+def test_arrow_insert_field_names_are_exact_names(param_client, call, table_context, input_kind):
+    if not arrow:
+        pytest.skip("PyArrow package not available")
+    pd = pytest.importorskip("pandas") if input_kind == "pandas" else None
+    insert = param_client.insert_df_arrow if pd else param_client.insert_arrow
+
+    def data(**columns):
+        table = arrow.table({name: arrow.array(values, arrow.uint32()) for name, values in columns.items()})
+        return table.to_pandas(types_mapper=pd.ArrowDtype) if pd else table
+
+    # An Arrow field name is an exact column name, also when it starts and ends with a backtick.
+    with table_context("test_arrow_exact_names", ["`\\`x\\`` UInt32", "x UInt32"]):
+        call(insert, "test_arrow_exact_names", data(**{"`x`": [13], "x": [79]}))
+        assert call(param_client.query, "SELECT `\\`x\\``, x FROM test_arrow_exact_names").result_rows == [(13, 79)]
+    with table_context("test_arrow_quoted_name", ["x UInt32"]):
+        with pytest.raises(DatabaseError) as error:
+            call(insert, "test_arrow_quoted_name", data(**{"`x`": [13]}))
+        assert error.value.code == 16
+        assert call(param_client.command, "SELECT count() FROM test_arrow_quoted_name") == 0
 
 
 def test_arrow_stream(param_client: Client, call, table_context, consume_stream):
