@@ -50,6 +50,21 @@ def test_insert(param_client: Client, call, test_table_engine: str):
     call(param_client.command, "DROP TABLE IF EXISTS test_system_insert")
 
 
+@pytest.mark.local_only
+def test_insert_described_named_tuples(param_client, call, table_context):
+    table = "test_insert_described_named_tuples"
+    map_type = "Map(String, Tuple(a UInt8))"
+    tuple_type = "Tuple(a Tuple(b UInt8, c String), d UInt8)"
+    row = (13, {"key": {"a": 79}}, {"a": {"b": 13, "c": "value"}, "d": 79})
+    with table_context(table, ["key UInt8", f"m {map_type}", f"t {tuple_type}"]):
+        context = call(param_client.create_insert_context, table, data=[row])
+        assert [column_type.name for column_type in context.column_types] == [
+            get_from_name(name).name for name in ("UInt8", map_type, tuple_type)
+        ]
+        call(param_client.data_insert, context)
+        assert call(param_client.query, f"SELECT * FROM {table}").result_rows == [row]
+
+
 @pytest.mark.skipif(not HAS_TZSET, reason="time.tzset is required")
 def test_naive_datetime_server_insert_matches_wall_bind(
     param_client: Client,
