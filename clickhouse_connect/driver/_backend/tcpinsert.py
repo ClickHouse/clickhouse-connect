@@ -1,4 +1,6 @@
-"""Prepare a TCP insert and check the server's insert schema.
+"""Prepare a TCP insert and check the schema when the upload waits for it.
+
+A fresh DESCRIBE lets the upload send data and finish while reading the schema.
 
 Never retry an insert. On success report only written_rows and query_id.
 Count rows sent for written_rows.
@@ -44,9 +46,9 @@ def queue_insert_write(write: Callable[..., None], *args: bytes) -> bool:
         queue_query(write, *args)
     except ProgrammingError as ex:
         # API 1 reports a pending server packet through InvalidState.
-        if str(ex) not in (
-            "cannot send INSERT data while a non-telemetry server packet is queued or partly received while in state Inserting",
-            "cannot finish INSERT while a non-telemetry server packet is queued or partly received while in state Inserting",
+        if str(ex).partition(" while in state ")[0] not in (
+            "cannot send INSERT data while a non-telemetry server packet is queued or partly received",
+            "cannot finish INSERT while a non-telemetry server packet is queued or partly received",
         ):
             raise
         return False

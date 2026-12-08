@@ -1120,6 +1120,7 @@ class Client(ABC):
         """
         if (context is None or context.empty) and data is None:
             raise ProgrammingError("No data specified for insert") from None
+        fresh_schema = context is None and column_types is None and column_type_names is None
         if context is None:
             if table is None:
                 raise ProgrammingError("No table specified for insert") from None
@@ -1137,7 +1138,13 @@ class Client(ABC):
             if not context.empty:
                 raise ProgrammingError("Attempting to insert new data with non-empty insert context") from None
             context.data = data
-        return self.data_insert(context)
+        if not fresh_schema:
+            return self.data_insert(context)
+        context._fresh_insert_schema = True
+        try:
+            return self.data_insert(context)
+        finally:
+            context._fresh_insert_schema = False
 
     def insert_df(
         self,

@@ -493,6 +493,91 @@ async def test_dial_tls_eof_is_retryable(setup, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", ["success", "mismatch", "exception", "write-error", "end", "end-after-schema", "barrier", "wait-mismatch"]
+)
+async def test_data_insert_pipelines_upload(setup, monkeypatch, outcome):
+    case = setup()
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    context._fresh_insert_schema = outcome != "wait-mismatch"
+    writes = []
+    sent = asyncio.Queue()
+    attempts = asyncio.Queue()
+    barriers = 2 if outcome == "barrier" else 0
+    engine = case.connection.engine
+    engine.insert = lambda *_: writes.append("query")
+    engine.insert_data = writes.append
+
+    def finish():
+        nonlocal barriers
+        if barriers:
+            barriers -= 1
+            attempts.put_nowait(None)
+            raise ValueError(
+                "cannot finish INSERT while a non-telemetry server packet is queued or partly received while in state AwaitingInsertSchema"
+            )
+        writes.append("finish")
+
+    engine.finish_insert = finish
+
+    def write(_):
+        sent.put_nowait(tuple(writes))
+        if outcome == "write-error" and writes[-1] == b"first":
+            raise ssl.SSLEOFError("peer closed during the upload")
+
+    monkeypatch.setattr(case.writer, "write", write)
+    resume = asyncio.Event()
+
+    async def body():
+        yield b"first"
+        if outcome in ("exception", "end", "end-after-schema"):
+            await resume.wait()
+        yield b"second"
+
+    async def expect_write(*expected):
+        assert await asyncio.wait_for(sent.get(), 2) == expected
+
+    task = asyncio.create_task(case.backend.execute_data_insert(context, QueryRuntime(), body(), None))
+    try:
+        await expect_write("query")
+        if context._fresh_insert_schema:
+            await expect_write("query", b"first")
+        if outcome in ("success", "mismatch", "barrier"):
+            await expect_write("query", b"first", b"second")
+            if outcome == "barrier":
+                await asyncio.wait_for(attempts.get(), 2)
+                await case.feed()
+                await asyncio.wait_for(attempts.get(), 2)
+                await case.feed([("Progress", None)])
+            await expect_write("query", b"first", b"second", "finish")
+            schema = ("other", "UInt16") if outcome == "mismatch" else ("n", "UInt8")
+            await case.feed([("InsertSchema", (None, [schema])), ("EndOfStream", None)])
+            assert (await asyncio.wait_for(task, 2))["written_rows"] == "2"
+            assert not case.writer.aborted
+        else:
+            events, error_type, match = {
+                "exception": ([("Exception", (60, "DB::Exception", "Table does not exist"))], DatabaseError, "Table does not exist"),
+                "write-error": ([("Exception", (60, "DB::Exception", "Table does not exist"))], DatabaseError, "Table does not exist"),
+                "end": ([("EndOfStream", None)], OperationalError, "ended before the server sent a schema"),
+                "end-after-schema": (
+                    [("InsertSchema", (None, [("n", "UInt8")])), ("EndOfStream", None)],
+                    OperationalError,
+                    "ended before the client finished the upload",
+                ),
+                "wait-mismatch": ([("InsertSchema", (None, [("other", "UInt16")]))], ProgrammingError, "Insert schema mismatch"),
+            }[outcome]
+            await case.feed(events)
+            with pytest.raises(error_type, match=match):
+                await asyncio.wait_for(task, 2)
+            assert writes == (["query"] if outcome == "wait-mismatch" else ["query", b"first"])
+            assert case.writer.aborted
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await case.backend.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("final", [False, True], ids=["mid-block", "terminator"])
 async def test_insert_tls_eof_reads_server_outcome(setup, monkeypatch, final):
     case = setup()
