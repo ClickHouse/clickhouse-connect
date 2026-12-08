@@ -681,6 +681,38 @@ def test_insert_table_name_with_unescaped_inner_backtick(param_client: Client, c
         call(param_client.command, f"DROP TABLE IF EXISTS {quoted_table}")
 
 
+@pytest.mark.parametrize("column_names", [["`x`", "y"], ['"x"', "y"], ["`x`", "`y`"]])
+@pytest.mark.parametrize("shape", ["rows", "columns", "df"])
+def test_insert_quoted_column_names_with_types_raise(param_client: Client, call, table_context, column_names, shape):
+    # Insert column names are exact names. A quoted name does not match the plain column, so the server
+    # must reject the insert instead of storing the column default.
+    table = "test_quoted_column_names"
+    types = ["UInt32", "String"]
+    pd = pytest.importorskip("pandas") if shape == "df" else None
+    with table_context(table, ["x UInt32", "y String"]):
+        with pytest.raises(DatabaseError) as error:
+            if pd:
+                df = pd.DataFrame({"a": [13], "b": ["user_1"]})
+                call(param_client.insert_df, table, df, column_names=column_names, column_type_names=types)
+            else:
+                data = [[13], ["user_1"]] if shape == "columns" else [[13, "user_1"]]
+                call(
+                    param_client.insert, table, data, column_names=column_names, column_type_names=types, column_oriented=shape == "columns"
+                )
+        assert error.value.code == 16
+        assert call(param_client.command, f"SELECT count() FROM {table}") == 0
+
+
+def test_insert_column_name_with_literal_backticks(param_client: Client, call, table_context):
+    # DESCRIBE returns a name with literal backticks as is. The insert must quote it as one name.
+    table = "test_literal_backtick_column"
+    with table_context(table, ["`\\`x\\`` UInt32", "x UInt32"]):
+        call(param_client.insert, table, [[13, 79]])
+        call(param_client.insert, table, [[79, 13]], column_names=["`x`", "x"], column_type_names=["UInt32", "UInt32"])
+        result = call(param_client.query, f"SELECT `\\`x\\``, x FROM {table} ORDER BY x")
+        assert result.result_rows == [(79, 13), (13, 79)]
+
+
 @pytest.mark.parametrize("query_id_source", ["insert", "client", "override"])
 @pytest.mark.parametrize("autogenerate_query_id", [True, False])
 def test_insert_query_id_is_not_shared_with_describe(

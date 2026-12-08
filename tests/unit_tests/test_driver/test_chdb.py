@@ -527,6 +527,16 @@ class TestChdbInsert:
         client.insert("ins_bad", [[5]], column_names=["a"])
         assert client.command("SELECT count() FROM ins_bad") == 1
 
+    def test_insert_column_names_are_exact_names(self, client):
+        client.command("CREATE TABLE ins_exact (`\\`x\\`` UInt32, x UInt32) ENGINE MergeTree ORDER BY x")
+        client.insert("ins_exact", [[13, 79]])
+        client.insert("ins_exact", [[79, 13]], column_names=["`x`", "x"], column_type_names=["UInt32", "UInt32"])
+        assert client.query("SELECT `\\`x\\``, x FROM ins_exact ORDER BY x").result_rows == [(79, 13), (13, 79)]
+        client.command("CREATE TABLE ins_quoted (x UInt32) ENGINE MergeTree ORDER BY x")
+        with pytest.raises(DatabaseError):
+            client.insert("ins_quoted", [[13]], column_names=["`x`"], column_type_names=["UInt32"])
+        assert client.command("SELECT count() FROM ins_quoted") == 0
+
     def test_raw_insert(self, client):
         client.command("CREATE TABLE ins_raw (a UInt32, b String) ENGINE MergeTree ORDER BY a")
         summary = client.raw_insert("ins_raw", ["a", "b"], b"7,seven\n8,eight\n", fmt="CSV")
