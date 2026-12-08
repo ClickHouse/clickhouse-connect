@@ -82,8 +82,24 @@ def test_tail_tracks_reads_of_any_size():
     assert tail.read(3) == bytes([0, 1, 2])
     assert tail.read() == bytes(range(3, 20))
     assert tail.read(5) == b""
-    assert tail.tail == bytes(range(12, 20))
+    assert tail.last_reads == (bytes([0, 1, 2]), bytes(range(3, 20)))
     assert tail.closed is False
+
+
+@pytest.mark.parametrize(
+    "dtype,values",
+    [(pa.int32(), [1, -1]), (pa.int32(), [-1, 0]), (pa.uint64(), [4294967295]), (pa.int64(), [-1, 0, 4294967295])],
+)
+def test_batch_that_ends_with_marker_bytes_is_not_the_marker(dtype, values):
+    schema = pa.schema([("v", dtype)])
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, schema) as writer:
+        writer.write_batch(pa.record_batch([pa.array(values, dtype)], schema=schema))
+        cut = sink.tell()
+    body = sink.getvalue().to_pybytes()
+    assert sum(b.num_rows for b in arrow_stream_batches(io.BytesIO(body))) == len(values)
+    with pytest.raises(StreamFailureError):
+        list(arrow_stream_batches(io.BytesIO(body[:cut])))
 
 
 def test_to_arrow_batches_raises_on_cut_stream():
