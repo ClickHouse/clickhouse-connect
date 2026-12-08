@@ -38,6 +38,7 @@ from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.httputil import (
     ResponseSource,  # noqa: F401  (compatibility re-export)
     _close_pool_manager,
+    _validate_client_cert_options,
     check_env_proxy,
     default_pool_manager,
     get_pool_manager,
@@ -137,6 +138,7 @@ class HttpClient(SyncBackendClient):
                 if not https_proxy:
                     https_proxy = check_env_proxy("https", host, port)
                 verify = coerce_bool(verify)
+                _validate_client_cert_options(client_cert, client_cert_key)
                 if client_cert and (tls_mode is None or tls_mode == "mutual"):
                     if not username:
                         raise ProgrammingError("username parameter is required for Mutual TLS authentication")
