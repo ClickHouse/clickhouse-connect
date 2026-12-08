@@ -15,8 +15,8 @@ from clickhouse_connect.driver import create_async_client, create_client, rustco
 from clickhouse_connect.driver._backend.http_sync import HttpSyncBackend
 from clickhouse_connect.driver._backend.httpcommon import plan_data_insert_request
 from clickhouse_connect.driver.asyncclient import AsyncClient
-from clickhouse_connect.driver.binding import _query_is_insert, _strip_trailing_semicolons
-from clickhouse_connect.driver.client import Client
+from clickhouse_connect.driver.binding import _query_is_insert, _strip_trailing_semicolons, quote_identifier
+from clickhouse_connect.driver.client import Client, _arrow_insert_names
 from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.httpclient import HttpClient, ex_header
@@ -1943,6 +1943,21 @@ class TestInsertArrowTableQuoting:
     )
     async def test_async_insert_arrow_quotes_table_for_raw_insert(self, table, database, expected):
         assert await self._async_raw_insert_table(table, database) == expected
+
+    @pytest.mark.parametrize(
+        "name, expected",
+        [
+            ("x", "`x`"),
+            ("n.id", "`n.id`"),
+            ("user id", "`user id`"),
+            ("`x`", "`\\`x\\``"),
+            ('"x"', '`"x"`'),
+            ("`x", "`\\`x`"),
+        ],
+    )
+    def test_insert_arrow_quotes_field_names_as_exact_names(self, name, expected):
+        # raw_insert applies quote_identifier, so the result is the name in the INSERT statement.
+        assert [quote_identifier(n) for n in _arrow_insert_names([name])] == [expected]
 
 
 class TestIPv6HostBrackets:
