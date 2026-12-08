@@ -817,6 +817,41 @@ def test_rust_codec_time_parity(client_factory, call, test_config):
             pd.testing.assert_frame_equal(rust_df, python_df)
 
 
+@pytest.mark.parametrize(
+    "type_name",
+    [
+        "Nullable(Time)",
+        "Nullable(Time64(3))",
+        "Nullable(Time64(6))",
+        "Nullable(Time64(9))",
+        "LowCardinality(Nullable(Time))",
+        "SimpleAggregateFunction(anyLast, Nullable(Time64(6)))",
+    ],
+)
+def test_rust_codec_all_null_time_block_df_parity(client_factory, call, test_config, type_name):
+    if test_config.cloud:
+        pytest.skip("Time/Time64 settings are locked in ClickHouse Cloud")
+
+    version_client = client_factory(native_codec="python")
+    if not version_client.min_version("25.6"):
+        pytest.skip("Time and Time64 require ClickHouse 25.6+")
+
+    pd = pytest.importorskip("pandas")
+    settings = {"allow_suspicious_low_cardinality_types": 1, "enable_time_time64_type": 1}
+    rust_client = client_factory(native_codec="rust_strict", settings=settings)
+    python_client = client_factory(native_codec="python", settings=settings)
+
+    all_null = f"SELECT CAST(NULL AS {type_name}) AS c FROM numbers(2)"
+    one_null_block = f"SELECT CAST(if(number < 2, NULL, number) AS {type_name}) AS c FROM numbers(4)"
+    for query in (all_null, one_null_block):
+        for use_extended_dtypes in (False, True):
+            kwargs = {"settings": {"max_block_size": 2}, "use_extended_dtypes": use_extended_dtypes}
+            rust_df = call(rust_client.query_df, query, **kwargs)
+            python_df = call(python_client.query_df, query, **kwargs)
+            assert rust_df["c"].dtype == python_df["c"].dtype
+            pd.testing.assert_frame_equal(rust_df, python_df)
+
+
 def test_rust_codec_time64_zero_numpy_parity(client_factory, call, test_config):
     if test_config.cloud:
         pytest.skip("Time/Time64 settings are locked in ClickHouse Cloud")
