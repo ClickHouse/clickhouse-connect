@@ -635,3 +635,39 @@ def test_remove_comments_separates_tokens(sql: str, expected: str):
 )
 def test_remove_comments_lexer_forms(sql: str, expected: str):
     assert remove_sql_comments(sql) == expected
+
+
+def test_parse_columns_keeps_path_and_type_apart_after_shared():
+    assert parse_columns("(SHARED a UInt64)", preserve_names=True) == (("SHARED",), ("a UInt64",))
+    assert parse_columns("(SHARED\ta\nUInt64)", preserve_names=True) == (("SHARED",), ("a UInt64",))
+    assert parse_columns("(`SHARED` UInt64)", preserve_names=True) == (("`SHARED`",), ("UInt64",))
+
+
+@pytest.mark.parametrize(
+    "type_name, expected_name, expected_paths, expected_types",
+    [
+        ("JSON(SHARED a UInt64)", "JSON(SHARED `a` UInt64)", ["a"], ["UInt64"]),
+        ("JSON(SHARED  a   UInt64)", "JSON(SHARED `a` UInt64)", ["a"], ["UInt64"]),
+        ("JSON(SHARED a UInt64, SHARED b String)", "JSON(SHARED `a` UInt64, SHARED `b` String)", ["a", "b"], ["UInt64", "String"]),
+        ("JSON(a UInt64, SHARED b String)", "JSON(`a` UInt64, SHARED `b` String)", ["a", "b"], ["UInt64", "String"]),
+        ("JSON(SHARED `a.b` Array(String))", "JSON(SHARED `a.b` Array(String))", ["a.b"], ["Array(String)"]),
+        ("JSON(SHARED a.b Array(String))", "JSON(SHARED `a.b` Array(String))", ["a.b"], ["Array(String)"]),
+        (
+            "JSON(max_dynamic_paths = 100, SHARED a UInt64, SKIP `x`)",
+            "JSON(max_dynamic_paths = 100, SHARED `a` UInt64, SKIP `x`)",
+            ["a"],
+            ["UInt64"],
+        ),
+        ("Array(JSON(SHARED a UInt64))", "Array(JSON(SHARED `a` UInt64))", None, None),
+        ("Tuple(JSON(SHARED a UInt64), String)", "Tuple(JSON(SHARED a UInt64), String)", None, None),
+        ("JSON(`SHARED` UInt64)", "JSON(`SHARED` UInt64)", ["SHARED"], ["UInt64"]),
+    ],
+)
+def test_json_type_accepts_shared_typed_paths(type_name, expected_name, expected_paths, expected_types):
+    ch_type = get_from_name(type_name)
+
+    assert ch_type.name == expected_name
+    if expected_paths is not None:
+        assert ch_type.typed_paths == expected_paths
+        assert [t.name for t in ch_type.typed_types] == expected_types
+    assert get_from_name(ch_type.name).name == expected_name
