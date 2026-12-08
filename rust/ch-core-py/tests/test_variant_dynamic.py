@@ -586,6 +586,45 @@ class TestDynamic:
         assert list(batch.column_data(0)) == [None, "user_1", 79, -13]
         assert list(batch.column_data(1)) == [None, dt.date(2024, 1, 2), [1, 2, 3], "hello"]
 
+    @pytest.mark.parametrize(
+        "source, target, values, strings",
+        [
+            pytest.param(
+                "Nullable(Tuple(id UInt8, a Dynamic, b Dynamic))",
+                "Nullable(Tuple(id UInt8, a String, b String))",
+                [None, (79, 13, "user_1")],
+                [None, {"id": 79, "a": "13", "b": "user_1"}],
+                id="nullable",
+            ),
+            pytest.param(
+                "Array(Nullable(Tuple(Dynamic)))",
+                "Array(Nullable(Tuple(String)))",
+                [[None, (13,)]],
+                [[None, ("13",)]],
+                id="array",
+            ),
+            pytest.param(
+                "Nullable(SimpleAggregateFunction(anyLast, Tuple(Dynamic)))",
+                "Nullable(Tuple(String))",
+                [None, (13,)],
+                [None, ("13",)],
+                id="simple-aggregate",
+            ),
+            pytest.param(
+                "Map(String, Nullable(Tuple(Dynamic)))",
+                "Map(String, Nullable(Tuple(String)))",
+                [{"user_1": (79,), "user_2": None}],
+                [{"user_1": ("79",), "user_2": None}],
+                id="map",
+            ),
+        ],
+    )
+    def test_nullable_tuple_dynamic_insert(self, source, target, values, strings):
+        encoded = _ch_core.encode_native_block(["v"], [source], [values], len(values))
+        batch = _ch_core.ColBatch.decode_native(encoded)
+        assert batch.column_type_names == [target]
+        assert list(batch.column_data(0)) == strings
+
     @pytest.mark.parametrize("type_name", ["Dynamic", "Dynamic()", "Dynamic(max_types=0)"])
     def test_insert_encodes_string_column_with_str_parity(self, type_name):
         # The wire bytes are identical to a hand-built String column: header

@@ -17,6 +17,7 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Bug Fixes
 
+- Fixed inserts of `Nullable(Tuple(...))` values with `Dynamic` fields, including through `Array`, `Map`, and `SimpleAggregateFunction` wrappers.
 - Fixed inserts of `SimpleAggregateFunction(f, Nullable(T))` values inside Array, Tuple, Map, Nested, and Variant columns. Encoding and decoding also support deeply nested `SimpleAggregateFunction` aliases.
 - Fixed `pandas.Timestamp` inserts into `DateTime64` columns. Nanoseconds were dropped, and a value in the last half microsecond of a second was stored one second late. For example, `2024-01-02 03:04:05.999999999` was stored as `2024-01-02 03:04:06.999999000`. Row inserts and object columns in `insert_df` were affected.
 - NumPy `datetime64` day scalars can now be inserted into `Date` and `Date32` columns with NumPy 2.1 or later, including inside arrays, tuples and `LowCardinality`. Before, the insert raised `DataError`. The stored values match the Python codec.

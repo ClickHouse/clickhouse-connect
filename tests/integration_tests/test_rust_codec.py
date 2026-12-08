@@ -598,6 +598,66 @@ def test_rust_codec_dynamic_insert_parity(client_factory, call, client_mode, nat
     assert [row[1] for row in expected] == ["NULL", "True", "13", "2.5", "user_1", "[1, 2]"]
 
 
+@pytest.mark.local_only
+@pytest.mark.parametrize(
+    "type_name, expression, values, expected",
+    [
+        pytest.param(
+            "Nullable(Tuple(Dynamic))",
+            "value",
+            [None, (13,)],
+            [None, ("13",)],
+            id="nullable",
+        ),
+        pytest.param(
+            "Array(Nullable(Tuple(Dynamic)))",
+            "value[1]",
+            [[None], [(13,)]],
+            [[None], [("13",)]],
+            id="array",
+        ),
+        pytest.param(
+            "Nullable(SimpleAggregateFunction(anyLast, Tuple(Dynamic)))",
+            "value",
+            [None, (13,)],
+            [None, ("13",)],
+            id="simple-aggregate",
+        ),
+        pytest.param(
+            "Map(String, Nullable(Tuple(Dynamic)))",
+            "value['user_1']",
+            [{"user_1": None}, {"user_1": (13,)}],
+            [{"user_1": None}, {"user_1": ("13",)}],
+            id="map",
+        ),
+    ],
+)
+def test_rust_codec_nullable_tuple_dynamic_insert_parity(
+    client_factory, call, client_mode, table_context, type_name, expression, values, expected
+):
+    python_client = client_factory(native_codec="python")
+    type_available(python_client, "dynamic")
+    settings = nullable_tuple_settings(python_client)
+    rust_client = client_factory(native_codec="rust_strict")
+    table = f"rc_nullable_tuple_dynamic_{client_mode}"
+    with table_context(table, ["id UInt8", f"value {type_name}"], settings=settings):
+        for offset, client in enumerate((python_client, rust_client)):
+            context = InsertContext(
+                table,
+                ["id", "value"],
+                [get_from_name("UInt8"), get_from_name(type_name)],
+                [[2 * offset + i, value] for i, value in enumerate(values)],
+                block_size=2,
+            )
+            call(client.insert, context=context)
+        result = call(
+            rust_client.query,
+            f"SELECT value, if(isNull({expression}), 'None', dynamicType(tupleElement(assumeNotNull({expression}), 1))) "
+            f"FROM {table} ORDER BY id",
+        )
+        assert result.result_rows == [(expected[0], "None"), (expected[1], "String")] * 2
+
+
 @pytest.mark.parametrize(
     "type_name, rows, query, expected",
     [
