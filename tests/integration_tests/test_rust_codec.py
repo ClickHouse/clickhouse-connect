@@ -13,6 +13,8 @@ import pytest
 from clickhouse_connect.datatypes.dynamic import typed_variant
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import rustnumpy, tzutil
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.exceptions import (
     DatabaseError,
     DataError,
@@ -129,8 +131,8 @@ def test_rust_codec_qbit_cross_codec_round_trip(client_factory, call, client_mod
     setting = python_client.server_settings.get("allow_experimental_qbit_type")
     if setting is not None and setting.value != "1":
         try:
-            rust_client.set_client_setting("allow_experimental_qbit_type", "1")
-            python_client.set_client_setting("allow_experimental_qbit_type", "1")
+            call(rust_client.set_client_setting, "allow_experimental_qbit_type", "1")
+            call(python_client.set_client_setting, "allow_experimental_qbit_type", "1")
             call(python_client.command, "SELECT 1")
         except DatabaseError:
             pytest.skip("QBit is experimental and cannot be enabled on this server")
@@ -270,7 +272,7 @@ def test_rust_codec_variant_round_trip_parity(client_factory, call, client_mode)
 def test_rust_codec_main_type_overlap(client_factory, call, client_mode):
     client = client_factory(native_codec="rust_strict")
     type_available(client, "variant")
-    client.set_client_setting("allow_experimental_variant_type", 1)
+    call(client.set_client_setting, "allow_experimental_variant_type", 1)
     table = f"rc_main_type_overlap_{client_mode}"
     schema = (
         "id UInt8, root Tuple(), items Array(Tuple()), "
@@ -1086,6 +1088,7 @@ def test_rust_codec_streaming_parity(client_factory, call, consume_stream):
     "method",
     ["query_rows_stream", "query_row_block_stream", "query_column_block_stream", "query_np_stream", "query_df_stream"],
 )
+@pytest.mark.http_only("HTTP sessions and session IDs")
 def test_rust_codec_sync_early_close_releases_session(client_factory, call, method):
     """The sync transport drains the HTTP response before the same session can run another query."""
     if method in ("query_np_stream", "query_df_stream"):
@@ -1323,17 +1326,21 @@ def test_rust_codec_eligibility_routing(client_factory, call):
         call(strict_client.query, "SELECT toDateTime(number) FROM numbers(3)", query_tz="America/New_York")
 
 
-def test_rust_codec_insert_refusal_surfaces_directly(client_factory, call, caplog):
+@pytest.mark.local_only
+def test_rust_codec_insert_refusal_surfaces_directly(client_factory, call, caplog, table_context):
     client = client_factory(native_codec="rust_strict")
     context = InsertContext(
-        "unused_table",
+        "rust_codec_insert_refusal",
         ["v"],
         [get_from_name("UInt8")],
         [(13,)],
         query_formats={"UInt8": "string"},
     )
 
-    with caplog.at_level(logging.DEBUG, logger="clickhouse_connect.driver.streaming"):
+    with (
+        table_context("rust_codec_insert_refusal", ["v UInt8"], order_by="v"),
+        caplog.at_level(logging.DEBUG, logger="clickhouse_connect.driver.streaming"),
+    ):
         with pytest.raises(NotSupportedError, match="per-column or per-type write formats"):
             call(client.data_insert, context)
 
@@ -1343,18 +1350,20 @@ def test_rust_codec_insert_refusal_surfaces_directly(client_factory, call, caplo
     assert sum("Insert producer error" in r.getMessage() for r in streaming_records) == 1
 
 
-def test_rust_codec_midstream_error_parity(client_factory, call, consume_stream):
+@pytest.mark.parametrize("method", ["query_row_block_stream", "query_df_stream"])
+def test_rust_codec_midstream_error_parity(client_factory, call, consume_stream, method):
+    if method == "query_df_stream":
+        pytest.importorskip("pandas")
     rust_client = client_factory(native_codec="rust_strict")
     python_client = client_factory(native_codec="python")
-    query = "SELECT number, throwIf(number = 100000) FROM numbers(200000)"
-
-    def run(client):
-        consume_stream(call(client.query_row_block_stream, query), lambda _block: None)
-
-    with pytest.raises(StreamFailureError):
-        run(rust_client)
-    with pytest.raises(StreamFailureError):
-        run(python_client)
+    query = "SELECT number, sleepEachRow(0.01), throwIf(number = 20) FROM numbers(40)"
+    settings = {"max_block_size": 1, "wait_end_of_query": 0}
+    for client in (rust_client, python_client):
+        blocks = []
+        with pytest.raises(StreamFailureError) as error:
+            consume_stream(call(getattr(client, method), query, settings=settings), blocks.append)
+        assert blocks
+        assert error.value.code == 395
 
 
 def test_rust_codec_columns_only_limit_zero(client_factory, call):
@@ -2140,6 +2149,11 @@ def test_rust_codec_uuid_df_parity(client_factory, call):
         pd.testing.assert_frame_equal(call(client.query_df, query), python_df)
 
 
+@pytest.mark.parametrize(
+    "client_mode",
+    ["sync", pytest.param("async", marks=pytest.mark.http_only("Rust read-ahead thread for async HTTP"))],
+    indirect=True,
+)
 def test_rust_codec_abandoned_stream_no_read_ahead_thread(client_factory, call, client_mode):
     gc_was_enabled = gc.isenabled()
     gc.disable()
@@ -2778,21 +2792,6 @@ def test_rust_codec_aggregate_function_insert_failure(client_factory, call, clie
         call(client.command, f"DROP TABLE IF EXISTS {table}")
 
 
-def test_rust_codec_midstream_error_df_parity(client_factory, call, consume_stream):
-    pytest.importorskip("pandas")
-    rust_client = client_factory(native_codec="rust_strict")
-    python_client = client_factory(native_codec="python")
-    query = "SELECT number, throwIf(number = 100000) FROM numbers(200000)"
-
-    def run(client):
-        consume_stream(call(client.query_df_stream, query), lambda _df: None)
-
-    with pytest.raises(StreamFailureError):
-        run(rust_client)
-    with pytest.raises(StreamFailureError):
-        run(python_client)
-
-
 @pytest.mark.parametrize("mode", [True, "scrub", False])
 def test_rust_codec_stream_error_show_clickhouse_errors_modes(client_factory, call, consume_stream, mode):
     client = client_factory(native_codec="rust_strict", show_clickhouse_errors=mode)
@@ -2807,10 +2806,14 @@ def test_rust_codec_stream_error_show_clickhouse_errors_modes(client_factory, ca
     if mode is False:
         assert error_msg == "The ClickHouse server returned an error"
         return
-    assert "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO" in error_msg
+    if isinstance(client, (TcpClient, TcpAsyncClient)):
+        assert excinfo.value.name is None
+        assert "Code: 395" in error_msg
+    else:
+        assert "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO" in error_msg
     if mode == "scrub":
         assert "version" not in error_msg.lower()
-        assert client.url not in error_msg
+        assert client.uri not in error_msg
 
 
 @pytest.mark.parametrize("codec", ["rust", "rust_strict"])

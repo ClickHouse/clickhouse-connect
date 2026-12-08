@@ -259,7 +259,9 @@ jobs:
       - name: Run TCP integration tests
         env:
           CLICKHOUSE_CONNECT_TEST_CLOUD: 'True'
-          # The shared HTTP fixtures use this port. The TCP fixture uses 9440.
+          CLICKHOUSE_CONNECT_TEST_INTERFACE: tcp
+          CLICKHOUSE_CONNECT_TEST_TCP_IDLE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+          # HTTP fixtures use this port. Native TCP fixtures use 9440.
           CLICKHOUSE_CONNECT_TEST_PORT: 8443
           CLICKHOUSE_CONNECT_TEST_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT_PROD }}
           CLICKHOUSE_CONNECT_TEST_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT_PROD }}

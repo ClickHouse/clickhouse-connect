@@ -4,17 +4,18 @@ import random
 import re
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from inspect import isawaitable
 from subprocess import PIPE, Popen
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 import pytest_asyncio
 from pytest import fixture
 
 from clickhouse_connect import common, get_async_client
-from clickhouse_connect.driver import AsyncClient, Client, create_client
+from clickhouse_connect.driver import Client, create_client
+from clickhouse_connect.driver._asyncbackendclient import AsyncBackendClient
 from clickhouse_connect.driver.binding import quote_identifier
 from clickhouse_connect.driver.common import coerce_bool
 from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
@@ -40,14 +41,32 @@ class TestConfig(NamedTuple):
     insert_quorum: int
     proxy_address: str
     native_codec: str
+    interface: str
     __test__ = False
+
+    @property
+    def tcp_port(self) -> int:
+        return 9440 if self.cloud else 9000
+
+    def endpoint(self, interface: str) -> dict[str, Any]:
+        if interface not in ("http", "https", "tcp", "tcps"):
+            raise ValueError(f"Unsupported test interface: {interface}")
+        if interface == "http":
+            return {"port": self.port}
+        return {"interface": interface, "port": self.tcp_port if interface in ("tcp", "tcps") else self.port}
+
+    def client_options(self, interface: str) -> dict[str, Any]:
+        options = self.endpoint(interface)
+        if interface in ("tcp", "tcps"):
+            options["native_codec"] = self.native_codec
+        return options
 
 
 class TestException(BaseException):
     pass
 
 
-def type_available(client: Client | AsyncClient, data_type: str) -> None:
+def type_available(client: Client | AsyncBackendClient, data_type: str) -> None:
     if client.get_client_setting(f"allow_experimental_{data_type}_type") is None:
         return
     setting_def = client.server_settings.get(f"allow_experimental_{data_type}_type", None)
@@ -56,28 +75,29 @@ def type_available(client: Client | AsyncClient, data_type: str) -> None:
     pytest.skip(f"New {data_type.upper()} type not available in this version: {client.server_version}")
 
 
-def nullable_tuple_settings(client: Client | AsyncClient) -> dict[str, int]:
+def nullable_tuple_settings(client: Client | AsyncBackendClient) -> dict[str, int]:
     setting = "allow_experimental_nullable_tuple_type"
     if setting not in client.server_settings:
         pytest.skip("Server does not support Nullable(Tuple(...))")
     return {setting: 1}
 
 
-def supports_multi_point(client: Client | AsyncClient, call: Callable | None = None) -> bool:
-    if call is None and isinstance(client, AsyncClient):
-        raise TypeError("call is required when checking MultiPoint support with AsyncClient")
+def supports_multi_point(client: Client | AsyncBackendClient, call: Callable | None = None) -> bool:
+    if call is None and isinstance(client, AsyncBackendClient):
+        raise TypeError("call is required when checking MultiPoint support with an async client")
     try:
         query = "SELECT toTypeName(defaultValueOfTypeName('MultiPoint'))"
         result = call(client.command, query) if call else client.command(query)
         return result == "MultiPoint"
     except DatabaseError as ex:
-        if ex.name != "UNKNOWN_TYPE":
+        if ex.code != 50:
             raise
         return False
 
 
 def make_client_config(test_config: TestConfig, **kwargs):
     """Helper to build client config dict from test_config with optional overrides."""
+    endpoint = test_config.client_options(kwargs.pop("interface", test_config.interface))
     settings = kwargs.pop("settings", {}).copy()
     if test_config.insert_quorum:
         settings["insert_quorum"] = test_config.insert_quorum
@@ -86,7 +106,7 @@ def make_client_config(test_config: TestConfig, **kwargs):
 
     return {
         "host": test_config.host,
-        "port": test_config.port,
+        **endpoint,
         "username": test_config.username,
         "password": test_config.password,
         "database": test_config.test_database,
@@ -113,17 +133,24 @@ def test_config_fixture() -> Iterator[TestConfig]:
     compress = os.environ.get("CLICKHOUSE_CONNECT_TEST_COMPRESS", "True")
     insert_quorum = int(os.environ.get("CLICKHOUSE_CONNECT_TEST_INSERT_QUORUM", "0"))
     proxy_address = os.environ.get("CLICKHOUSE_CONNECT_TEST_PROXY_ADDR", "")
-    # The native_codec common-setting default is env-seeded at import time, so fixture-created
-    # clients already pick up this env value without any per-fixture wiring. This field is for
-    # tests that want to read the configured codec.
+    # Shared driver fixtures use this codec. DB-API and SQLAlchemy use driver defaults.
     native_codec = os.environ.get("CLICKHOUSE_CONNECT_NATIVE_CODEC", "python")
-    yield TestConfig(host, port, username, password, docker, test_database, cloud, compress, insert_quorum, proxy_address, native_codec)
+    interface = os.environ.get("CLICKHOUSE_CONNECT_TEST_INTERFACE", "http")
+    if interface not in ("http", "tcp"):
+        raise ValueError("CLICKHOUSE_CONNECT_TEST_INTERFACE must be 'http' or 'tcp'")
+    yield TestConfig(
+        host, port, username, password, docker, test_database, cloud, compress, insert_quorum, proxy_address, native_codec, interface
+    )
 
 
 @fixture(autouse=True)
-def skip_local_only_on_cloud(request: pytest.FixtureRequest, test_config: TestConfig) -> None:
+def skip_unsupported_tests(request: pytest.FixtureRequest, test_config: TestConfig) -> None:
     if test_config.cloud and request.node.get_closest_marker("local_only") is not None:
         pytest.skip("Covered by local tests; no Cloud-specific behavior")
+    if test_config.interface == "tcp":
+        marker = request.node.get_closest_marker("http_only")
+        if marker is not None:
+            pytest.skip(marker.args[0])
 
 
 @fixture(scope="session", name="test_db")
@@ -134,22 +161,24 @@ def test_db_fixture(test_config: TestConfig) -> Iterator[str]:
 @fixture(scope="session", name="test_create_client")
 def test_create_client_fixture(test_config: TestConfig) -> Callable:
     def f(**kwargs):
+        endpoint = test_config.client_options(kwargs.pop("interface", test_config.interface))
+        database = kwargs.pop("database", test_config.test_database)
+        endpoint.update(kwargs)
         client = create_client(
             host=test_config.host,
-            port=test_config.port,
+            **endpoint,
             user=test_config.username,
             password=test_config.password,
             compress=test_config.compress,
             settings={"allow_suspicious_low_cardinality_types": 1},
             client_name="int_tests/test",
-            **kwargs,
         )
         client.set_client_setting("database_replicated_enforce_synchronous_settings", 1)
         if test_config.insert_quorum:
             client.set_client_setting("insert_quorum", test_config.insert_quorum)
         elif test_config.cloud:
             client.set_client_setting("select_sequential_consistency", 1)
-        client.database = test_config.test_database
+        client.database = database
         return client
 
     return f
@@ -178,7 +207,15 @@ def call(client_mode, shared_loop):
     """Wrapper to call functions in appropriate sync/async context."""
     if client_mode == "sync":
         return lambda fn, *args, **kwargs: fn(*args, **kwargs)
-    return lambda fn, *args, **kwargs: shared_loop.run_until_complete(fn(*args, **kwargs))
+
+    def invoke(fn, *args, **kwargs):
+        async def run():
+            result = fn(*args, **kwargs)
+            return await result if isawaitable(result) else result
+
+        return shared_loop.run_until_complete(run())
+
+    return invoke
 
 
 @fixture
@@ -205,16 +242,18 @@ def consume_stream(client_mode, call):
 
 
 @fixture
-def client_factory(client_mode, test_config, shared_loop):
+def client_factory(client_mode, test_config, call):
     """Factory for creating clients with custom configuration in tests."""
     clients = []
 
     def factory(**kwargs):
         # Readonly users cannot set the writable defaults below, so let those tests opt out.
         apply_test_settings = kwargs.pop("apply_test_settings", True)
+        interface = kwargs.pop("interface", None)
+        endpoint = test_config.client_options(test_config.interface if interface is None else interface)
         config = {
             "host": test_config.host,
-            "port": test_config.port,
+            **endpoint,
             "username": test_config.username,
             "password": test_config.password,
             "database": test_config.test_database,
@@ -231,13 +270,13 @@ def client_factory(client_mode, test_config, shared_loop):
                 elif test_config.cloud:
                     client.set_client_setting("select_sequential_consistency", 1)
         else:
-            client = shared_loop.run_until_complete(get_async_client(**config))
+            client = call(get_async_client, **config)
             if apply_test_settings:
-                client.set_client_setting("database_replicated_enforce_synchronous_settings", "1")
+                call(client.set_client_setting, "database_replicated_enforce_synchronous_settings", "1")
                 if test_config.insert_quorum:
-                    client.set_client_setting("insert_quorum", str(test_config.insert_quorum))
+                    call(client.set_client_setting, "insert_quorum", str(test_config.insert_quorum))
                 elif test_config.cloud:
-                    client.set_client_setting("select_sequential_consistency", "1")
+                    call(client.set_client_setting, "select_sequential_consistency", "1")
 
         clients.append(client)
         return client
@@ -249,18 +288,18 @@ def client_factory(client_mode, test_config, shared_loop):
             if client_mode == "sync":
                 client.close()
             else:
-                shared_loop.run_until_complete(client.close())
+                call(client.close)
         except Exception:
             pass
 
 
 @fixture
-def param_client(client_mode, test_config, shared_loop):
+def param_client(client_mode, test_config, call):
     """Provides client based on client_mode parameter."""
     if client_mode == "sync":
         client = create_client(
             host=test_config.host,
-            port=test_config.port,
+            **test_config.client_options(test_config.interface),
             username=test_config.username,
             password=test_config.password,
             database=test_config.test_database,
@@ -277,27 +316,26 @@ def param_client(client_mode, test_config, shared_loop):
         yield client
         client.close()
     else:
-        client = shared_loop.run_until_complete(
-            get_async_client(
-                host=test_config.host,
-                port=test_config.port,
-                username=test_config.username,
-                password=test_config.password,
-                database=test_config.test_database,
-                compress=test_config.compress,
-                settings={"allow_suspicious_low_cardinality_types": 1},
-                client_name="int_tests/param_async",
-            )
+        client = call(
+            get_async_client,
+            host=test_config.host,
+            **test_config.client_options(test_config.interface),
+            username=test_config.username,
+            password=test_config.password,
+            database=test_config.test_database,
+            compress=test_config.compress,
+            settings={"allow_suspicious_low_cardinality_types": 1},
+            client_name="int_tests/param_async",
         )
 
-        client.set_client_setting("database_replicated_enforce_synchronous_settings", "1")
+        call(client.set_client_setting, "database_replicated_enforce_synchronous_settings", "1")
         if test_config.insert_quorum:
-            client.set_client_setting("insert_quorum", str(test_config.insert_quorum))
+            call(client.set_client_setting, "insert_quorum", str(test_config.insert_quorum))
         elif test_config.cloud:
-            client.set_client_setting("select_sequential_consistency", "1")
+            call(client.set_client_setting, "select_sequential_consistency", "1")
 
         yield client
-        shared_loop.run_until_complete(client.close())
+        call(client.close)
 
 
 @fixture(scope="session", autouse=True, name="test_client")
@@ -320,34 +358,43 @@ def test_client_fixture(test_config: TestConfig, test_create_client: Callable) -
     while True:
         tries += 1
         try:
-            client = test_create_client()
+            client = test_create_client(database=None)
             break
         except OperationalError as ex:
             if tries > 10:
                 raise TestException("Failed to connect to ClickHouse server after 30 seconds") from ex
             time.sleep(3)
-    client.command(f"CREATE DATABASE IF NOT EXISTS {test_config.test_database}", use_database=False)
-    # Only one xdist worker sweeps, so concurrent workers do not race on the same drops.
-    if os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0":
-        drop_stale_test_databases(client, test_config.test_database)
-        drop_stale_test_functions(client)
-
-    # In cloud env, there seems to be some issues with creating a db and then immediately using it.
-    # This ensures it's visible before yielding it back to the test.
-    visible = False
-    for _ in range(30):
-        rows = client.query("SELECT name FROM system.databases").result_rows
-        if any(r[0] == test_config.test_database for r in rows):
-            visible = True
-            break
-        time.sleep(0.1)
-    if not visible:
-        raise TestException(f"Database {test_config.test_database} not visible after waiting")
-    yield client
-
-    # Drop the database only when this session generated its name.
-    if "CLICKHOUSE_CONNECT_TEST_DATABASE" not in os.environ:
-        drop_test_database(client, test_config.test_database)
+    with client:
+        try:
+            client.command(f"CREATE DATABASE IF NOT EXISTS {quote_identifier(test_config.test_database)}", use_database=False)
+            if test_config.cloud and test_config.interface == "tcp":
+                # Every replica that answers must see the database.
+                visibility_query = (
+                    "SELECT count() > 0 AND min(seen) FROM (SELECT hostName() AS host, max(name = {name:String}) AS seen "
+                    "FROM clusterAllReplicas('default', system.databases) GROUP BY host) SETTINGS skip_unavailable_shards = 1"
+                )
+                wait = 0.5
+            else:
+                visibility_query = "SELECT count() > 0 FROM system.databases WHERE name = {name:String}"
+                wait = 0.1
+            for _ in range(30):
+                try:
+                    if client.query(visibility_query, parameters={"name": test_config.test_database}).first_row[0]:
+                        break
+                except DatabaseError:
+                    pass
+                time.sleep(wait)
+            else:
+                raise TestException(f"Database {test_config.test_database} not visible after waiting")
+            client.database = test_config.test_database
+            # Only one xdist worker sweeps.
+            if os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0":
+                drop_stale_test_databases(client, test_config.test_database)
+                drop_stale_test_functions(client)
+            yield client
+        finally:
+            if "CLICKHOUSE_CONNECT_TEST_DATABASE" not in os.environ:
+                drop_test_database(client, test_config.test_database)
 
     if test_config.docker:
         down_result = run_cmd(["docker", "compose", "-f", compose_file, "down", "-v"])
@@ -358,11 +405,11 @@ def test_client_fixture(test_config: TestConfig, test_create_client: Callable) -
 
 
 @pytest_asyncio.fixture(scope="function", loop_scope="function", name="test_native_async_client")
-async def test_native_async_client_fixture(test_config: TestConfig) -> AbstractAsyncContextManager:
+async def test_native_async_client_fixture(test_config: TestConfig) -> AsyncIterator[AsyncBackendClient]:
     """Function-scoped async client fixture"""
     async with await get_async_client(
         host=test_config.host,
-        port=test_config.port,
+        **test_config.client_options(test_config.interface),
         username=test_config.username,
         password=test_config.password,
         database=test_config.test_database,

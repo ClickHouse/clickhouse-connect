@@ -7,9 +7,11 @@ import pytest
 
 from clickhouse_connect import create_client, datatypes
 from clickhouse_connect.datatypes.format import set_default_formats
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.binding import quote_identifier
 from clickhouse_connect.driver.client import Client
-from clickhouse_connect.driver.exceptions import DatabaseError, InternalError, ProgrammingError, StreamFailureError
+from clickhouse_connect.driver.exceptions import DatabaseError, InternalError, NotSupportedError, ProgrammingError, StreamFailureError
 from clickhouse_connect.driver.summary import QuerySummary
 from tests.integration_tests.conftest import TestConfig
 
@@ -65,6 +67,7 @@ def test_command(param_client, call):
         ("send_progress_in_http_headers", 0, 1),
     ],
 )
+@pytest.mark.http_only("HTTP request settings")
 def test_http_progress_settings_precedence(client_factory, call, setting, client_value, query_value):
     client = client_factory(settings={setting: client_value})
     sql = f"SELECT toUInt64(getSetting('{setting}'))"
@@ -101,7 +104,7 @@ def test_query_error_exposes_structured_code(param_client, call):
     with pytest.raises(DatabaseError) as excinfo:
         call(param_client.query, "SELECT * FROM does_not_exist_tbl_xyz")
     assert excinfo.value.code == 60
-    assert excinfo.value.name == "UNKNOWN_TABLE"
+    assert excinfo.value.name == (None if isinstance(param_client, (TcpClient, TcpAsyncClient)) else "UNKNOWN_TABLE")
 
 
 @pytest.mark.parametrize("mode", ["scrub", False])
@@ -117,10 +120,14 @@ def test_query_error_show_clickhouse_errors_modes(param_client, call, test_confi
     error_msg = str(excinfo.value)
     assert excinfo.value.code == 60
     if mode == "scrub":
-        assert excinfo.value.name == "UNKNOWN_TABLE"
-        assert "UNKNOWN_TABLE" in error_msg
+        if isinstance(param_client, (TcpClient, TcpAsyncClient)):
+            assert excinfo.value.name is None
+            assert "Code: 60" in error_msg
+        else:
+            assert excinfo.value.name == "UNKNOWN_TABLE"
+            assert "UNKNOWN_TABLE" in error_msg
         assert "version" not in error_msg.lower()
-        assert param_client.url not in error_msg
+        assert param_client.uri not in error_msg
         assert test_config.host not in error_msg
     else:
         assert error_msg == "The ClickHouse server returned an error"
@@ -145,16 +152,25 @@ def test_stream_error_show_clickhouse_errors_modes(param_client, call, consume_s
     error_msg = str(excinfo.value)
     assert excinfo.value.code == 395
     if mode == "scrub":
-        assert excinfo.value.name == "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
-        assert "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO" in error_msg
+        if isinstance(param_client, (TcpClient, TcpAsyncClient)):
+            assert excinfo.value.name is None
+            assert "Code: 395" in error_msg
+        else:
+            assert excinfo.value.name == "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
+            assert "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO" in error_msg
         assert "version" not in error_msg.lower()
-        assert param_client.url not in error_msg
+        assert param_client.uri not in error_msg
     else:
         assert excinfo.value.name is None
         assert error_msg == "The ClickHouse server returned an error"
 
 
-def test_client_name(param_client, client_mode):
+def test_client_name(param_client, client_mode, call, test_config):
+    if test_config.interface == "tcp":
+        assert isinstance(param_client, TcpClient if client_mode == "sync" else TcpAsyncClient)
+        name = call(param_client.query, "SELECT client_name FROM system.processes WHERE query_id = currentQueryID()").first_row[0]
+        assert f"int_tests/param_{client_mode}" in name
+        return
     user_agent = param_client.headers["User-Agent"]
     assert "test" in user_agent or "param" in user_agent
     assert "py/" in user_agent
@@ -183,6 +199,7 @@ def test_client_init_unaffected_by_global_read_formats(client_factory, call):
     assert call(client.command, "SELECT 79") == 79
 
 
+@pytest.mark.http_only("HTTP headers")
 def test_client_headers(client_factory, call):
     client = client_factory(
         headers={
@@ -219,6 +236,7 @@ def test_none_database(param_client, call):
         param_client.database = old_db
 
 
+@pytest.mark.http_only("HTTP sessions and session IDs")
 def test_session_params(test_config: TestConfig, client_factory, call):
     session_id = "TEST_SESSION_ID_" + test_config.test_database
     client = client_factory(session_id=session_id)
@@ -285,15 +303,14 @@ def test_dsn_config(test_config: TestConfig):
         client.close()
 
 
-def test_no_columns_and_types_when_no_results(param_client, call):
-    """In case of no results, the column names and types are not returned when FORMAT Native is set.
-    This may cause a lot of confusion.
-
-    Read more: https://github.com/ClickHouse/clickhouse-connect/issues/257
-    """
+def test_columns_and_types_when_no_results(param_client, call):
     result = call(param_client.query, "SELECT name, database, NOW() as dt FROM system.tables WHERE FALSE")
-    assert result.column_names == ()
-    assert result.column_types == ()
+    if isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        assert result.column_names == ("name", "database", "dt")
+        assert tuple(t.name for t in result.column_types) == ("String", "String", "DateTime")
+    else:
+        assert result.column_names == ()
+        assert result.column_types == ()
     assert result.result_set == []
 
 
@@ -339,6 +356,7 @@ def test_get_columns_only(param_client, call):
         ),
     ],
 )
+@pytest.mark.http_only("HTTP metadata probe")
 def test_limit_zero_probe_classification(
     param_client,
     call,
@@ -387,6 +405,7 @@ def test_limit_zero_probe_classification(
         "EXPLAIN SYNTAX SELECT 13 LIMIT 0",
     ],
 )
+@pytest.mark.http_only("HTTP metadata probe")
 def test_limit_zero_probe_rejects_rows_without_replay(param_client, call, client_mode, monkeypatch, sql):
     backend = param_client._backend
     original_request = backend.request
@@ -461,7 +480,8 @@ def test_query_with_inline_comment(param_client, call):
 )
 def test_query_formats_with_trailing_semicolon(param_client, call, query):
     assert call(param_client.query, query).result_rows == [(13,)]
-    assert call(param_client.raw_query, query, fmt="TabSeparated") == b"13\n"
+    if not isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        assert call(param_client.raw_query, query, fmt="TabSeparated") == b"13\n"
 
 
 def test_limit_zero_with_trailing_semicolon_comment_keeps_metadata(param_client, call):
@@ -470,6 +490,7 @@ def test_limit_zero_with_trailing_semicolon_comment_keeps_metadata(param_client,
     assert result.result_rows == []
 
 
+@pytest.mark.http_only("HTTP raw queries and streams are unavailable over TCP")
 def test_raw_query_binary_format_with_trailing_semicolon(param_client, call):
     result = call(param_client.raw_query, "SELECT $value$;", parameters={"$value$": b"13"}, fmt="TabSeparated")
     assert result == b"13\n"
@@ -482,6 +503,7 @@ def test_raw_query_binary_format_with_trailing_semicolon(param_client, call):
         ("WITH ' INSERT INTO ' AS value SELECT value; -- trailing", b" INSERT INTO \n"),
     ],
 )
+@pytest.mark.http_only("HTTP raw queries and streams are unavailable over TCP")
 def test_raw_insert_literal_with_trailing_semicolon_comment(param_client, call, query, expected):
     assert call(param_client.raw_query, query, fmt="TabSeparated") == expected
 
@@ -500,7 +522,8 @@ def test_query_insert_literal_with_trailing_semicolon_comment(param_client, call
 )
 def test_query_cte_named_insert_is_not_an_insert(param_client, call, query):
     assert call(param_client.query, query).result_rows == [(13,)]
-    assert call(param_client.raw_query, query, fmt="TabSeparated") == b"13\n"
+    if not isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        assert call(param_client.raw_query, query, fmt="TabSeparated") == b"13\n"
 
 
 def test_command_query_stream_with_trailing_semicolon_comment(param_client, call, consume_stream):
@@ -521,12 +544,11 @@ def test_server_placeholder_names_do_not_change_with_routing(param_client, call,
         )
         assert call(param_client.query, "SELECT s FROM test_placeholder_name_routing").result_rows == [("value_1;",)]
 
-    result = call(
-        param_client.raw_query,
-        "WITH {INSERT:Int32} AS value SELECT value; -- trailing",
-        parameters={"INSERT": 13},
-        fmt="TabSeparated",
-    )
+    query = "WITH {INSERT:Int32} AS value SELECT value; -- trailing"
+    if isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        assert call(param_client.query, query, parameters={"INSERT": 13}).result_rows == [(13,)]
+        return
+    result = call(param_client.raw_query, query, parameters={"INSERT": 13}, fmt="TabSeparated")
     assert result == b"13\n"
 
 
@@ -534,7 +556,8 @@ def test_mixed_binary_query_with_trailing_semicolon_comment(param_client, call):
     query = "SELECT %(value)s + toUInt8($raw$); -- trailing"
     parameters = {"value": 13, "$raw$": b"79"}
     assert call(param_client.query, query, parameters=parameters).result_rows == [(92,)]
-    assert call(param_client.raw_query, query, parameters=parameters, fmt="TabSeparated") == b"92\n"
+    if not isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        assert call(param_client.raw_query, query, parameters=parameters, fmt="TabSeparated") == b"92\n"
 
 
 @pytest.mark.parametrize("statement", ["SELECT 13;", "SELECT 13; -- trailing"])
@@ -550,6 +573,8 @@ def test_parameter_generated_query_terminator(param_client, call, statement):
     assert call(param_client.query, "%(statement)s", parameters={"statement": value}).result_rows == [(13,)]
     assert value.calls == 1
 
+    if isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        return
     value = StatefulStatement()
     assert (
         call(
@@ -581,6 +606,7 @@ def test_inline_insert_data_keeps_semicolons(param_client, call, table_context):
         assert result.result_rows == [("value_1;",), ("value_2;",), ("value_3;",)]
 
 
+@pytest.mark.http_only("Raw inserts are unavailable over TCP")
 def test_raw_inline_insert_data_keeps_semicolons(param_client, call, consume_stream, table_context):
     # The fmt suffix lands in the data region and can add junk rows, matching main,
     # so assertions check membership rather than the exact row set.
@@ -653,6 +679,7 @@ def test_get_columns_only_with_comment(param_client, call, sql: str):
     assert len(result.result_set) == 0
 
 
+@pytest.mark.http_only("Raw inserts are unavailable over TCP")
 def test_insert_csv_format(param_client, call, test_table_engine: str):
     call(param_client.command, "DROP TABLE IF EXISTS test_csv")
     call(
@@ -779,16 +806,25 @@ def test_str_as_bytes(param_client, call, table_context: Callable):
 
 
 def test_embedded_binary(param_client, call):
+    tcp = isinstance(param_client, (TcpClient, TcpAsyncClient))
     binary_params = {"$xx$": b"col1,col2\n100,700"}
-    result = call(param_client.raw_query, "SELECT col2, col1 FROM format(CSVWithNames, $xx$)", parameters=binary_params)
-    assert result == b"700\t100\n"
+    query = "SELECT col2, col1 FROM format(CSVWithNames, $xx$)"
+    if tcp:
+        assert call(param_client.query, query, parameters=binary_params).result_rows == [(700, 100)]
+    else:
+        assert call(param_client.raw_query, query, parameters=binary_params) == b"700\t100\n"
 
     movies_file = f"{Path(__file__).parent}/movies.parquet"
     with open(movies_file, "rb") as f:  # read bytes
         data = f.read()
     binary_params = {"$parquet$": data}
-    result = call(param_client.query, "SELECT movie, rating FROM format(Parquet, $parquet$) ORDER BY movie", parameters=binary_params)
-    assert result.first_item["movie"] == "12 Angry Men"
+    query = "SELECT movie, rating FROM format(Parquet, $parquet$) ORDER BY movie"
+    if tcp:
+        with pytest.raises(NotSupportedError, match="SQL that is not valid UTF-8"):
+            call(param_client.query, query, parameters=binary_params)
+    else:
+        result = call(param_client.query, query, parameters=binary_params)
+        assert result.first_item["movie"] == "12 Angry Men"
 
     binary_params = {"$mult$": b"foobar"}
     result = call(param_client.query, "SELECT $mult$ as m1, $mult$ as m2 WHERE m1 = 'foobar'", parameters=binary_params)
@@ -824,6 +860,7 @@ def test_column_rename_with_bad_option(client_factory):
         client_factory(rename_response_column="not_an_option")
 
 
+@pytest.mark.http_only("The role setting is unavailable over TCP")
 def test_role_setting_works(param_client: Client, test_config: TestConfig, client_factory: Callable, call):
     if test_config.cloud:
         pytest.skip("Skipping role test in cloud mode - cannot create custom users")
@@ -898,7 +935,8 @@ def test_changeable_in_readonly_custom_setting(
 
         # The readonly user cannot set the writable session defaults the factory normally applies,
         # so opt out of them.
-        client = client_factory(username=user, password=password, apply_test_settings=False)
+        # The user can connect to its default database without a SHOW DATABASES grant.
+        client = client_factory(username=user, password=password, database="default", apply_test_settings=False)
 
         # Inline SETTINGS clause already works; the settings= path must match.
         inline = call(client.query, f"SELECT getSetting('{setting}') AS v SETTINGS {setting}='tenant_1'")
@@ -937,6 +975,7 @@ def test_query_id_manual_override(param_client: Client, call):
     assert result.query_id == manual_query_id
 
 
+@pytest.mark.http_only("TCP ignores autogenerate_query_id")
 def test_query_id_disabled(client_factory, call):
     """Test that autogenerate_query_id=False works correctly"""
     client_no_autogen = client_factory(autogenerate_query_id=False)
@@ -981,6 +1020,7 @@ def test_query_id_in_query_logs(param_client: Client, test_config: TestConfig, c
     check_in_logs(test_query_id_auto)
 
 
+@pytest.mark.http_only("Enabled TCP compression is covered by test_tcp")
 def test_compression_enabled(client_factory, call, table_context):
     """Test that compression works when enabled."""
     client = client_factory(compress=True)
@@ -996,6 +1036,7 @@ def test_compression_enabled(client_factory, call, table_context):
         assert result.result_rows[0][0] == 100
 
 
+@pytest.mark.http_only("Disabled TCP compression is covered by test_tcp")
 def test_compression_disabled(client_factory, call, table_context):
     """Test that compression can be explicitly disabled."""
     client = client_factory(compress=False)
@@ -1011,6 +1052,7 @@ def test_compression_disabled(client_factory, call, table_context):
         assert result.result_rows[0][0] == 100
 
 
+@pytest.mark.http_only("TCP does not support gzip compression")
 def test_compression_gzip(client_factory, call, table_context):
     """Test that gzip compression works."""
     client = client_factory(compress="gzip")
@@ -1026,6 +1068,7 @@ def test_compression_gzip(client_factory, call, table_context):
         assert result.result_rows[0][0] == 50
 
 
+@pytest.mark.http_only("TCP ZSTD compression is covered by test_tcp")
 def test_compression_zstd(client_factory, call, table_context):
     """Test that zstd compression works."""
     client = client_factory(compress="zstd")

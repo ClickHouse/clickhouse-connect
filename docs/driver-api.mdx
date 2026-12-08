@@ -37,7 +37,7 @@ Use `clickhouse_connect.get_client` for a synchronous client or await `clickhous
 | `query_limit` | int | `0` | Default row limit appended to eligible queries. Zero means unlimited. Stream large results instead of materializing them all in memory. |
 | `query_retries` | int | `2` | Retry budget for eligible reads through query methods. See [HTTP retries](#http-retries) for connection-close retries, commands, and inserts, and [Native TCP interface](#tcp-sessions-and-reconnects) for TCP. |
 | `connect_timeout` | int for sync, float for async | `10` | Timeout in seconds for establishing a new connection. Waiting for a free connection pool slot is excluded. The async client accepts fractional seconds. |
-| `send_receive_timeout` | int for sync, float for async | `300` | Socket read timeout in seconds. For TCP, it also limits how long a socket write can stall. The async client accepts fractional seconds. |
+| `send_receive_timeout` | int for sync, float for async | `300` | Socket read timeout in seconds. For TCP, it also limits how long a socket write can stall. Progress packets every `interactive_delay` keep a running query from timing out on TCP. The async client accepts fractional seconds. |
 | `client_name` | str or None | `None` | Prefix added to the HTTP User-Agent for identification in `system.query_log`. |
 | `session_id` | str or None | Generated for sync HTTP | Explicit ClickHouse session ID for HTTP. Synchronous HTTP clients generate one by default. |
 | `autogenerate_session_id` | bool or None | Global setting for sync HTTP, `False` for async HTTP | Override automatic HTTP session ID generation. Disable it on a client shared by concurrent operations unless session state is required. |
@@ -404,9 +404,9 @@ Multiple clients are appropriate for:
 
 Use `client.ping(timeout=1.5)` to check whether the server is reachable. It returns `True` when the check succeeds and `False` for network failures. Use `await client.ping(timeout=1.5)` with an async client.
 
-`timeout` accepts a positive number of seconds. Omitting it or passing `None` uses 3 seconds, independently of `connect_timeout` and `send_receive_timeout`. The synchronous HTTP client applies it separately to connection and read operations. The async HTTP client uses it as the total request timeout. Both HTTP clients raise `ProgrammingError` for zero or negative values. The chDB client ignores `timeout`.
+`timeout` accepts a positive number of seconds. Omitting it or passing `None` uses 3 seconds, independently of `connect_timeout` and `send_receive_timeout`. The synchronous HTTP client applies it separately to connection and read operations. The async HTTP client uses it as the total request timeout. The HTTP and TCP clients raise `ProgrammingError` for a timeout that is not positive. The chDB client ignores `timeout`.
 
-For TCP, `timeout` does not limit how long `ping` waits for an active operation. For zero or negative values, async TCP raises `ProgrammingError` and sync TCP returns `False`.
+For TCP, the timeout starts after the active operation finishes.
 
 ## Common method arguments {#common-method-arguments}
 

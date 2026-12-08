@@ -226,6 +226,49 @@ jobs:
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
         run: docker compose -f docker-compose.yml down --volumes --remove-orphans
 
+  tcp-integration-tests:
+    runs-on: ubuntu-26.04
+    name: Local TCP integration tests
+    needs: [bare-import-test, clickhouse-versions]
+    env:
+      CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
+      COMPOSE_PROJECT_NAME: clickhouse-connect-tcp-ci
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Start ClickHouse in Docker
+        run: docker compose -f docker-compose.yml up -d --wait clickhouse clickhouse_tls
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Install test dependencies
+        run: |
+          pip install -r tests/test_requirements.txt maturin
+          pip install -e . --no-deps
+      - name: Build Cython extensions
+        run: python setup.py build_ext --inplace
+      - name: Build and install the clickhouse-connect-core wheel
+        run: |
+          maturin build --release --locked -m rust/ch-core-py/Cargo.toml -o core-wheelhouse
+          pip install core-wheelhouse/*.whl
+      - name: Extension smoke check
+        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1"
+      - name: Add ClickHouse TLS instance to /etc/hosts
+        run: echo "127.0.0.1 server1.clickhouse.test" | sudo tee -a /etc/hosts
+      - name: Run integration tests
+        env:
+          CLICKHOUSE_CONNECT_TEST_INTERFACE: tcp
+          CLICKHOUSE_CONNECT_TEST_TLS: '1'
+        run: pytest -n 4 tests/integration_tests
+      - name: Stop ClickHouse
+        if: ${{ always() && hashFiles('docker-compose.yml') != '' }}
+        run: docker compose -f docker-compose.yml down --volumes --remove-orphans
+
   pandas-3x-compat-test:
     runs-on: ubuntu-26.04
     needs: [bare-import-test, clickhouse-versions]
