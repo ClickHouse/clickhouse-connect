@@ -66,6 +66,16 @@ async def _close_async(source: _CloseableSource) -> None:
         await close_result
 
 
+def _close_collected(source: _CloseableSource) -> None:
+    """Close a source from a finalizer, on the source's event loop when it has a running one."""
+    loop = getattr(source, "_loop", None)
+    if loop is None or not loop.is_running():
+        source.close()
+        return
+    # GC can run the finalizer while this thread holds the source's queue lock.
+    loop.call_soon_threadsafe(source.close)
+
+
 def array_type(size: int, signed: bool):
     """
     Determines the Python array.array code for the requested byte size

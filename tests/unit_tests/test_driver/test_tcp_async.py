@@ -160,6 +160,55 @@ async def test_reader_stream_end(setup, failure):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name,minor,retired",
+    [("limit", 6, True), ("limit", 7, False), ("value", 6, False)],
+    ids=["setting-26.6", "setting-26.7", "non-setting-26.6"],
+)
+async def test_packet_read_error_connection_reuse(setup, monkeypatch, name, minor, retired):
+    case = setup()
+    case.backend._builtin_settings = frozenset({"limit"})
+    case.connection.engine.server_hello = {"version_major": 26, "version_minor": minor}
+    ensure = case.backend._ensure_connection
+    replacement = None
+    redialed = asyncio.Event()
+
+    async def connect(exchange):
+        nonlocal replacement
+        if case.backend._connection is None:
+            replacement = setup(backend=case.backend)
+            redialed.set()
+        return await ensure(exchange)
+
+    monkeypatch.setattr(case.backend, "_ensure_connection", connect)
+    try:
+        sql = f"SELECT {{{name}:UInt32}}"
+        context = QueryContext(sql, parameters={name: 13})
+        query = asyncio.create_task(case.backend.execute_query(context, QueryRuntime(), sql))
+        await case.feed([("Exception", (467, "DB::Exception", "Cannot parse query parameter"))])
+        with pytest.raises(DatabaseError, match="Cannot parse query parameter") as error:
+            await asyncio.wait_for(query, 2)
+        assert type(error.value) is DatabaseError
+        assert error.value.code == 467
+
+        if retired:
+            assert case.backend._connection is None
+            assert case.writer.aborted
+        else:
+            assert case.backend._connection is case.connection
+        followup = asyncio.create_task(case.query())
+        if retired:
+            await asyncio.wait_for(redialed.wait(), 2)
+            target = replacement
+        else:
+            target = case
+        await target.feed([("EndOfStream", None)])
+        assert (await asyncio.wait_for(followup, 2)).columns == []
+    finally:
+        await case.backend.close()
+
+
+@pytest.mark.asyncio
 async def test_idle_bytes_retire_connection(setup):
     case = setup()
     try:

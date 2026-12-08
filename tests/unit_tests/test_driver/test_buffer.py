@@ -1,10 +1,14 @@
+import asyncio
+import gc
 import os
 import subprocess
 import sys
+import threading
 
 import pytest
 from clickhouse_connect.driverc.buffer import ResponseBuffer as CResponseBuffer
 
+from clickhouse_connect.driver.asyncqueue import AsyncSyncQueue
 from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
@@ -38,6 +42,79 @@ def test_gen_and_exception_tag_exposed():
         buff = cls(Source())
         assert next(buff.gen) == b"chunk_1"
         assert buff.exception_tag == "TAG13"
+
+
+def test_compiled_buffer_closes_source_during_cyclic_collection():
+    closed = []
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+            self.ready = True
+
+        def close(self):
+            closed.append(self.ready)
+
+    source = Source()
+    source.buffer = CResponseBuffer(source)
+    del source
+    gc.collect()
+
+    assert closed == [True]
+
+
+def test_compiled_buffer_finalized_under_queue_lock_does_not_deadlock():
+    queue: AsyncSyncQueue[bytes] = AsyncSyncQueue(maxsize=1)
+    outcome = []
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+            self._loop = asyncio.get_running_loop()
+
+        def close(self):
+            queue.shutdown()
+
+    async def put_while_collecting():
+        loop = asyncio.get_running_loop()
+        create_future = loop.create_future
+        held = [CResponseBuffer(Source())]
+
+        def collect_then_create():
+            held.clear()
+            return create_future()
+
+        loop.create_future = collect_then_create  # type: ignore[method-assign]
+        queue.sync_q.put(b"full")
+        try:
+            await queue.async_q.put(b"blocked")
+        except RuntimeError as ex:
+            outcome.append(str(ex))
+
+    worker = threading.Thread(target=asyncio.run, args=(put_while_collecting(),), daemon=True)
+    worker.start()
+    worker.join(5)
+
+    assert not worker.is_alive(), "GC close deadlocked on the queue lock"
+    assert outcome == ["Queue is shutdown"]
+
+
+def test_compiled_buffer_closes_sync_source_inline_on_loop_thread():
+    closed = []
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+
+        def close(self):
+            closed.append(True)
+
+    async def drop():
+        buffer = CResponseBuffer(Source())
+        del buffer
+        return list(closed)
+
+    assert asyncio.run(drop()) == [True]
 
 
 def test_read_ints():
