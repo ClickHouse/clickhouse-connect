@@ -179,6 +179,10 @@ def _join_chunks(chunks: list[Any], dtype: Any) -> Any:
     return chunks[0] if len(chunks) == 1 else options.np.concatenate(chunks)
 
 
+def _all_null_columns(columns: Sequence[Any]) -> bool:
+    return bool(columns) and all(column.null_count == column.length for column in columns)
+
+
 def _make_numeric_buffer_convert(
     ch_type: ClickHouseType, nullable_alias: bool = False, *, all_null_as_none: bool = False
 ) -> BlockConverter:
@@ -189,7 +193,7 @@ def _make_numeric_buffer_convert(
         columns = col_batch.column_buffers(index)
         if columns is None:
             raise NotImplementedError(f"Unsupported column buffers for {ch_type.name}")
-        if all_null_as_none and all(column.null_count == column.length for column in columns):
+        if all_null_as_none and _all_null_columns(columns):
             return [None] * col_batch.num_rows
         chunks = []
         for column in columns:
@@ -232,14 +236,7 @@ def _make_numeric_dictionary_convert(ch_type: ClickHouseType, context: QueryCont
         columns = col_batch.column_buffers(index)
         if columns is None:
             raise NotImplementedError(f"Unsupported column buffers for {ch_type.name}")
-        if (
-            fast_valid
-            and context is not None
-            and context.use_none
-            and not context.use_extended_dtypes
-            and columns
-            and all(column.null_count == column.length for column in columns)
-        ):
+        if fast_valid and context is not None and context.use_none and not context.use_extended_dtypes and _all_null_columns(columns):
             return options.np.full(col_batch.num_rows, None, dtype=object)
         nullable_column = nullable and (not fast_valid or not columns or any(column.null_count for column in columns))
         fast_mixed = (
@@ -795,7 +792,7 @@ def _nullable_float_buffer_convert(_arrow_table: Any, col_batch: Any, index: int
     columns = col_batch.column_buffers(index)
     if columns is None:
         raise NotImplementedError("Unsupported column buffers for nullable float")
-    if all_null_as_none and columns and all(column.null_count == column.length for column in columns):
+    if all_null_as_none and _all_null_columns(columns):
         return [None] * col_batch.num_rows
     chunks = []
     for column in columns:
@@ -838,6 +835,7 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     while isinstance(current, SimpleAggregateFunction) and not current.low_card:
         nullable_alias = nullable_alias or current.nullable
         current = current.element_type
+    all_null_as_none = context.as_pandas and nullable_alias
     # SimpleAggregateFunction is a name-decoration alias: convert as the element type, matching both the
     # rust core's physical_delegate expansion and the Python codec's delegated read.
     if isinstance(ch_type, SimpleAggregateFunction) and not ch_type.low_card:
@@ -845,7 +843,7 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     if isinstance(ch_type, SimpleAggregateFunction) and ch_type.nullable and context.as_pandas:
         physical_type = _numeric_buffer_type(ch_type)
         if physical_type is not None and _np_kind(physical_type) in ("i", "u"):
-            return _Converter(False, _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=True))
+            return _Converter(False, _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=all_null_as_none))
     _validate_time64_units(ch_type)
     temporal_buffer_type = _temporal_buffer_type(ch_type)
     if temporal_buffer_type is not None:
@@ -879,9 +877,7 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     if isinstance(ch_type, Interval) and not ch_type.low_card:
         if not ch_type.nullable:
             # Nullable(SimpleAggregateFunction(anyLast, Interval)) unwraps to a plain Interval whose column carries nulls.
-            return _Converter(
-                False, _make_numeric_buffer_convert(ch_type, nullable_alias=True, all_null_as_none=context.as_pandas and nullable_alias)
-            )
+            return _Converter(False, _make_numeric_buffer_convert(ch_type, nullable_alias=True, all_null_as_none=all_null_as_none))
         if context.as_pandas and context.use_extended_dtypes:
             return _Converter(False, _make_nullable_int_convert(options.pd.Int64Dtype()))
     array_time = _array_time_leaf(ch_type)
@@ -912,13 +908,15 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
             if isinstance(physical_type, BFloat16):
                 return _Converter(False, _make_bfloat16_alias_convert())
             if isinstance(physical_type, Interval) and physical_type.base_type in _INTERVAL_ARROW_UNITS:
-                if context.as_pandas and nullable_alias:
-                    return _Converter(False, _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=True))
+                if all_null_as_none:
+                    return _Converter(
+                        False, _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=all_null_as_none)
+                    )
                 return _Converter(False, _make_interval_alias_convert(_INTERVAL_ARROW_UNITS[physical_type.base_type]))
             if physical_type is not None:
                 return _Converter(
                     False,
-                    _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=context.as_pandas and nullable_alias),
+                    _make_numeric_buffer_convert(physical_type, nullable_alias=True, all_null_as_none=all_null_as_none),
                 )
             dictionary_context = (
                 context
@@ -936,11 +934,11 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
             if isinstance(physical_type, BFloat16):
                 return _Converter(False, _make_bfloat16_alias_convert(as_float=True))
             if physical_type is not None:
-                if nullable_alias:
+                if all_null_as_none:
                     return _Converter(
                         False,
                         lambda arrow_table, col_batch, index: _nullable_float_buffer_convert(
-                            arrow_table, col_batch, index, all_null_as_none=True
+                            arrow_table, col_batch, index, all_null_as_none=all_null_as_none
                         ),
                     )
                 return _Converter(False, _nullable_float_buffer_convert)

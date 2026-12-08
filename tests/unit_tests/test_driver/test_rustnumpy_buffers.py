@@ -383,24 +383,50 @@ def test_nested_nullable_integer_alias_dataframe(core, leaf, extended, chunks, d
 
 
 @pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("use_none", [False, True])
+@pytest.mark.parametrize("values", [[None, None], [13, None], [13, 79]])
 @pytest.mark.parametrize(
     "declared",
     [
         "Nullable(SimpleAggregateFunction(anyLast, Int32))",
+        "Nullable(SimpleAggregateFunction(anyLast, Int16))",
+        "Nullable(SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Int32)))",
         "Nullable(SimpleAggregateFunction(anyLast, IntervalSecond))",
+        "Nullable(SimpleAggregateFunction(anyLast, IntervalYear))",
         "Nullable(SimpleAggregateFunction(anyLast, Float64))",
         "SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, Float64)))",
         "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, Int32))))",
     ],
 )
-def test_nullable_alias_all_null_dataframe(core, declared, extended):
+def test_nullable_alias_all_null_dataframe(core, declared, extended, values, use_none):
     pd = pytest.importorskip("pandas")
+    if declared == "Nullable(SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Int32)))":
+        try:
+            _batch(core, [declared], [[13]])
+        except ValueError as ex:
+            version = tuple(int(part) for part in core.__version__.split(".")[:2])
+            if version >= (0, 3) or "mismatched column variant" not in str(ex):
+                raise
+            pytest.skip("This nested alias requires clickhouse-connect-core 0.3.0 or later")
     ch_type = get_from_name(declared)
-    converter = rustnumpy._build_converter(ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended))
-    batch = _batch(core, [declared], [[None, None]])
+    converter = rustnumpy._build_converter(
+        ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended, use_none=use_none)
+    )
+    batch = _batch(core, [declared], [values])
     block = rustnumpy._convert_block(batch, [converter])
     frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
-    pd.testing.assert_series_equal(frame["c0"], pd.Series([None, None], name="c0", dtype="object"))
+    dtype = (
+        "object"
+        if all(value is None for value in values)
+        else "float64"
+        if None in values or "Float64" in declared
+        else "int64"
+        if "Interval" in declared
+        else "int16"
+        if "Int16" in declared
+        else "int32"
+    )
+    pd.testing.assert_series_equal(frame["c0"], pd.Series(values, name="c0", dtype=dtype))
 
 
 def test_nullable_alias_all_null_block_preserves_large_integer(core):
@@ -416,14 +442,23 @@ def test_nullable_alias_all_null_block_preserves_large_integer(core):
 
 @pytest.mark.parametrize("extended", [False, True])
 @pytest.mark.parametrize("values", [[None, None], [13, None], [13, 79]])
-def test_nested_nullable_dictionary_dataframe(core, values, extended):
+@pytest.mark.parametrize(
+    "declared",
+    [
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))",
+        "LowCardinality(Nullable(SimpleAggregateFunction(anyLast, Int32)))",
+    ],
+)
+def test_nested_nullable_dictionary_dataframe(core, values, extended, declared):
     pd = pytest.importorskip("pandas")
-    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
     ch_type = get_from_name(declared)
     context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended)
     batch = _batch(core, [declared], [values])
     block = rustnumpy._convert_block(batch, [rustnumpy._build_converter(ch_type, context)])
     frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    if declared.startswith("LowCardinality("):
+        assert [None if pd.isna(value) else value for value in frame["c0"]] == values
+        return
     if extended:
         dtype = "Int32"
     elif all(value is None for value in values):
@@ -433,6 +468,24 @@ def test_nested_nullable_dictionary_dataframe(core, values, extended):
     else:
         dtype = "int32"
     pd.testing.assert_series_equal(frame["c0"], pd.Series(values, name="c0", dtype=dtype))
+
+
+def test_nested_nullable_dictionary_uses_dictionary_converter(core, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
+    original = rustnumpy._make_numeric_dictionary_convert
+    calls = []
+
+    def make_converter(ch_type, context=None):
+        calls.append(ch_type)
+        return original(ch_type, context)
+
+    monkeypatch.setattr(rustnumpy, "_make_numeric_dictionary_convert", make_converter)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
+    converter = rustnumpy._build_converter(get_from_name(declared), context)
+    assert len(calls) == 1
+    result = rustnumpy._convert_block(_batch(core, [declared], [[13, None]]), [converter])[0]
+    pd.testing.assert_extension_array_equal(result, pd.array([13, None], dtype="Int32"))
 
 
 @pytest.mark.parametrize(

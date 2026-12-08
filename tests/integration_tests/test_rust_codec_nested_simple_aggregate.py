@@ -2,38 +2,59 @@ from uuid import uuid4
 
 import pytest
 
+from clickhouse_connect.driver.exceptions import NotSupportedError
+
 pytestmark = pytest.mark.local_only
 
 
 @pytest.mark.parametrize("extended", [False, True])
-def test_nullable_alias_all_null_dataframe_parity(client_factory, call, consume_stream, extended):
+@pytest.mark.parametrize("use_none", [False, True])
+@pytest.mark.parametrize("values", ["[NULL, NULL]", "CAST([], 'Array(Nullable(Int32))')"])
+def test_nullable_alias_all_null_dataframe_parity(client_factory, call, consume_stream, extended, use_none, values):
     pd = pytest.importorskip("pandas")
     pytest.importorskip("_ch_core")
-    query = "SELECT CAST(x, 'Nullable(SimpleAggregateFunction(anyLast, Int32))') AS v FROM (SELECT arrayJoin([NULL, NULL]) AS x)"
+    query = f"SELECT CAST(x, 'Nullable(SimpleAggregateFunction(anyLast, Int32))') AS v FROM (SELECT arrayJoin({values}) AS x)"
     rust = client_factory(native_codec="rust")
     python = client_factory(native_codec="python")
+    if not use_none:
+        strict = client_factory(native_codec="rust_strict")
+        with pytest.raises(NotSupportedError, match="use_none=False"):
+            call(strict.query_df, query, use_extended_dtypes=extended, use_none=use_none)
     pd.testing.assert_frame_equal(
-        call(rust.query_df, query, use_extended_dtypes=extended),
-        call(python.query_df, query, use_extended_dtypes=extended),
+        call(rust.query_df, query, use_extended_dtypes=extended, use_none=use_none),
+        call(python.query_df, query, use_extended_dtypes=extended, use_none=use_none),
+        check_exact=True,
     )
     actual, expected = [], []
-    consume_stream(call(rust.query_df_stream, query, use_extended_dtypes=extended), actual.append)
-    consume_stream(call(python.query_df_stream, query, use_extended_dtypes=extended), expected.append)
-    assert actual and expected
-    pd.testing.assert_frame_equal(pd.concat(actual, ignore_index=True), pd.concat(expected, ignore_index=True))
+    consume_stream(call(rust.query_df_stream, query, use_extended_dtypes=extended, use_none=use_none), actual.append)
+    consume_stream(call(python.query_df_stream, query, use_extended_dtypes=extended, use_none=use_none), expected.append)
+    assert bool(actual) == bool(expected)
+    if expected:
+        pd.testing.assert_frame_equal(pd.concat(actual, ignore_index=True), pd.concat(expected, ignore_index=True), check_exact=True)
 
 
 @pytest.mark.parametrize("extended", [False, True])
 @pytest.mark.parametrize("values", ["[NULL, NULL]", "[13, NULL]", "[13, 79]"])
-def test_nested_nullable_dictionary_dataframe_parity(client_factory, call, extended, values):
+@pytest.mark.parametrize(
+    "declared",
+    [
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))",
+        "LowCardinality(Nullable(SimpleAggregateFunction(anyLast, Int32)))",
+    ],
+)
+def test_nullable_dictionary_dataframe(client_factory, call, extended, values, declared):
     pd = pytest.importorskip("pandas")
     pytest.importorskip("_ch_core")
-    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
     query = f"SELECT CAST(x, '{declared}') AS v FROM (SELECT arrayJoin({values}) AS x)"
     kwargs = {"use_extended_dtypes": extended, "settings": {"allow_suspicious_low_cardinality_types": 1}}
-    rust = client_factory(native_codec="rust")
+    rust = client_factory(native_codec="rust_strict")
+    if declared.startswith("LowCardinality("):
+        expected = {"[NULL, NULL]": [None, None], "[13, NULL]": [13, None], "[13, 79]": [13, 79]}[values]
+        frame = call(rust.query_df, query, **kwargs)
+        assert [None if pd.isna(value) else value for value in frame["v"]] == expected
+        return
     python = client_factory(native_codec="python")
-    pd.testing.assert_frame_equal(call(rust.query_df, query, **kwargs), call(python.query_df, query, **kwargs))
+    pd.testing.assert_frame_equal(call(rust.query_df, query, **kwargs), call(python.query_df, query, **kwargs), check_exact=True)
 
 
 @pytest.mark.parametrize("extended", [False, True])
@@ -49,7 +70,7 @@ def test_nested_nullable_dictionary_stream_parity(client_factory, call, consume_
     consume_stream(call(rust.query_df_stream, query, **kwargs), actual.append)
     consume_stream(call(python.query_df_stream, query, **kwargs), expected.append)
     assert actual and expected
-    pd.testing.assert_frame_equal(pd.concat(actual, ignore_index=True), pd.concat(expected, ignore_index=True))
+    pd.testing.assert_frame_equal(pd.concat(actual, ignore_index=True), pd.concat(expected, ignore_index=True), check_exact=True)
 
 
 CASES = [
