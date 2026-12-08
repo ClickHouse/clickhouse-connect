@@ -626,9 +626,13 @@ class SharedVariant(String):
 
 
 def _split_shared_path(value: str) -> tuple[str, str]:
-    """Split the "path type" argument of a JSON SHARED directive; the path may be backtick or double quoted."""
-    quote = value[0] if value[:1] in ("`", '"') else None
-    end = 1 if quote else 0
+    """Split the "path type" argument of a JSON SHARED directive.
+
+    The path may be a compound identifier whose parts are backtick or double quoted, such as `a`.`b` or `a`.b,
+    so quoting is tracked per part and only whitespace outside of a quote ends the path.
+    """
+    quote = None
+    end = 0
     while end < len(value):
         char = value[end]
         if quote:
@@ -638,8 +642,9 @@ def _split_shared_path(value: str) -> tuple[str, str]:
                 if value[end + 1 : end + 2] == quote:
                     end += 1
                 else:
-                    end += 1
-                    break
+                    quote = None
+        elif char in ("`", '"'):
+            quote = char
         elif char.isspace():
             break
         end += 1

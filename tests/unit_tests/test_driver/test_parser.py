@@ -652,6 +652,10 @@ def test_parse_columns_keeps_path_and_type_apart_after_shared():
         ("JSON(a UInt64, SHARED b String)", "JSON(`a` UInt64, SHARED `b` String)", ["a", "b"], ["UInt64", "String"]),
         ("JSON(SHARED `a.b` Array(String))", "JSON(SHARED `a.b` Array(String))", ["a.b"], ["Array(String)"]),
         ("JSON(SHARED a.b Array(String))", "JSON(SHARED `a.b` Array(String))", ["a.b"], ["Array(String)"]),
+        ("JSON(SHARED `a`.`b` Array(String))", "JSON(SHARED `a.b` Array(String))", ["a.b"], ["Array(String)"]),
+        ("JSON(SHARED `a`.b Array(String))", "JSON(SHARED `a.b` Array(String))", ["a.b"], ["Array(String)"]),
+        ("JSON(SHARED a.`b c` UInt64)", "JSON(SHARED `a.b c` UInt64)", ["a.b c"], ["UInt64"]),
+        ("JSON(SHARED `a`.`b` UInt64, SHARED c String)", "JSON(SHARED `a.b` UInt64, SHARED `c` String)", ["a.b", "c"], ["UInt64", "String"]),
         (
             "JSON(max_dynamic_paths = 100, SHARED a UInt64, SKIP `x`)",
             "JSON(max_dynamic_paths = 100, SHARED `a` UInt64, SKIP `x`)",
