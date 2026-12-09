@@ -18,6 +18,7 @@ from clickhouse_connect.cc_sqlalchemy._schema import canonical_schema_kwargs
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import _AddClickHouseProjectionOp, _DropClickHouseProjectionOp
 from clickhouse_connect.cc_sqlalchemy.ddl.projection import ClickHouseProjection, projection_definition, table_projections
 from clickhouse_connect.cc_sqlalchemy.inspector import (
+    _CATALOG_LIMIT,
     _database_name,
     _get_clickhouse_projection_catalog,
     _ProjectionCatalogEntry,
@@ -135,7 +136,10 @@ def _function_names(context: AutogenContext) -> tuple[dict[str, str], dict[str, 
         aggregate: dict[str, str] = {}
         rows = context.connection.execute(
             with_internal_query_formats(
-                text("SELECT name, toString(is_aggregate) AS is_aggregate, alias_to FROM system.functions WHERE case_insensitive = 1")
+                text(
+                    "SELECT name, toString(is_aggregate) AS is_aggregate, alias_to FROM system.functions WHERE case_insensitive = 1"
+                    + _CATALOG_LIMIT
+                )
             )
         )
         for row in rows:

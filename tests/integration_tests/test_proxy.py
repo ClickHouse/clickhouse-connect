@@ -6,6 +6,8 @@ from urllib3 import ProxyManager
 
 from tests.integration_tests.conftest import TestConfig
 
+pytestmark = pytest.mark.http_only("HTTP proxy transport")
+
 
 def test_proxies(client_factory, call, test_config: TestConfig):
     if not test_config.proxy_address:

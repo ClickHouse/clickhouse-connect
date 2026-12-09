@@ -495,7 +495,7 @@ def test_scratch_create_failure(reflection_connection, ch_name, readonly):
             if readonly:
                 read_connection = connection.execution_options(settings={"readonly": 1})
                 read_context = _context(read_connection, {name}, **{ENTITY_SCRATCH_VIEWS_OPT: True})
-                with pytest.raises(EntityComparisonError, match="READONLY") as error:
+                with pytest.raises(EntityComparisonError, match=r"\bCode: 164\b") as error:
                     compare_metadata(read_context, _metadata(ClickHouseView(name, "SELECT 79 AS n")))
                 assert (error.value.kind, error.value.name) == ("view", name)
             else:

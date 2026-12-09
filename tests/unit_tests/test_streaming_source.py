@@ -883,14 +883,22 @@ class MockTransform:
 class FailingTransform:
     """Mock NativeTransform that raises error."""
 
-    @staticmethod
-    def build_insert(context, error_handler=None):
+    def __init__(self, error=None):
+        self.error = error if error is not None else ValueError("Serialization error")
+
+    def build_insert(self, context, error_handler=None):
         yield b"chunk1"
-        raise ValueError("Serialization error")
+        raise self.error
 
 
 class MockContext:
     """Mock InsertContext."""
+
+    insert_exception = None
+
+
+class ProducerAbort(BaseException):
+    pass
 
 
 class BackpressuredTransform:
@@ -951,6 +959,36 @@ async def test_streaming_insert_error_propagation():
     assert getattr(context, "insert_exception", None) is None
 
 
+@pytest.mark.asyncio
+async def test_streaming_insert_wraps_producer_base_exception(caplog):
+    error = ProducerAbort()
+    context = MockContext()
+    source = StreamingInsertSource(FailingTransform(error), context, asyncio.get_running_loop())
+    caplog.set_level(logging.DEBUG, logger="clickhouse_connect.driver.streaming")
+    source.start_producer()
+    blocks = []
+
+    async def consume():
+        with pytest.raises(RuntimeError, match="Insert data raised BaseException") as caught:
+            async for block in source.async_generator():
+                blocks.append(block)
+        assert caught.value.__cause__ is error
+
+    future = source._producer_future
+    await asyncio.wait_for(asyncio.wait([future]), timeout=5)
+    try:
+        await asyncio.wait_for(consume(), timeout=5)
+        assert future.result() is None
+    finally:
+        future.exception()
+        await source.close()
+
+    assert blocks == [b"chunk1"]
+    assert source.insert_exception is error
+    assert context.insert_exception is None
+    assert not any("Insert producer error" in message or "Insert consumer error" in message for message in caplog.messages)
+
+
 def test_sync_streaming_insert_error_propagation():
     """Test that insert producer errors are propagated to sync consumer."""
     transform = FailingTransform()
@@ -967,6 +1005,41 @@ def test_sync_streaming_insert_error_propagation():
     assert isinstance(context.insert_exception, ValueError)
 
     assert chunks == [b"chunk1"]
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, ProducerAbort])
+def test_sync_streaming_insert_producer_propagates_base_exception(error_type, caplog):
+    error = error_type()
+    context = MockContext()
+    source = _SyncStreamingInsertSource(FailingTransform(error), context)
+    caplog.set_level(logging.DEBUG, logger="clickhouse_connect.driver.streaming")
+    blocks = []
+    errors = []
+
+    def consume():
+        try:
+            blocks.extend(source.gen)
+        except BaseException as ex:
+            errors.append(ex)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    source.start_producer()
+    consumer.start()
+    try:
+        consumer.join(timeout=5)
+        assert not consumer.is_alive(), "Insert consumer did not receive the producer error"
+        assert blocks == [b"chunk1"]
+        assert errors == [error]
+        assert context.insert_exception is None
+        producer = source._thread
+        assert producer is not None
+        producer.join(timeout=5)
+        assert not producer.is_alive()
+        assert not any("Insert producer error" in message for message in caplog.messages)
+    finally:
+        if consumer.is_alive():
+            source.queue.put_nowait(EOF_SENTINEL)
+            consumer.join(timeout=5)
 
 
 class RefusingTransform:

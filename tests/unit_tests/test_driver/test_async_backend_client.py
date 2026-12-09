@@ -37,6 +37,7 @@ async def test_async_backend_client_executes_through_backend():
     async with client:
         assert await client.command("SELECT 79", data="") == 79
         assert backend.execute_command.await_args.args[4].retryable is True
+        assert backend.execute_command.await_args.args[4].retries == client.query_retries > 0
         await client.command("INSERT INTO t VALUES (79)")
         assert backend.execute_command.await_args.args[4].retryable is False
         assert (await client.query("SELECT 13 AS n")).result_rows == [(13,)]

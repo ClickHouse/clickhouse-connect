@@ -378,9 +378,13 @@ The engine checks these two strings when queuing a request. A value
 longer than 64 KiB in UTF-8 raises `ValueError`. Create a new connection
 to correct a value that exceeds this limit.
 
-`query` and `insert` queue a request. After `InsertSchema`, send Native
-blocks with `insert_data` and the terminator with `finish_insert`. `ping`
-queues a ping. Each command makes its bytes available through `take_output`.
+`query` and `insert` queue a request. Use `insert_data` to send Native blocks
+while waiting for `InsertSchema` or while uploading. Use `finish_insert` to
+send the terminator. The engine also accepts `finish_insert` in
+`AwaitingInsertSchema` after it queues at least one block with `insert_data`.
+An `EndOfStream` received before `InsertSchema` after early data puts the
+engine in `Failed(InsertEndedBeforeSchema)`. `ping` queues a ping. Each
+command makes its bytes available through `take_output`.
 `settings` accepts `(name, value)` pairs or `(name, value, kind)` triples
 in wire order. All items are strings. The kinds are `"important"`,
 `"optional"`, and `"custom"`. Pairs use `"important"`. Pass custom values

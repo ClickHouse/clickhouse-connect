@@ -23,7 +23,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
     _render_setting_value,
     _render_summing_columns,
 )
-from clickhouse_connect.cc_sqlalchemy.inspector import with_internal_query_formats
+from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, with_internal_query_formats
 from clickhouse_connect.cc_sqlalchemy.sql import full_table
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import split_top_level, walk_sql
@@ -207,7 +207,7 @@ def _server_settings(connection: Any, names: Sequence[str]) -> dict[str, tuple[s
     """Return MergeTree setting defaults and types."""
     if connection is None or not names:
         return {}
-    statement = text("SELECT name, value, type FROM system.merge_tree_settings WHERE name IN :names").bindparams(
+    statement = text("SELECT name, value, type FROM system.merge_tree_settings WHERE name IN :names" + _CATALOG_LIMIT).bindparams(
         bindparam("names", expanding=True)
     )
     try:

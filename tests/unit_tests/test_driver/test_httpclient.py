@@ -22,6 +22,7 @@ from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.httpclient import HttpClient, ex_header
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.summary import QuerySummary
+from tests.helpers import InsertAbort
 
 
 # Helper function to create mock response
@@ -114,6 +115,17 @@ class TestHttpClientHeaders:
         assert request_headers["User-Agent"] == client.headers["User-Agent"]
         assert request_headers["Host"] == "clickhouse.example.com"
         assert pool_mgr.request.call_args.kwargs["assert_same_host"] is False
+
+    @pytest.mark.parametrize("timeout", [0, -0.5, float("nan")])
+    def test_ping_rejects_nonpositive_timeout(self, timeout):
+        pool_mgr = Mock()
+        with patch.object(Client, "_init_common_settings", autospec=True):
+            client = create_client(interface="http", pool_mgr=pool_mgr)
+
+        with pytest.raises(ProgrammingError, match="timeout must be greater than zero"):
+            client.ping(timeout)
+
+        pool_mgr.request.assert_not_called()
 
     def test_dsn_headers_query_param_must_be_dict(self):
         with pytest.raises(ProgrammingError, match="headers must be a dictionary"):
@@ -358,6 +370,7 @@ class TestHttpClientInsert:
                 self.index = TrackingSource.instances
                 self.context = context
                 self.gen = iter([b"rust"])
+                self.abort = None
                 init_events.append((self.index, context.current_row, context.current_block))
 
             def start_producer(self):
@@ -387,6 +400,49 @@ class TestHttpClientInsert:
         assert close_events[0] == (1, None, 13, 1)
         assert close_events[-1] == (2, None, 13, 1)
         assert context.data is None
+
+    def test_retry_does_not_discard_queued_producer_abort(self):
+        context = _MockInsertContext({})
+        error = InsertAbort()
+        raised = threading.Event()
+        builds = []
+
+        class AbortOnceTransform:
+            threaded_insert = True
+
+            @staticmethod
+            def build_insert(context, error_handler=None):
+                builds.append(1)
+                first = len(builds) == 1
+
+                def gen():
+                    yield b"first"
+                    if first:
+                        raised.set()
+                        raise error
+                    yield b"second"
+
+                return gen()
+
+        class RemoteCloseBackend:
+            def execute_data_insert(self, context, runtime, body, retry_body):
+                assert next(body) == b"first"
+                assert raised.wait(5)
+                assert list(retry_body()) == [b"first", b"second"]
+                return {}
+
+        client = object.__new__(HttpClient)
+        client.database = None
+        client.write_compression = None
+        client._transform = AbortOnceTransform()
+        client._validate_settings = Mock(return_value={})
+        client._backend = RemoteCloseBackend()
+
+        with pytest.raises(InsertAbort) as exc:
+            client.data_insert(context)
+        assert exc.value is error
+        assert builds == [1]
+        assert context.insert_exception is None
 
 
 class TestAsyncClientInsert:

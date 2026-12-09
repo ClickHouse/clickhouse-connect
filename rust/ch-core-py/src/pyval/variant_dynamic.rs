@@ -1,3 +1,4 @@
+use super::ctx::{prepare_column_ctx_with_policy, SharedJson};
 use super::*;
 
 /// Materialize a Variant column child by child: route each logical row to its
@@ -152,11 +153,12 @@ where
         match child {
             DynamicChild::Typed { ch_type, values } => {
                 // The plain path finalizes temporal leaves before erasing the child type.
-                let child_ctx = prepare_column_ctx_with_materializer(
+                let child_ctx = prepare_column_ctx_with_policy(
                     py,
                     ch_type,
                     false,
                     ctx.materializer.as_ref(),
+                    ctx.shared_json,
                 )?;
                 let mut scatter = |child_row: usize, item: *mut ffi::PyObject| {
                     sink(positions[child_row], item);
@@ -191,8 +193,12 @@ where
                 // per fill.
                 let mut ctx_cache: SharedCtxCache<'py> = Vec::new();
                 for (child_row, &position) in positions.iter().enumerate() {
-                    let item =
-                        shared_cell_owned_ptr(py, values.value(child_row), Some(&mut ctx_cache))?;
+                    let item = shared_cell_owned_ptr(
+                        py,
+                        values.value(child_row),
+                        ctx.shared_json,
+                        Some(&mut ctx_cache),
+                    )?;
                     sink(position, item);
                 }
             }
@@ -206,6 +212,7 @@ where
 pub(super) unsafe fn dynamic_value_owned_ptr<'py>(
     py: Python<'py>,
     col: &DynamicColumn,
+    ctx: &ColumnCtx<'py>,
     index: usize,
     mut cache: Option<&mut ChainCache<'py>>,
 ) -> PyResult<*mut ffi::PyObject> {
@@ -234,13 +241,20 @@ pub(super) unsafe fn dynamic_value_owned_ptr<'py>(
             if let Some(ChainCache::Dynamic { contexts, .. }) = cache.as_deref_mut() {
                 if let Some(entry) = contexts.get_mut(child_index) {
                     if entry.is_none() {
-                        *entry = Some(prepare_column_ctx(py, ch_type, false)?);
+                        *entry = Some(prepare_column_ctx_with_policy(
+                            py,
+                            ch_type,
+                            false,
+                            None,
+                            ctx.shared_json,
+                        )?);
                     }
                     let child_ctx = entry.as_ref().expect("entry filled above");
                     return column_value_to_owned_ptr(py, values, child_ctx, offset, None);
                 }
             }
-            let child_ctx = prepare_column_ctx(py, ch_type, false)?;
+            let child_ctx =
+                prepare_column_ctx_with_policy(py, ch_type, false, None, ctx.shared_json)?;
             column_value_to_owned_ptr(py, values, &child_ctx, offset, None)
         }
         DynamicChild::Shared(values) => {
@@ -248,18 +262,18 @@ pub(super) unsafe fn dynamic_value_owned_ptr<'py>(
                 Some(ChainCache::Dynamic { shared, .. }) => Some(shared),
                 _ => None,
             };
-            shared_cell_owned_ptr(py, values.value(offset), shared_cache)
+            shared_cell_owned_ptr(py, values.value(offset), ctx.shared_json, shared_cache)
         }
     }
 }
 
-/// Materialize one SharedVariant cell (binary type descriptor + one
+/// Materialize one shared cell (binary type descriptor + one
 /// `serializeBinary` value) as a typed Python object: decode the value to a
 /// one-row Column and route it through the same conversion machinery as a
-/// typed column. AggregateFunction cells (opaque state payloads), cells with
-/// JSON at any depth, and cells whose descriptor does not parse or whose value
-/// encoding is unsupported stay raw Python bytes. A cell whose descriptor
-/// parsed but whose payload fails to decode is a ValueError.
+/// typed column. AggregateFunction cells and unsupported descriptors or
+/// encodings stay raw bytes. Decode descriptors with JSON at any depth only
+/// inside Dynamic values. These cells also stay raw bytes on decode or
+/// materialization errors. Use one policy per cache.
 ///
 /// # Safety
 ///
@@ -268,6 +282,7 @@ pub(super) unsafe fn dynamic_value_owned_ptr<'py>(
 pub(super) unsafe fn shared_cell_owned_ptr<'py>(
     py: Python<'py>,
     cell: &[u8],
+    shared_json: SharedJson,
     mut ctx_cache: Option<&mut SharedCtxCache<'py>>,
 ) -> PyResult<*mut ffi::PyObject> {
     // Cells are varint-length framed, so the raw bytes are always
@@ -277,14 +292,21 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
         // Binary type descriptors are a prefix code (the parser consumes
         // exactly the descriptor from the front), so a cached descriptor
         // prefix identifies the type and the cursor advance without a parse.
-        if let Some((key, ch_type, ctx)) = cache.iter().find(|(key, ..)| cell.starts_with(key)) {
-            return shared_payload_owned_ptr(py, ch_type, ctx, cell, key.len());
+        if let Some(entry) = cache
+            .iter()
+            .find(|entry| cell.starts_with(&entry.descriptor))
+        {
+            return shared_payload_owned_ptr(py, entry, cell);
         }
     }
     let Ok((ch_type, consumed)) = read_binary_type_prefix(cell) else {
         return bytes_owned_ptr(py, cell);
     };
-    if matches!(ch_type, ChType::AggregateFunction { .. }) || contains_json(&ch_type) {
+    if matches!(ch_type, ChType::AggregateFunction { .. }) {
+        return bytes_owned_ptr(py, cell);
+    }
+    let fallback_on_error = contains_json(&ch_type);
+    if fallback_on_error && shared_json != SharedJson::Dynamic {
         return bytes_owned_ptr(py, cell);
     }
     let payload = &cell[consumed..];
@@ -292,7 +314,12 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
         // Scalar contexts need no Python machinery; cache for later cells.
         if let Some(cache) = ctx_cache {
             let ctx = prepare_column_ctx(py, &ch_type, false)?;
-            cache.push((cell[..consumed].to_vec(), ch_type, ctx));
+            cache.push(SharedCtx {
+                descriptor: cell[..consumed].to_vec(),
+                ch_type,
+                ctx,
+                fallback_on_error,
+            });
         }
         return fast;
     }
@@ -302,20 +329,31 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
     let column = match decode_binary_value(&ch_type, payload) {
         Ok(column) => column,
         Err(BinaryValueError::Unsupported(_)) => return bytes_owned_ptr(py, cell),
+        Err(BinaryValueError::Invalid(_)) if fallback_on_error => return bytes_owned_ptr(py, cell),
         Err(err) => return Err(shared_cell_err(&err)),
     };
-    let ctx = prepare_column_ctx(py, &ch_type, false)?;
+    let ctx = match prepare_column_ctx_with_policy(py, &ch_type, false, None, shared_json) {
+        Ok(ctx) => ctx,
+        Err(_) if fallback_on_error => return bytes_owned_ptr(py, cell),
+        Err(err) => return Err(err),
+    };
+    let result = column_value_to_owned_ptr(py, &column, &ctx, 0, None);
     if let Some(cache) = ctx_cache {
-        cache.push((cell[..consumed].to_vec(), ch_type, ctx));
-        let (_, _, ctx) = cache.last().expect("pushed above");
-        column_value_to_owned_ptr(py, &column, ctx, 0, None)
+        cache.push(SharedCtx {
+            descriptor: cell[..consumed].to_vec(),
+            ch_type,
+            ctx,
+            fallback_on_error,
+        });
+    }
+    if fallback_on_error && result.is_err() {
+        bytes_owned_ptr(py, cell)
     } else {
-        column_value_to_owned_ptr(py, &column, &ctx, 0, None)
+        result
     }
 }
 
-/// Whether a shared-cell type has JSON at any depth. Those cells stay raw
-/// bytes, which the driver decodes with its own query context.
+/// Whether a shared-cell type has JSON at any depth.
 fn contains_json(ch_type: &ChType) -> bool {
     match ch_type {
         ChType::Json { .. } => true,
@@ -331,9 +369,8 @@ fn contains_json(ch_type: &ChType) -> bool {
     }
 }
 
-/// Materialize the single value after a cache-hit cell's `consumed`-byte
-/// descriptor. Cached descriptors already passed the AggregateFunction and
-/// JSON gates. An Unsupported payload still falls back to bytes.
+/// Materialize a cached descriptor's payload. The descriptor already passed
+/// the type gates.
 ///
 /// # Safety
 ///
@@ -341,21 +378,27 @@ fn contains_json(ch_type: &ChType) -> bool {
 /// the reference count.
 unsafe fn shared_payload_owned_ptr<'py>(
     py: Python<'py>,
-    ch_type: &ChType,
-    ctx: &ColumnCtx<'py>,
+    entry: &SharedCtx<'py>,
     cell: &[u8],
-    consumed: usize,
 ) -> PyResult<*mut ffi::PyObject> {
-    let payload = &cell[consumed..];
-    if let Some(fast) = shared_scalar_owned_ptr(py, ch_type, payload) {
+    let payload = &cell[entry.descriptor.len()..];
+    if let Some(fast) = shared_scalar_owned_ptr(py, &entry.ch_type, payload) {
         return fast;
     }
-    let column = match decode_binary_value(ch_type, payload) {
+    let column = match decode_binary_value(&entry.ch_type, payload) {
         Ok(column) => column,
         Err(BinaryValueError::Unsupported(_)) => return bytes_owned_ptr(py, cell),
+        Err(BinaryValueError::Invalid(_)) if entry.fallback_on_error => {
+            return bytes_owned_ptr(py, cell);
+        }
         Err(err) => return Err(shared_cell_err(&err)),
     };
-    column_value_to_owned_ptr(py, &column, ctx, 0, None)
+    let result = column_value_to_owned_ptr(py, &column, &entry.ctx, 0, None);
+    if entry.fallback_on_error && result.is_err() {
+        bytes_owned_ptr(py, cell)
+    } else {
+        result
+    }
 }
 
 /// Direct materialization for the hot scalar shared-cell types, skipping the

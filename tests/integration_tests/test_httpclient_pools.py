@@ -2,6 +2,8 @@ import pytest
 
 from clickhouse_connect.driver import httputil
 
+pytestmark = pytest.mark.http_only("HTTP connection pools")
+
 
 @pytest.mark.parametrize("dedicated_pool", [False, True])
 def test_dedicated_pool_option(client_factory, call, dedicated_pool):
