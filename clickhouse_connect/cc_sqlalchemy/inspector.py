@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
 _INTERNAL_QUERY_OPTION = "ch_internal_query"
 _INTERNAL_QUERY_SENTINEL = object()
+# Use the maximum UInt64 to override the client's default query limit.
+_CATALOG_LIMIT = " LIMIT 18446744073709551615"
 VIEW_ENGINE_KINDS = {"View": "view", "MaterializedView": "materialized_view", "WindowView": "window_view", "LiveView": "live_view"}
 _EXPRESSION_KEYS = ("server_default", "clickhouse_materialized", "clickhouse_alias", "clickhouse_ttl")
 # The server prints these dictionary attribute options after the type and the DEFAULT literal.
@@ -83,7 +85,7 @@ def get_engine(connection, table_name, schema=None):
 
 def get_clickhouse_function_names(connection: Connection) -> list[str]:
     """Return server-global SQL UDF names, excluding built-in and executable functions."""
-    statement = text("SELECT name FROM system.functions WHERE origin = 'SQLUserDefined' ORDER BY name")
+    statement = text("SELECT name FROM system.functions WHERE origin = 'SQLUserDefined' ORDER BY name" + _CATALOG_LIMIT)
     return [row.name for row in connection.execute(with_internal_query_formats(statement))]
 
 
@@ -112,7 +114,10 @@ def _get_clickhouse_index_catalog(connection: Connection, database: str, table_n
     """Read index definitions for tables already known to exist."""
     statement = text(
         "SELECT table, name, expr, type_full, granularity, creation FROM system.data_skipping_indices "
-        "WHERE database = :database" + (" AND table = :table_name" if table_name is not None else "") + " ORDER BY table, name"
+        "WHERE database = :database"
+        + (" AND table = :table_name" if table_name is not None else "")
+        + " ORDER BY table, name"
+        + _CATALOG_LIMIT
     ).bindparams(bindparam("database", type_=String()))
     parameters = {"database": database}
     if table_name is not None:
@@ -152,7 +157,10 @@ def _get_clickhouse_projection_catalog(
 ) -> dict[str, list[_ProjectionCatalogEntry]]:
     statement = text(
         "SELECT table, name, toString(type) AS type, query, settings FROM system.projections "
-        "WHERE database = :database" + (" AND table = :table_name" if table_name is not None else "") + " ORDER BY table, name"
+        "WHERE database = :database"
+        + (" AND table = :table_name" if table_name is not None else "")
+        + " ORDER BY table, name"
+        + _CATALOG_LIMIT
     ).bindparams(bindparam("database", type_=String()))
     parameters = {"database": database}
     if table_name is not None:
