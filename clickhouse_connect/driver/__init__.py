@@ -105,8 +105,13 @@ def _parse_connection_params(
         port = port or parsed.port
         if not database and parsed.path:
             database = unquote(parsed.path[1:].split("/")[0]) or None
+        # compress and compression name one option, so an explicit value for either outranks both DSN spellings
+        explicit_compress = any(kwargs.get(name) is not None for name in ("compress", "compression"))
         for k, v in parse_qs(parsed.query).items():
-            kwargs[k] = v[0]
+            if k in ("compress", "compression") and explicit_compress:
+                continue
+            if kwargs.get(k) is None:
+                kwargs[k] = v[0]
     use_tls = str(secure).lower() == "true" or interface == "https" or (not interface and str(port) in ("443", "8443"))
     if interface == "tcp" and (use_tls or str(port) == "9440"):
         interface = "tcps"

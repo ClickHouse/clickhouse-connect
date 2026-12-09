@@ -11,6 +11,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Explicit keyword arguments to `get_client`, `get_async_client`, `create_client` and `create_async_client` now take precedence over DSN query parameters with the same name, as documented. Before, `get_client(dsn="http://host/db?query_limit=5", query_limit=7)` used `query_limit=5`. An explicit `compress` or `compression` argument also outranks either spelling in the DSN. With an HTTP DSN, a keyword argument set to `None` still takes the DSN value.
 - Synchronous inserts with the Rust codec no longer hang when reading or encoding input data raises `KeyboardInterrupt` or another `BaseException`. The insert raises the original exception.
 - Asynchronous inserts now raise the original exception when reading or encoding input data raises `KeyboardInterrupt` or another `BaseException`. Previously the insert could report success after storing only part of the input.
 - `insert_df` now preserves missing pandas values as NULL in `SimpleAggregateFunction` columns with nullable element types. Previously it could store zeros or NaNs, or raise an error for some element types, such as integers from a float column.
