@@ -862,6 +862,7 @@ class _SyncStreamingInsertSource:
         self.transform = transform
         self.context = context
         self.queue: queue.Queue[bytes | BaseException | object] = queue.Queue(maxsize=maxsize)
+        self.abort: BaseException | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._started = False
@@ -915,6 +916,7 @@ class _SyncStreamingInsertSource:
             if not self._stop_event.is_set():
                 self._put(ex)
         except BaseException as ex:  # noqa: BLE001 - forwarded to the consumer thread verbatim
+            self.abort = ex
             self._put(ex)
 
     def _put(self, item: bytes | BaseException | object) -> bool:
