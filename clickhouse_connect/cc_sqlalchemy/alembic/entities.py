@@ -1,13 +1,13 @@
-"""Autogenerate comparison of ClickHouse views and SQL functions."""
+"""Autogenerate comparison of ClickHouse views, materialized views and SQL functions."""
 
 from __future__ import annotations
 
 import heapq
 import logging
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from itertools import islice
 from typing import Any, cast
 from uuid import uuid4
@@ -24,9 +24,15 @@ from sqlalchemy.types import TypeEngine
 
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     CreateClickHouseFunctionOp,
+    CreateClickHouseMaterializedViewOp,
     CreateClickHouseViewOp,
     DropClickHouseFunctionOp,
+    DropClickHouseMaterializedViewOp,
     DropClickHouseViewOp,
+    ModifyClickHouseMaterializedViewQueryOp,
+    ModifyClickHouseMaterializedViewRefreshOp,
+    ModifyClickHouseViewSQLSecurityOp,
+    _literal_execute_op,
     _StoredViewDefault,
     _view_identifier,
 )
@@ -36,12 +42,15 @@ from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
     _ENTITY_INFO_KEY,
     ClickHouseEntity,
     ClickHouseFunction,
+    ClickHouseMaterializedView,
     ClickHouseView,
     _entities_match,
     _entity_key,
     _EntityKey,
     _normalize_sql_security,
 )
+from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
+from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import _parse_settings_clause
 from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, _database_name, get_columns, with_internal_query_formats
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import find_top_level_clause, split_top_level
@@ -62,6 +71,7 @@ logger: logging.Logger = logging.getLogger("alembic.autogenerate.compare.clickho
 
 COMPARE_ENTITIES_OPT = "clickhousedb_compare_entities"
 DROP_UNDECLARED_VIEWS_OPT = "clickhousedb_drop_undeclared_views"
+DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT = "clickhousedb_drop_undeclared_materialized_views"
 DROP_UNDECLARED_FUNCTIONS_OPT = "clickhousedb_drop_undeclared_functions"
 ENTITY_SCRATCH_VIEWS_OPT = "clickhousedb_entity_scratch_views"
 
@@ -69,6 +79,14 @@ _SCRATCH_PREFIX = "_cc_scratch_"
 _SYSTEM_DATABASES = frozenset({"system", "information_schema", "INFORMATION_SCHEMA"})
 _AST_CALL = re.compile(r"^\s*Function (.*?)(?: \(alias |\s+\(children |$)")
 _INTERNAL_EXEC_OPTIONS = with_internal_query_formats(text("")).get_execution_options()
+_MV_HEAD_SUFFIXES = {
+    "AS": re.compile(r"\s+(?:(?:SELECT|WITH|FROM)\b|\()", re.IGNORECASE),
+    "ENGINE": re.compile(r"\s*="),
+    "DEFINER": re.compile(r"\s*="),
+    "SQL": re.compile(r"\s+SECURITY\b", re.IGNORECASE),
+    "COMMENT": re.compile(r"\s+'"),
+}
+_SQL_SECURITY_SUFFIX = re.compile(r"\s+SQL\s+SECURITY\b", re.IGNORECASE)
 
 
 class EntityComparisonError(CommandError):
@@ -101,6 +119,19 @@ class _ViewRow:
     select: str
     create_query: str
     definer: str
+    engine: str = "View"
+    comment: str = ""
+
+
+@dataclass(frozen=True)
+class _ViewHead:
+    mode: str | None
+    definer: str | None
+    columns: str | None
+    target: tuple[str | None, str] | None
+    engine: str | None
+    refresh: str | None
+    has_comment: bool
 
 
 @dataclass
@@ -120,19 +151,22 @@ def _comparison_state(context: AutogenContext) -> _ComparisonState:
     return cast(_ComparisonState, state)
 
 
-def _view_catalog(connection: Connection, state: _ComparisonState, database: str, schema: str | None) -> dict[str, _ViewRow]:
+def _view_catalog(
+    connection: Connection, state: _ComparisonState, database: str, schema: str | None, *, kind: str = "view"
+) -> dict[str, _ViewRow]:
     if database not in state.views:
         statement = text(
-            "SELECT name, as_select, create_table_query, definer FROM system.tables "
-            "WHERE database = :database AND engine = 'View' AND NOT startsWith(name, '_cc_scratch_')" + _CATALOG_LIMIT
+            "SELECT name, as_select, create_table_query, definer, engine, comment FROM system.tables "
+            "WHERE database = :database AND engine IN ('View', 'MaterializedView') AND NOT startsWith(name, '_cc_scratch_')"
+            + _CATALOG_LIMIT
         ).bindparams(bindparam("database", type_=String()))
         try:
             state.views[database] = {
-                row.name: _ViewRow(row.as_select, row.create_table_query, row.definer)
+                row.name: _ViewRow(row.as_select, row.create_table_query, row.definer, row.engine, row.comment)
                 for row in connection.execute(with_internal_query_formats(statement), {"database": database})
             }
         except SQLAlchemyError as ex:
-            raise EntityComparisonError("view", None, schema, None, None, f"cannot read view catalog: {ex}") from ex
+            raise EntityComparisonError(kind, None, schema, None, None, f"cannot read view catalog: {ex}") from ex
     return state.views[database]
 
 
@@ -158,23 +192,62 @@ def _tokens(sql: str) -> Iterator[tuple[int, int, int]]:
         index = end
 
 
-def _view_head(create_query: str) -> tuple[str | None, str | None, str | None]:
-    """Read SQL SECURITY and DEFINER from the stored CREATE VIEW header."""
+def _qualified_identifier(sql: str) -> tuple[str | None, str]:
+    parts = [sql[start:end] for _, start, end in _tokens(sql)]
+    if len(parts) == 1:
+        return None, unescape_identifier(parts[0])
+    if len(parts) == 3 and parts[1] == ".":
+        return unescape_identifier(parts[0]), unescape_identifier(parts[2])
+    raise ValueError(f"unexpected qualified identifier {sql!r}")
+
+
+def _view_head(create_query: str) -> _ViewHead:
+    """Read top-level clauses before AS SELECT."""
     tokens = iter(_tokens(create_query))
-    if [create_query[start:end].upper() for _, start, end in (next(tokens, (0, 0, 0)), next(tokens, (0, 0, 0)))] != ["CREATE", "VIEW"]:
+    prefix = [create_query[start:end].upper() for _, start, end in islice(tokens, 2)]
+    materialized = prefix == ["CREATE", "MATERIALIZED"]
+    if materialized:
+        prefix.extend(create_query[start:end].upper() for _, start, end in islice(tokens, 1))
+    if prefix not in (["CREATE", "VIEW"], ["CREATE", "MATERIALIZED", "VIEW"]):
         raise ValueError("expected a stored CREATE VIEW statement")
     next(tokens, None)  # View name or database.
     depth = 0
     mode = definer = column_sql = None
     column_start = None
     qualified_name = False
+    sections: dict[str, str] = {}
+    section = None
+    section_start = 0
+    has_comment = False
     for kind, start, end in tokens:
+        word = create_query[start:end].upper() if kind == _SQL_TOKEN_WORD else ""
+        if materialized and depth == 0 and not qualified_name:
+            suffix = _MV_HEAD_SUFFIXES.get(word)
+            if suffix is not None and not suffix.match(create_query, end):
+                word = ""
+            if (word == "ENGINE" and section == "ENGINE") or (word == "REFRESH" and section is not None):
+                word = ""
+            if word == "DEFINER":
+                _, _, name_end = next(islice(_tokens(create_query[end:]), 1, 2), (0, 0, 0))
+                if not _SQL_SECURITY_SUFFIX.match(create_query, end + name_end):
+                    word = ""
+            if word == "TO" and (section in ("ENGINE", "TO") or create_query[end:].lstrip().startswith(".")):
+                word = ""
+            if kind == _SQL_TOKEN_OPEN_PAREN and section != "ENGINE" or word in ("TO", "ENGINE", "DEFINER", "SQL", "COMMENT", "AS"):
+                if section is not None:
+                    sections[section] = create_query[section_start:start].strip()
+                section = None
+            if word in ("REFRESH", "TO", "ENGINE"):
+                section = word
+                section_start = start if word == "REFRESH" else end
+            if word == "COMMENT":
+                has_comment = True
         if qualified_name:
             qualified_name = False
         elif create_query[start:end] == "." and depth == 0:
             qualified_name = True
         elif kind == _SQL_TOKEN_OPEN_PAREN:
-            if depth == 0 and column_start is None:
+            if depth == 0 and column_start is None and section != "ENGINE":
                 column_start = end
             depth += 1
         elif kind == _SQL_TOKEN_CLOSE_PAREN:
@@ -182,10 +255,25 @@ def _view_head(create_query: str) -> tuple[str | None, str | None, str | None]:
             if depth == 0 and column_start is not None and column_sql is None:
                 column_sql = create_query[column_start:start]
         elif kind == _SQL_TOKEN_WORD and depth == 0:
-            word = create_query[start:end].upper()
             if word == "AS":
                 if next(tokens, None) is not None:
-                    return mode, definer, column_sql
+                    target_sql = sections.get("TO")
+                    engine = sections.get("ENGINE")
+                    if materialized and (target_sql is None) == (engine is None):
+                        break
+                    if engine is not None:
+                        if not engine.startswith("="):
+                            break
+                        engine = engine[1:].strip()
+                    return _ViewHead(
+                        mode,
+                        definer,
+                        column_sql,
+                        _qualified_identifier(target_sql) if target_sql is not None else None,
+                        engine,
+                        sections.get("REFRESH"),
+                        has_comment,
+                    )
                 break
             if word == "DEFINER":
                 _, equals_start, equals_end = next(tokens, (0, 0, 0))
@@ -200,6 +288,56 @@ def _view_head(create_query: str) -> tuple[str | None, str | None, str | None]:
                     break
                 mode = _normalize_sql_security(create_query[mode_start:mode_end])
     raise ValueError("cannot locate the stored CREATE VIEW header")
+
+
+def _stored_refresh(sql: str | None) -> ClickHouseRefresh | None:
+    if sql is None:
+        return None
+    schedule_sql = sql.removesuffix(" APPEND INCREMENTAL").removesuffix(" APPEND")
+    append = schedule_sql != sql
+    _, schedule, remainder = schedule_sql.split(None, 2)
+    clauses = (" OFFSET ", " RANDOMIZE FOR ", " DEPENDS ON ", " SETTINGS ")
+    values: dict[str, str] = {}
+    field = schedule.lower()
+    while True:
+        position, clause = find_top_level_clause(remainder, clauses)
+        values[field] = (remainder[:position] if clause else remainder).strip()
+        if clause is None:
+            break
+        field = clause.strip().lower()
+        remainder = remainder[position + len(clause) :]
+    depends_on: list[str | tuple[str, str]] = []
+    for name in split_top_level(values.get("depends on", "")):
+        schema, table = _qualified_identifier(name)
+        depends_on.append((schema, table) if schema is not None else table)
+    return ClickHouseRefresh(
+        every=values.get("every"),
+        after=values.get("after"),
+        offset=values.get("offset"),
+        randomize_for=values.get("randomize for"),
+        depends_on=tuple(depends_on),
+        settings=_parse_settings_clause(values.get("settings", "")),
+        append=append,
+    )
+
+
+def _refresh_dependency(name: str | tuple[str, str], database: str) -> tuple[str, str]:
+    if isinstance(name, str):
+        schema, separator, table = name.partition(".")
+        return (schema, table) if separator else (database, name)
+    return name
+
+
+def _all_replicas(refresh: ClickHouseRefresh) -> object:
+    value = (refresh.settings or {}).get("all_replicas", 0)
+    if isinstance(value, str):
+        return {"0": 0, "false": 0, "1": 1, "true": 1}.get(value.lower(), value)
+    return value
+
+
+def _stored_sql(sql: str) -> str:
+    _literal_execute_op(sql)
+    return sql
 
 
 def _function_expression(name: str, create_query: str) -> str:
@@ -412,6 +550,104 @@ def _view_columns(
     return state.columns[key]
 
 
+def _view_columns_changed(context: AutogenContext, old: tuple[Column[Any], ...], new: Sequence[Column[Any]]) -> bool:
+    return len(old) != len(new) or any(
+        previous.name != column.name
+        or previous.nullable != ClickHouseDDLHelper.column_nullable(column)
+        or context.migration_context.impl.compare_type(previous, column)
+        for previous, column in zip(old, new)
+    )
+
+
+def _desired_definer(connection: Connection, state: _ComparisonState, definer: str | None) -> str | None:
+    if definer is not None and definer.lower() == "current_user":
+        if state.current_user is None:
+            state.current_user = connection.execute(with_internal_query_formats(text("SELECT currentUser()"))).scalar_one()
+        return state.current_user
+    return definer
+
+
+def _compare_materialized_view(
+    context: AutogenContext,
+    state: _ComparisonState,
+    connection: Connection,
+    new: ClickHouseMaterializedView,
+    old: ClickHouseMaterializedView | None,
+    row: _ViewRow | None,
+    head: _ViewHead | None,
+    database: str,
+    dependency_changed: bool,
+) -> tuple[DropClickHouseMaterializedViewOp | None, list[ops.MigrateOperation]]:
+    drop = None
+    if old is not None:
+        assert row is not None and head is not None
+        target = (new.to_schema or database, new.to_table) if new.to_table is not None else None
+        old_target = (old.to_schema or database, old.to_table) if old.to_table is not None else None
+        desired_mode = new.sql_security or ("DEFINER" if new.definer is not None else None)
+        if desired_mode is not None and old.sql_security is None:
+            raise ValueError("SQL security is declared but the stored materialized view has no security clause to restore")
+        structural = target != old_target or (new.refresh is None) != (old.refresh is None)
+        if new.refresh is not None and old.refresh is not None:
+            structural = structural or new.refresh.append != old.refresh.append
+            structural = structural or _all_replicas(new.refresh) != _all_replicas(old.refresh)
+        if new.columns is not None:
+            columns = _view_columns(connection, state, new.schema or database, new.name, head.columns)
+            structural = structural or _view_columns_changed(context, columns, new.columns)
+        if structural:
+            if target is None or old_target is None:
+                raise ValueError("structural changes to an inner-engine materialized view require an explicit migration")
+            drop = DropClickHouseMaterializedViewOp(new.name, schema=new.schema, existing_sql=_stored_sql(row.create_query))
+        else:
+            changes: list[ops.MigrateOperation] = []
+            if not _select_matches(context, state, connection, new.select, old.select, database, dependency_changed):
+                changes.append(ModifyClickHouseMaterializedViewQueryOp(new.name, new.select, schema=new.schema, existing_select=old.select))
+            if new.refresh is not None:
+                assert head.refresh is not None
+                qualified = replace(new.refresh, depends_on=tuple(_refresh_dependency(name, database) for name in new.refresh.depends_on))
+                formatted = _format_query(connection, f"CREATE MATERIALIZED VIEW _v {qualified.render()} TO _t AS SELECT 1")
+                if _view_head(formatted).refresh != head.refresh:
+                    identifier = _view_identifier(new.name, new.schema)
+                    changes.append(
+                        ModifyClickHouseMaterializedViewRefreshOp(
+                            new.name,
+                            qualified,
+                            schema=new.schema,
+                            existing_sql=_stored_sql(f"ALTER TABLE {identifier} MODIFY {head.refresh}"),
+                        )
+                    )
+            desired_definer = _desired_definer(connection, state, new.definer)
+            if (desired_mode is not None and desired_mode != old.sql_security) or (
+                desired_definer is not None and desired_definer != old.definer
+            ):
+                changes.append(
+                    ModifyClickHouseViewSQLSecurityOp(
+                        new.name,
+                        desired_mode,
+                        definer=new.definer,
+                        schema=new.schema,
+                        existing_definer=old.definer,
+                        existing_sql_security=old.sql_security,
+                    )
+                )
+            return None, changes
+    return drop, [
+        CreateClickHouseMaterializedViewOp(
+            new.name,
+            new.to_table,
+            new.select,
+            schema=new.schema,
+            to_schema=new.to_schema,
+            engine=new.engine,
+            refresh=new.refresh,
+            empty=new.empty,
+            comment=new.comment if new.comment is not None else old.comment if old is not None else None,
+            columns=new.columns,
+            definer=new.definer if new.definer is not None else old.definer if old is not None else None,
+            sql_security=new.sql_security or ("DEFINER" if new.definer is not None else old.sql_security if old is not None else None),
+        )
+    ]
+
+
 def _sort_key(key: _EntityKey) -> tuple[str, str, str]:
     return key[0], key[1] or "", key[2]
 
@@ -439,27 +675,33 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
     if not registries:
         return
     declared_views = [entity for registry in registries for entity in registry.values() if isinstance(entity, ClickHouseView)]
+    declared_mvs = [entity for registry in registries for entity in registry.values() if isinstance(entity, ClickHouseMaterializedView)]
     declared_functions = [entity for registry in registries for entity in registry.values() if isinstance(entity, ClickHouseFunction)]
     view_drop = context.opts.get(DROP_UNDECLARED_VIEWS_OPT)
+    mv_drop = context.opts.get(DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT)
     function_drop = context.opts.get(DROP_UNDECLARED_FUNCTIONS_OPT)
     if not declared_views and view_drop is None:
         logger.info("No ClickHouse views registered. Live views are not compared")
+    if not declared_mvs and mv_drop is None:
+        logger.info("No ClickHouse materialized views registered. Live materialized views are not compared")
     if not declared_functions and function_drop is None:
         logger.info("No ClickHouse SQL functions registered. Live SQL functions are not compared")
     manage_views = bool(declared_views) or view_drop is True
+    manage_mvs = bool(declared_mvs) or mv_drop is True
     manage_functions = bool(declared_functions) or function_drop is True
-    if not manage_views and not manage_functions:
+    if not manage_views and not manage_mvs and not manage_functions:
         return
     connection = context.connection
     assert connection is not None
     state = _comparison_state(context)
     database = ""
-    if manage_views:
+    if manage_views or manage_mvs:
         if state.database is None:
             try:
                 state.database = _database_name(connection, None)
             except SQLAlchemyError as ex:
-                raise EntityComparisonError("view", None, None, None, None, f"cannot read current database: {ex}") from ex
+                kind = "view" if manage_views else "materialized_view"
+                raise EntityComparisonError(kind, None, None, None, None, f"cannot read current database: {ex}") from ex
         assert state.database is not None
         database = state.database
 
@@ -467,23 +709,38 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
         return (key[0], None, key[2]) if key[1] == database else key
 
     declared: dict[_EntityKey, ClickHouseEntity] = {}
-    entities: list[ClickHouseEntity] = [*declared_views, *declared_functions]
+    declared_relations: list[ClickHouseView | ClickHouseMaterializedView] = [*declared_views, *declared_mvs]
+    entities: list[ClickHouseEntity] = [*declared_relations, *declared_functions]
     for entity in entities:
         key = canonical(_entity_key(entity))
         if key in declared and not _entities_match(declared[key], entity):
             kind, schema, name = key
             raise EntityComparisonError(kind, name, schema, entity, None, "conflicting declarations for the same entity")
+        if key[0] == "materialized_view" and ("view", key[1], key[2]) in declared:
+            kind, schema, name = key
+            raise EntityComparisonError(kind, name, schema, entity, None, "a view and materialized view share the same name")
         declared[key] = entity
     old_views: dict[_EntityKey, _ViewRow] = {}
-    if manage_views:
+    unmanaged_views: set[_EntityKey] = set()
+    compared_schemas: set[str | None] = set()
+    if manage_views or manage_mvs:
         compared_schemas = {
             None if schema == database else schema
-            for schema in schemas | {view.schema for view in declared_views}
+            for schema in schemas | {view.schema for view in declared_relations}
             if (schema or database) not in _SYSTEM_DATABASES
         }
         for schema in sorted(compared_schemas, key=lambda schema: schema or ""):
-            for name, row in _view_catalog(connection, state, schema or database, schema).items():
-                old_views["view", schema, name] = row
+            rows = (
+                _view_catalog(connection, state, schema or database, schema)
+                if manage_views
+                else _view_catalog(connection, state, schema or database, schema, kind="materialized_view")
+            )
+            for name, catalog_row in rows.items():
+                view_key: _EntityKey = ("materialized_view" if catalog_row.engine == "MaterializedView" else "view", schema, name)
+                if manage_mvs if view_key[0] == "materialized_view" else manage_views:
+                    old_views[view_key] = catalog_row
+                else:
+                    unmanaged_views.add(view_key)
     old_functions: dict[_EntityKey, str] = {}
     if manage_functions:
         old_functions = {("function", None, name): sql for name, sql in _function_catalog(connection, state).items()}
@@ -494,44 +751,88 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
         if not isinstance(op, ops.DropTableOp)
         or (
             canonical(("view", op.schema, op.table_name)) not in old_views
+            and canonical(("materialized_view", op.schema, op.table_name)) not in old_views
+            and not (
+                manage_mvs and op.table_name.startswith(".inner") and (None if op.schema == database else op.schema) in compared_schemas
+            )
             and not (manage_views and op.table_name.startswith(_SCRATCH_PREFIX) and op.table_kw.get("clickhousedb_table_type") == "view")
         )
     ]
-    view_drops: list[ops.MigrateOperation] = []
+    view_drops: dict[_EntityKey, ops.MigrateOperation] = {}
     function_creates: list[ops.MigrateOperation] = []
     view_creates: list[ops.MigrateOperation] = []
     function_drops: list[ops.MigrateOperation] = []
     dependencies = {key: {canonical(_entity_key(dep)) for dep in entity.depends_on} for key, entity in declared.items()}
+    for mv in declared_mvs:
+        if mv.refresh is not None:
+            for refresh_dependency in mv.refresh.depends_on:
+                schema, table = _refresh_dependency(refresh_dependency, database)
+                dependency = canonical(("materialized_view", schema, table))
+                if dependency in declared:
+                    dependencies[canonical(_entity_key(mv))].add(dependency)
     drop_views = view_drop is True or (view_drop is None and bool(declared_views))
-    dropped = ((old_views.keys() - declared.keys()) if drop_views else set()) | (
-        (old_functions.keys() - declared.keys()) if function_drop is True else set()
-    )
+    drop_mvs = mv_drop is True or (mv_drop is None and bool(declared_mvs))
+    dropped = {key for key in old_views.keys() - declared.keys() if (drop_mvs if key[0] == "materialized_view" else drop_views)}
+    if function_drop is True:
+        dropped.update(old_functions.keys() - declared.keys())
     dependencies.update({key: set() for key in dropped})
+    try:
+        ordered = list(_ordered(dependencies))
+    except CycleError as ex:
+        cycle = cast(list[_EntityKey], ex.args[1])
+        kind, schema, name = cycle[0]
+        path = " -> ".join(_view_identifier(entry[2], entry[1]) for entry in cycle)
+        raise EntityComparisonError(kind, name, schema, declared.get(cycle[0]), None, f"dependency cycle: {path}") from ex
+
     affected: set[_EntityKey] = set()
-    for key in _ordered(dependencies):
+    created: dict[_EntityKey, ClickHouseView | ClickHouseMaterializedView] = {}
+    for key in ordered:
         dependency_changed = bool(dependencies[key] & affected)
         if dependency_changed:
             affected.add(key)
         kind, schema, name = key
         new = declared.get(key)
-        if isinstance(new, ClickHouseView):
+        if isinstance(new, (ClickHouseView, ClickHouseMaterializedView)):
             schema = new.schema
-        parents = {"schema_name": schema} if kind == "view" else {}
+        parents = {"schema_name": schema} if kind != "function" else {}
         if not context.run_name_filters(name, kind, parents):  # type: ignore[arg-type] # Alembic accepts extension types.
             continue
         old: ClickHouseEntity | None = None
         column_sql = None
         try:
-            if key in old_views:
-                row = old_views[key]
-                mode, definer, column_sql = _view_head(row.create_query)
-                old = ClickHouseView(name, row.select, schema, definer=row.definer or definer, sql_security=mode)
+            row = old_views.get(key)
+            head = _view_head(row.create_query) if row is not None else None
+            if row is not None and head is not None:
+                column_sql = head.columns
+                if kind == "materialized_view":
+                    to_schema, to_table = head.target if head.target is not None else (None, None)
+                    old = ClickHouseMaterializedView(
+                        name,
+                        row.select,
+                        to_table=to_table,
+                        to_schema=to_schema,
+                        engine=head.engine,
+                        refresh=_stored_refresh(head.refresh),
+                        comment=row.comment if row.comment or head.has_comment else None,
+                        schema=schema,
+                        definer=row.definer or head.definer,
+                        sql_security=head.mode,
+                    )
+                else:
+                    old = ClickHouseView(name, row.select, schema, definer=row.definer or head.definer, sql_security=head.mode)
             elif key in old_functions:
                 old = ClickHouseFunction(name, _function_expression(name, old_functions[key]))
             filtered = new if new is not None else old
             assert filtered is not None
             if not context.run_object_filters(filtered, name, kind, new is None, old if new is not None else None):  # type: ignore[arg-type]
                 continue
+            if (
+                isinstance(new, ClickHouseMaterializedView)
+                and head is not None
+                and head.refresh is not None
+                and head.refresh.endswith(" APPEND INCREMENTAL")
+            ):
+                raise ValueError("incremental refresh requires an explicit migration")
             if isinstance(new, ClickHouseFunction):
                 if isinstance(old, ClickHouseFunction):
                     formatted = _format_query(connection, f"CREATE FUNCTION {quote_identifier(name)} AS {new.expression}")
@@ -554,17 +855,8 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
                     columns_changed = False
                     if new.columns is not None:
                         old_columns = _view_columns(connection, state, schema or database, name, column_sql)
-                        columns_changed = len(old_columns) != len(new.columns) or any(
-                            previous.name != column.name
-                            or previous.nullable != ClickHouseDDLHelper.column_nullable(column)
-                            or context.migration_context.impl.compare_type(previous, column)
-                            for previous, column in zip(old_columns, new.columns)
-                        )
-                    desired_definer = new.definer
-                    if desired_definer is not None and desired_definer.lower() == "current_user":
-                        if state.current_user is None:
-                            state.current_user = connection.execute(with_internal_query_formats(text("SELECT currentUser()"))).scalar_one()
-                        desired_definer = state.current_user
+                        columns_changed = _view_columns_changed(context, old_columns, new.columns)
+                    desired_definer = _desired_definer(connection, state, new.definer)
                     desired_mode = new.sql_security or ("DEFINER" if new.definer is not None else None)
                     select_matches = _select_matches(context, state, connection, new.select, old.select, database, dependency_changed)
                     if (
@@ -599,21 +891,56 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
                             name, new.select, schema=schema, columns=new.columns, definer=new.definer, sql_security=new.sql_security
                         )
                     )
-            elif isinstance(old, ClickHouseView):
-                view_drops.append(
-                    DropClickHouseViewOp(
-                        name,
-                        schema=schema,
-                        existing_select=old.select,
-                        existing_definer=old.definer,
-                        existing_sql_security=old.sql_security,
-                        existing_columns=_view_columns(connection, state, schema or database, name, column_sql) or None,
-                    )
+            elif isinstance(new, ClickHouseMaterializedView):
+                drop, changes = _compare_materialized_view(
+                    context,
+                    state,
+                    connection,
+                    new,
+                    old if isinstance(old, ClickHouseMaterializedView) else None,
+                    row,
+                    head,
+                    database,
+                    dependency_changed,
                 )
+                if not changes:
+                    continue
+                if drop is not None:
+                    view_drops[key] = drop
+                view_creates.extend(changes)
+            elif isinstance(old, ClickHouseView):
+                view_drops[key] = DropClickHouseViewOp(
+                    name,
+                    schema=schema,
+                    existing_select=old.select,
+                    existing_definer=old.definer,
+                    existing_sql_security=old.sql_security,
+                    existing_columns=_view_columns(connection, state, schema or database, name, column_sql) or None,
+                )
+            elif isinstance(old, ClickHouseMaterializedView):
+                assert row is not None
+                view_drops[key] = DropClickHouseMaterializedViewOp(name, schema=schema, existing_sql=_stored_sql(row.create_query))
             elif isinstance(old, ClickHouseFunction):
                 function_drops.append(DropClickHouseFunctionOp(name, existing_expression=old.expression))
             affected.add(key)
+            if old is None and isinstance(new, (ClickHouseView, ClickHouseMaterializedView)):
+                created[key] = new
             logger.info("Detected %s ClickHouse %s %s", "removed" if new is None else "added" if old is None else "changed", kind, name)
         except (SQLAlchemyError, ValueError) as ex:
             raise EntityComparisonError(kind, name, schema, new, old, str(ex)) from ex
-    upgrade_ops.ops[:] = [*view_drops, *function_creates, *tables, *view_creates, *function_drops]
+    for (kind, schema, name), entity in sorted(created.items(), key=lambda item: _sort_key(item[0])):
+        stored_kind = "view" if kind == "materialized_view" else "materialized_view"
+        if (stored_kind, schema, name) in (old_views.keys() | unmanaged_views) - view_drops.keys():
+            label = stored_kind.replace("_", " ")
+            raise EntityComparisonError(kind, name, entity.schema, entity, None, f"the stored object with this name is a {label}")
+    drop_dependencies: dict[_EntityKey, set[_EntityKey]] = {key: set() for key in view_drops}
+    for key in view_drops:
+        for dependency in dependencies[key] & view_drops.keys():
+            drop_dependencies[dependency].add(key)
+    upgrade_ops.ops[:] = [
+        *(view_drops[key] for key in _ordered(drop_dependencies)),
+        *function_creates,
+        *tables,
+        *view_creates,
+        *function_drops,
+    ]

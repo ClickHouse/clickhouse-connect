@@ -1204,6 +1204,7 @@ def test_alembic_public_exports():
         "COMPARE_PROJECTIONS_OPT",
         "COMPARE_ENTITIES_OPT",
         "DROP_UNDECLARED_FUNCTIONS_OPT",
+        "DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT",
         "DROP_UNDECLARED_VIEWS_OPT",
         "ENTITY_SCRATCH_VIEWS_OPT",
         "EntityComparisonError",
@@ -1221,6 +1222,7 @@ def test_alembic_public_exports():
         "ClickHouseRefresh",
         "ClickHouseEntity",
         "ClickHouseFunction",
+        "ClickHouseMaterializedView",
         "ClickHouseView",
         "register_entities",
         "TableOptionDrift",
@@ -1228,6 +1230,7 @@ def test_alembic_public_exports():
     }
     assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 24
     assert cc_sqlalchemy.ClickHouseRefresh is ch_alembic.ClickHouseRefresh
+    assert cc_sqlalchemy.ClickHouseMaterializedView is ch_alembic.ClickHouseMaterializedView
 
 
 def test_positional_engine_autogenerate_render():
