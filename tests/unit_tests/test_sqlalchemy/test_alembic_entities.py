@@ -369,6 +369,34 @@ def test_view_and_materialized_view_conflict_across_metadata(monkeypatch):
         compare._compare_clickhouse_entities(context, ops.UpgradeOps([]), {None})
 
 
+@pytest.mark.parametrize("declared_kind", ["view", "materialized_view"])
+@pytest.mark.parametrize("drop", [None, False, True])
+def test_declared_kind_differs_from_stored_kind(monkeypatch, declared_kind, drop):
+    select = "SELECT 13 AS n"
+    if declared_kind == "view":
+        declared = ClickHouseView("v", select)
+        row = compare._ViewRow(select, f"CREATE MATERIALIZED VIEW default.v TO default.t (`n` UInt8) AS {select}", "", "MaterializedView")
+        option = DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT
+        expected = ["drop_clickhouse_materialized_view", "create_clickhouse_view"]
+    else:
+        declared = ClickHouseMaterializedView("v", select, to_table="t")
+        row = compare._ViewRow(select, f"CREATE VIEW default.v AS {select}", "")
+        option = DROP_UNDECLARED_VIEWS_OPT
+        expected = ["drop_clickhouse_view", "create_clickhouse_materialized_view"]
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {"v": row})
+    monkeypatch.setattr(compare, "_view_columns", lambda *args: (Column("n", types.UInt8),))
+    upgrade = ops.UpgradeOps([])
+    context = _context(declared, **{option: drop})
+    if drop is not True:
+        with pytest.raises(EntityComparisonError, match="stored object with this name is a") as error:
+            compare._compare_clickhouse_entities(context, upgrade, {None})
+        assert error.value.kind == declared_kind and error.value.name == "v"
+        return
+    compare._compare_clickhouse_entities(context, upgrade, {None})
+    assert [diff[0] for diff in upgrade.as_diffs()] == expected
+
+
 def test_managed_materialized_view_filters_inner_table_drops(monkeypatch):
     mv = ClickHouseMaterializedView("mv", "SELECT 13 AS n", schema="reporting", engine="Memory")
     default_inner = ops.DropTableOp(".inner_id.default")

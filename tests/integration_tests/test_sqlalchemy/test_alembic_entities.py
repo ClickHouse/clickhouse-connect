@@ -752,3 +752,27 @@ def test_no_entities_adds_no_queries(reflection_connection):
             event.remove(connection, "before_cursor_execute", count)
 
     reflection_connection(check)
+
+
+@pytest.mark.parametrize("stored_kind", ["view", "materialized_view"])
+def test_declared_kind_differs_from_stored_kind(reflection_connection, ch_name, stored_kind):
+    name, target = ch_name("cc_kind"), ch_name("cc_kind_target")
+
+    def check(connection):
+        context = _context(connection, {name, target})
+        runner = Operations(context)
+        try:
+            connection.exec_driver_sql(f"CREATE TABLE {target} (n UInt8) ENGINE = MergeTree ORDER BY n")
+            if stored_kind == "view":
+                runner.invoke(CreateClickHouseViewOp(name, "SELECT 13 AS n"))
+                declared = ClickHouseMaterializedView(name, "SELECT 13 AS n", to_table=target)
+            else:
+                runner.invoke(CreateClickHouseMaterializedViewOp(name, target, "SELECT 13 AS n"))
+                declared = ClickHouseView(name, "SELECT 13 AS n")
+            with pytest.raises(EntityComparisonError, match=f"stored object with this name is a {stored_kind.replace('_', ' ')}"):
+                produce_migrations(context, _metadata(declared))
+        finally:
+            connection.exec_driver_sql(f"DROP VIEW IF EXISTS {name} SYNC")
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {target} SYNC")
+
+    reflection_connection(check)

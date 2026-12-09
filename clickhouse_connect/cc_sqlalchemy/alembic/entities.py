@@ -152,13 +152,13 @@ def _comparison_state(context: AutogenContext) -> _ComparisonState:
 
 
 def _view_catalog(
-    connection: Connection, state: _ComparisonState, database: str, schema: str | None, *, materialized: bool = False, views: bool = True
+    connection: Connection, state: _ComparisonState, database: str, schema: str | None, *, kind: str = "view"
 ) -> dict[str, _ViewRow]:
     if database not in state.views:
-        engines = "'View', 'MaterializedView'" if materialized and views else "'MaterializedView'" if materialized else "'View'"
         statement = text(
             "SELECT name, as_select, create_table_query, definer, engine, comment FROM system.tables "
-            f"WHERE database = :database AND engine IN ({engines}) AND NOT startsWith(name, '_cc_scratch_')" + _CATALOG_LIMIT
+            "WHERE database = :database AND engine IN ('View', 'MaterializedView') AND NOT startsWith(name, '_cc_scratch_')"
+            + _CATALOG_LIMIT
         ).bindparams(bindparam("database", type_=String()))
         try:
             state.views[database] = {
@@ -166,7 +166,6 @@ def _view_catalog(
                 for row in connection.execute(with_internal_query_formats(statement), {"database": database})
             }
         except SQLAlchemyError as ex:
-            kind = "view" if views else "materialized_view"
             raise EntityComparisonError(kind, None, schema, None, None, f"cannot read view catalog: {ex}") from ex
     return state.views[database]
 
@@ -722,6 +721,7 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
             raise EntityComparisonError(kind, name, schema, entity, None, "a view and materialized view share the same name")
         declared[key] = entity
     old_views: dict[_EntityKey, _ViewRow] = {}
+    unmanaged_views: set[_EntityKey] = set()
     compared_schemas: set[str | None] = set()
     if manage_views or manage_mvs:
         compared_schemas = {
@@ -731,12 +731,16 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
         }
         for schema in sorted(compared_schemas, key=lambda schema: schema or ""):
             rows = (
-                _view_catalog(connection, state, schema or database, schema, materialized=True, views=manage_views)
-                if manage_mvs
-                else (_view_catalog(connection, state, schema or database, schema))
+                _view_catalog(connection, state, schema or database, schema)
+                if manage_views
+                else _view_catalog(connection, state, schema or database, schema, kind="materialized_view")
             )
             for name, catalog_row in rows.items():
-                old_views["materialized_view" if catalog_row.engine == "MaterializedView" else "view", schema, name] = catalog_row
+                view_key: _EntityKey = ("materialized_view" if catalog_row.engine == "MaterializedView" else "view", schema, name)
+                if manage_mvs if view_key[0] == "materialized_view" else manage_views:
+                    old_views[view_key] = catalog_row
+                else:
+                    unmanaged_views.add(view_key)
     old_functions: dict[_EntityKey, str] = {}
     if manage_functions:
         old_functions = {("function", None, name): sql for name, sql in _function_catalog(connection, state).items()}
@@ -781,6 +785,7 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
         raise EntityComparisonError(kind, name, schema, declared.get(cycle[0]), None, f"dependency cycle: {path}") from ex
 
     affected: set[_EntityKey] = set()
+    created: dict[_EntityKey, ClickHouseView | ClickHouseMaterializedView] = {}
     for key in ordered:
         dependency_changed = bool(dependencies[key] & affected)
         if dependency_changed:
@@ -918,9 +923,16 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
             elif isinstance(old, ClickHouseFunction):
                 function_drops.append(DropClickHouseFunctionOp(name, existing_expression=old.expression))
             affected.add(key)
+            if old is None and isinstance(new, (ClickHouseView, ClickHouseMaterializedView)):
+                created[key] = new
             logger.info("Detected %s ClickHouse %s %s", "removed" if new is None else "added" if old is None else "changed", kind, name)
         except (SQLAlchemyError, ValueError) as ex:
             raise EntityComparisonError(kind, name, schema, new, old, str(ex)) from ex
+    for (kind, schema, name), entity in sorted(created.items(), key=lambda item: _sort_key(item[0])):
+        stored_kind = "view" if kind == "materialized_view" else "materialized_view"
+        if (stored_kind, schema, name) in (old_views.keys() | unmanaged_views) - view_drops.keys():
+            label = stored_kind.replace("_", " ")
+            raise EntityComparisonError(kind, name, entity.schema, entity, None, f"the stored object with this name is a {label}")
     drop_dependencies: dict[_EntityKey, set[_EntityKey]] = {key: set() for key in view_drops}
     for key in view_drops:
         for dependency in dependencies[key] & view_drops.keys():
