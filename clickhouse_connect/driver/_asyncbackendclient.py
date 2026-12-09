@@ -1007,7 +1007,7 @@ class AsyncBackendClient(Client):
         runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
 
         loop = asyncio.get_running_loop()
-        serializer_error: Exception | None = None
+        serializer_error: BaseException | None = None
 
         active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop, maxsize=10)
         if not native:
@@ -1019,13 +1019,18 @@ class AsyncBackendClient(Client):
                 async for block in blocks:
                     yield block
 
+        def record_serializer_error() -> None:
+            nonlocal serializer_error
+            source_error = active_source.insert_exception
+            if serializer_error is None or (source_error is not None and not isinstance(source_error, Exception)):
+                serializer_error = source_error
+
         async def rebuild_body():
-            nonlocal active_source, serializer_error
+            nonlocal active_source
             await active_source.close(timeout=None)
-            if serializer_error is None:
-                serializer_error = active_source.insert_exception
-            if isinstance(serializer_error, Error):
-                # Deterministic client-side refusal; a rebuilt insert would fail identically.
+            record_serializer_error()
+            # Refusals and producer aborts would fail identically on a rebuilt insert.
+            if isinstance(serializer_error, Error) or (serializer_error is not None and not isinstance(serializer_error, Exception)):
                 raise serializer_error
             context.current_row = 0
             context.current_block = 0
@@ -1048,11 +1053,12 @@ class AsyncBackendClient(Client):
             try:
                 await active_source.close()
             finally:
-                if serializer_error is None:
-                    serializer_error = active_source.insert_exception
+                record_serializer_error()
                 context.data = None
                 context.insert_exception = None
 
+        if serializer_error is not None and not isinstance(serializer_error, Exception):
+            raise serializer_error from None
         if caught is not None:
             if serializer_error is not None:
                 if native:
