@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import queue
-import sys
 import threading
 import weakref
 import zlib
@@ -11,6 +10,7 @@ from typing import cast
 
 from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue
 from clickhouse_connect.driver.asyncqueue import Full as AsyncQueueFull
+from clickhouse_connect.driver.common import _close_abandoned_stream
 from clickhouse_connect.driver.compression import _lz4_decompressor, _zstd_decompressor, available_compression
 from clickhouse_connect.driver.exceptions import Error, OperationalError
 from clickhouse_connect.driver.transform import Transform
@@ -46,37 +46,6 @@ def _run_on_loop(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) 
     except RuntimeError:
         return False
     return True
-
-
-class _AbandonedStreamClose:
-    def __init__(self, source: Closable):
-        self.source: Closable | None = source
-
-    def __call__(self) -> None:
-        source, self.source = self.source, None
-        try:
-            if source is not None:
-                source.close()
-        except Exception:
-            logger.debug("Error closing an abandoned stream", exc_info=True)
-
-    def __del__(self) -> None:
-        # A closing loop can discard the scheduled callback.
-        if self.source is not None and not sys.is_finalizing():
-            try:
-                threading.Thread(target=self, daemon=True).start()
-            except RuntimeError:
-                pass
-
-
-def _close_abandoned_stream(loop: asyncio.AbstractEventLoop, source: Closable) -> None:
-    close = _AbandonedStreamClose(source)
-    try:
-        # GC can invoke this callback while the current thread holds a queue lock.
-        if loop.is_running():
-            loop.call_soon_threadsafe(close)
-    except RuntimeError:
-        pass
 
 
 def _watch_stream(owner: object, source: Closable) -> weakref.finalize:
@@ -467,13 +436,13 @@ class StreamingInsertSource:
         self.transform = transform
         self.context = context
         self.loop = loop
-        self.queue: AsyncSyncQueue[bytes | bytearray | Exception] = AsyncSyncQueue(maxsize=maxsize)
-        self.insert_exception: Exception | None = None
+        self.queue: AsyncSyncQueue[bytes | bytearray | BaseException] = AsyncSyncQueue(maxsize=maxsize)
+        self.insert_exception: BaseException | None = None
         self._stop_event = threading.Event()
         self._producer_future = None
         self._started = False
 
-    def _record_insert_exception(self, ex: Exception) -> None:
+    def _record_insert_exception(self, ex: BaseException) -> None:
         if self.insert_exception is None:
             self.insert_exception = ex
 
@@ -489,17 +458,18 @@ class StreamingInsertSource:
                     try:
                         block = next(block_gen)
                     except StopIteration:
-                        self._put(EOF_SENTINEL)
+                        error = self.insert_exception if getattr(self.context, "protocol_revision", 0) else None
+                        self._put(error if error is not None else EOF_SENTINEL)
                         return
 
                     if not self._put(block):
                         return
 
-            except Exception as e:
+            except BaseException as e:  # noqa: BLE001 - forwarded to the consumer
                 # Driver errors are deterministic client-side refusals, not operational failures.
                 if isinstance(e, Error):
                     logger.debug("Insert producer error: %s", e)
-                else:
+                elif isinstance(e, Exception):
                     logger.error("Insert producer error: %s", e, exc_info=True)
                 self._record_insert_exception(e)
                 if not self._stop_event.is_set():
@@ -510,7 +480,7 @@ class StreamingInsertSource:
         self._producer_future = self.loop.run_in_executor(None, producer)
 
     async def async_generator(self):
-        """Async generator that yields blocks for aiohttp streaming."""
+        """Yield encoded insert chunks."""
         if not self._started:
             raise RuntimeError("Producer not started, call start_producer() first")
 
@@ -519,10 +489,12 @@ class StreamingInsertSource:
                 chunk = await self.queue.async_q.get()
 
                 if chunk is EOF_SENTINEL:
-                    break
+                    return
 
-                if isinstance(chunk, Exception):
-                    raise chunk
+                if isinstance(chunk, BaseException):
+                    if isinstance(chunk, Exception):
+                        raise chunk
+                    break
 
                 yield chunk
 
@@ -541,6 +513,9 @@ class StreamingInsertSource:
                 except Exception:
                     pass
 
+        # Transport upload tasks must receive an ordinary Exception.
+        raise RuntimeError("Insert data raised BaseException") from chunk
+
     async def close(self, timeout: float | None = 1.0):
         """Shut down the queue and wait for the producer thread to terminate. Pass ``timeout=None`` to wait without a deadline."""
         self._stop_event.set()
@@ -556,7 +531,7 @@ class StreamingInsertSource:
             except Exception:
                 pass
 
-    def _put(self, item: bytes | bytearray | Exception) -> bool:
+    def _put(self, item: bytes | bytearray | BaseException) -> bool:
         while not self._stop_event.is_set():
             try:
                 self.queue.sync_q.put(item, timeout=0.1)
@@ -855,7 +830,8 @@ class _SyncStreamingInsertSource:
     def __init__(self, transform: Transform, context, maxsize: int = 10):
         self.transform = transform
         self.context = context
-        self.queue: queue.Queue[bytes | Exception | object] = queue.Queue(maxsize=maxsize)
+        self.queue: queue.Queue[bytes | BaseException | object] = queue.Queue(maxsize=maxsize)
+        self.abort: BaseException | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._started = False
@@ -876,7 +852,7 @@ class _SyncStreamingInsertSource:
                 chunk = self.queue.get()
                 if chunk is EOF_SENTINEL:
                     break
-                if isinstance(chunk, Exception):
+                if isinstance(chunk, BaseException):
                     raise chunk
                 yield cast(bytes, chunk)
         finally:
@@ -908,8 +884,11 @@ class _SyncStreamingInsertSource:
                 self.context.insert_exception = ex
             if not self._stop_event.is_set():
                 self._put(ex)
+        except BaseException as ex:  # noqa: BLE001 - forwarded to the consumer thread verbatim
+            self.abort = ex
+            self._put(ex)
 
-    def _put(self, item: bytes | Exception | object) -> bool:
+    def _put(self, item: bytes | BaseException | object) -> bool:
         while not self._stop_event.is_set():
             try:
                 self.queue.put(item, timeout=0.1)

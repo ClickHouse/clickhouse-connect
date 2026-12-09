@@ -236,6 +236,7 @@ def test_alembic_version_table_live(test_engine: Engine, test_db: str, ch_name, 
         assert rows == []
 
 
+@pytest.mark.http_only("HTTP headers")
 def test_alembic_user_agent_integration_tag(test_engine: Engine):
     with test_engine.begin() as conn:
         context = MigrationContext.configure(connection=conn)
@@ -1517,7 +1518,7 @@ def test_materialized_view_modify_refresh_round_trip_live(reflection_connection,
         create_sql = connection.execute(text(f"SHOW CREATE TABLE `{test_db}`.`{view}`")).scalar()
         for clause in ("REFRESH EVERY 1 DAY", "OFFSET 1 HOUR", "RANDOMIZE FOR 1 MINUTE", "DEPENDS ON", "refresh_retries = 13", "APPEND"):
             assert clause in create_sql
-        with pytest.raises(DatabaseError, match="NOT_IMPLEMENTED"):
+        with pytest.raises(DatabaseError, match=r"\bCode: 48\b"):
             op.modify_clickhouse_materialized_view_refresh(view, ClickHouseRefresh(every="2 DAY"), schema=test_db)
 
     reflection_connection(workflow)

@@ -15,7 +15,7 @@ import ConnectionDetails from '/snippets/_gather_your_details_http.mdx';
 
 ClickHouse Connect is a core database driver providing interoperability with a wide range of Python applications.
 
-- The main interfaces are the synchronous `Client` and native aiohttp-based `AsyncClient` in `clickhouse_connect.driver`. The driver package also provides query and insert contexts, streaming helpers, DB-API support, and lower-level HTTP methods.
+- The main interfaces are the synchronous `Client` and the async clients in `clickhouse_connect.driver`: the aiohttp-based `AsyncClient` for HTTP and an async client for native TCP. The driver package also provides query and insert contexts, streaming helpers, DB-API support, and lower-level HTTP methods.
 - The `clickhouse_connect.datatypes` package serializes and deserializes ClickHouse types using the ClickHouse Native binary columnar format.
 - The optional Cython extensions in `clickhouse_connect.driverc` accelerate common serialization, conversion, and buffering paths. A pure Python path remains available on platforms where the extensions cannot be built. An experimental opt-in [Rust codec](/integrations/language-clients/python/rust-codec) can replace Native format processing entirely.
 - The package ships PEP 561 type information, so downstream type checkers consume annotations for the public driver, DB-API, and SQLAlchemy surfaces.
@@ -53,7 +53,7 @@ pip install clickhouse-connect
 Optional integrations are installed through extras:
 
 ```bash
-pip install "clickhouse-connect[async]"      # Native asyncio client
+pip install "clickhouse-connect[async]"      # Async HTTP client
 pip install "clickhouse-connect[pandas]"     # Pandas
 pip install "clickhouse-connect[arrow]"      # PyArrow
 pip install "clickhouse-connect[polars]"     # Polars
@@ -204,4 +204,4 @@ with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
     # Output: [(0,), (1,), (2,)]
 ```
 
-Only the synchronous client supports TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression is on by default. Raw and Arrow methods, `insert_file`, and external data are not available yet. Defaults and some behaviors may still change while the interface is experimental. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.
+Both client factories support TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression is on by default. Raw and Arrow methods, `insert_file`, and external data are not available yet. Defaults such as compression, `command()` result rendering, error naming, and reconnect behavior may change. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.

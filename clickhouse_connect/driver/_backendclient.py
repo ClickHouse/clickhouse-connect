@@ -18,7 +18,7 @@ from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.binding import _query_is_read_only, bind_query
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.ctypes import RespBuffCls
-from clickhouse_connect.driver.exceptions import Error
+from clickhouse_connect.driver.exceptions import Error, ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
@@ -105,6 +105,8 @@ class SyncBackendClient(Client):
             context.insert_exception = None
             if active_source is not None:
                 active_source.close(timeout=None)
+                if active_source.abort is not None:
+                    raise active_source.abort
             context.current_row = 0
             context.current_block = 0
             if threaded:
@@ -209,6 +211,8 @@ class SyncBackendClient(Client):
         """
         See BaseClient doc_string for this method
         """
+        if timeout is not None and not timeout > 0:
+            raise ProgrammingError("ping timeout must be greater than zero")
         return self._backend.ping(timeout)
 
     def close_connections(self) -> None:

@@ -318,6 +318,7 @@ where
                     shared_cell_owned_ptr(
                         py,
                         structured.shared_values.value(index),
+                        ctx.shared_json,
                         Some(&mut value_ctx_cache),
                     )?,
                 );
@@ -480,8 +481,10 @@ pub(super) unsafe fn json_value_owned_ptr<'py>(
                 set_json_path(py, root.as_ptr(), path, item.as_ptr(), false)?;
             }
             for (path_name, dynamic) in &structured.dynamic {
-                let item =
-                    Bound::from_owned_ptr(py, dynamic_value_owned_ptr(py, dynamic, row, None)?);
+                let item = Bound::from_owned_ptr(
+                    py,
+                    dynamic_value_owned_ptr(py, dynamic, ctx, row, None)?,
+                );
                 if item.as_ptr() != ffi::Py_None() {
                     let prepared;
                     let path = match cached_paths.as_mut() {
@@ -526,6 +529,7 @@ pub(super) unsafe fn json_value_owned_ptr<'py>(
                     shared_cell_owned_ptr(
                         py,
                         structured.shared_values.value(index),
+                        ctx.shared_json,
                         Some(&mut *shared_cache),
                     )?,
                 );

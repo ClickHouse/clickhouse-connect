@@ -5,6 +5,8 @@ import pytest
 
 from tests.integration_tests.conftest import TestConfig
 
+pytestmark = pytest.mark.http_only("HTTP sessions and session IDs")
+
 SESSION_KEY = "session_id"
 
 

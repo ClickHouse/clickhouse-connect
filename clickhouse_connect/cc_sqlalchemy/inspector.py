@@ -24,6 +24,7 @@ from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import (
 )
 from clickhouse_connect.driver.client import _INTERNAL_QUERY_FORMATS
 from clickhouse_connect.driver.exceptions import Error
+from clickhouse_connect.driver.models import _compact_describe_type
 
 if TYPE_CHECKING:
     from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
@@ -299,7 +300,7 @@ def get_columns(connection, table_name: str, schema: str | None = None) -> list[
         raise NoResultFound(f"Table {table_id} does not exist")
     columns = []
     for row in result_set:
-        sqla_type = sqla_type_from_name(row.type.replace("\n", ""))
+        sqla_type = sqla_type_from_name(_compact_describe_type(row.type))
         col = {
             "name": row.name,
             "type": sqla_type,

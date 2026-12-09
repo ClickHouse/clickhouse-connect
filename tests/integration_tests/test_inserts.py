@@ -11,9 +11,12 @@ import pytest
 
 from clickhouse_connect import common
 from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.binding import finalize_query
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import DatabaseError, DataError
+from tests.helpers import InsertAbort
 from tests.integration_tests.conftest import TestConfig
 
 HAS_TZSET = hasattr(time_module, "tzset")
@@ -51,6 +54,21 @@ def test_insert(param_client: Client, call, test_table_engine: str):
 
 
 @pytest.mark.local_only
+def test_insert_described_named_tuples(param_client, call, table_context):
+    table = "test_insert_described_named_tuples"
+    map_type = "Map(String, Tuple(a UInt8))"
+    tuple_type = "Tuple(a Tuple(b UInt8, c String), d UInt8)"
+    row = (13, {"key": {"a": 79}}, {"a": {"b": 13, "c": "value"}, "d": 79})
+    with table_context(table, ["key UInt8", f"m {map_type}", f"t {tuple_type}"]):
+        context = call(param_client.create_insert_context, table, data=[row])
+        assert [column_type.name for column_type in context.column_types] == [
+            get_from_name(name).name for name in ("UInt8", map_type, tuple_type)
+        ]
+        call(param_client.data_insert, context)
+        assert call(param_client.query, f"SELECT * FROM {table}").result_rows == [row]
+
+
+@pytest.mark.local_only
 @pytest.mark.parametrize("native_codec", ["python", "rust"])
 def test_insert_serialization_error_after_async_insert_ack(client_factory, call, table_context, native_codec):
     if native_codec == "rust":
@@ -69,6 +87,37 @@ def test_insert_serialization_error_after_async_insert_ack(client_factory, call,
         with pytest.raises(DataError):
             call(client.data_insert, context)
         assert context.insert_exception is None
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("native_codec", ["python", "rust"])
+def test_insert_data_base_exception_stores_nothing(client_factory, call, table_context, native_codec):
+    if native_codec == "rust":
+        pytest.importorskip("_ch_core")
+    client = client_factory(native_codec=native_codec, autogenerate_session_id=False)
+    error = InsertAbort()
+
+    class AbortingRows:
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                return [self[i] for i in range(*index.indices(len(self)))]
+            if index == 2:
+                raise error
+            return (index,)
+
+    table = f"test_insert_base_exception_{uuid4().hex}"
+    with table_context(table, ["n UInt8"]):
+        context = call(client.create_insert_context, table, data=AbortingRows())
+        context.block_row_count = 1
+        with pytest.raises(InsertAbort) as exc:
+            call(client.data_insert, context)
+        assert exc.value is error
+        assert call(client.command, f"SELECT count() FROM {table}") == 0
+        call(client.insert, table, [(13,)])
+        assert call(client.command, f"SELECT count() FROM {table}") == 1
 
 
 @pytest.mark.skipif(not HAS_TZSET, reason="time.tzset is required")
@@ -197,14 +246,15 @@ def test_insert_date32_extended_range(param_client, call, table_context):
         assert result.result_rows == sorted(rows)
 
 
-def test_query_date32_year_zero(param_client, call):
+def test_query_date32_year_zero(param_client, call, test_config: TestConfig):
     if not param_client.min_version("26.8.1.2041"):
         pytest.skip("Date32 year zero requires ClickHouse 26.8.1.2041+")
 
     query = "SELECT toDate32(toInt32(-719528))"
     integer_rows = call(param_client.query, query, query_formats={"Date32": "int"}).result_rows
     assert integer_rows == [(-719528,)]
-    with pytest.raises(ValueError):
+    expected = DataError if test_config.native_codec != "python" else ValueError
+    with pytest.raises(expected):
         call(param_client.query, query)
 
 
@@ -520,26 +570,34 @@ def test_rust_codec_insert_numpy(client_factory, call, table_context: Callable):
         assert result == [(13, 1.25), (79, 2.5)]
 
 
-def test_bad_data_insert(param_client: Client, call, table_context: Callable):
+def test_bad_data_insert(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context("test_bad_insert", ["key Int32", "float_col Float64"]):
         data = [[1, 3.22], [2, "nope"]]
+        if test_config.native_codec != "python":
+            request.node.add_marker(
+                pytest.mark.xfail(strict=True, raises=AssertionError, reason="Rust uses a different Float64 error message")
+            )
         with pytest.raises(DataError, match="array"):
             call(param_client.insert, "test_bad_insert", data)
 
 
-def test_bad_strings(param_client: Client, call, table_context: Callable):
+def test_bad_strings(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context("test_bad_strings", "key Int32, fs FixedString(6), nsf Nullable(FixedString(4))"):
-        try:
+        with pytest.raises(DataError) as binary_error:
             call(param_client.insert, "test_bad_strings", [[1, b"\x0535", None]])
-        except DataError as ex:
-            assert "match" in str(ex)
-        try:
+        with pytest.raises(DataError) as text_error:
             call(param_client.insert, "test_bad_strings", [[1, b"\x0535abc", "😀🙃"]])
-        except DataError as ex:
-            assert "encoded" in str(ex)
+        assert "encoded" in str(text_error.value)
+        if test_config.native_codec != "python":
+            request.node.add_marker(
+                pytest.mark.xfail(
+                    strict=True, raises=AssertionError, reason="Rust uses a different FixedString binary length error message"
+                )
+            )
+        assert "match" in str(binary_error.value)
 
 
-def test_fixed_string_empty_bytes(param_client: Client, call, table_context: Callable):
+def test_fixed_string_empty_bytes(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context(
         "test_fs_empty_bytes",
         "key Int32, fs FixedString(6), nfs Nullable(FixedString(6)), afs Array(FixedString(6))",
@@ -549,6 +607,8 @@ def test_fixed_string_empty_bytes(param_client: Client, call, table_context: Cal
             [79, b"needle", b"abcdef", [b"needle", b""]],
             [13, b"", b"", [b"", b"abcdef"]],
         ]
+        if test_config.native_codec != "python":
+            request.node.add_marker(pytest.mark.xfail(strict=True, raises=DataError, reason="Rust rejects empty bytes for FixedString"))
         call(param_client.insert, "test_fs_empty_bytes", data)
         result = call(param_client.query, "SELECT key, fs, nfs, afs FROM test_fs_empty_bytes ORDER BY key").result_set
         assert result == [
@@ -584,9 +644,13 @@ def test_column_names_spaces(param_client: Client, call, table_context: Callable
         assert result[1][1] == "str 2"
 
 
-def test_numeric_conversion(param_client: Client, call, table_context: Callable):
+def test_numeric_conversion(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context("test_numeric_convert", columns=["key Int32", "n_int Nullable(UInt64)", "n_flt Nullable(Float64)"]):
         data = [[1, None, None], [2, "2", "5.32"]]
+        if test_config.native_codec != "python":
+            request.node.add_marker(
+                pytest.mark.xfail(strict=True, raises=DataError, reason="Rust rejects numeric strings for numeric columns")
+            )
         call(param_client.insert, "test_numeric_convert", data)
         result = call(param_client.query, "SELECT * FROM test_numeric_convert").result_rows
         assert result[1][1] == 2
@@ -699,7 +763,7 @@ def test_insert_query_id_is_not_shared_with_describe(
     insert_query_id = default_query_id if query_id_source == "client" else f"{table_name}_insert"
     insert_client = client_factory(autogenerate_query_id=autogenerate_query_id)
     if query_id_source != "insert":
-        insert_client.set_client_setting("query_id", default_query_id)
+        call(insert_client.set_client_setting, "query_id", default_query_id)
     settings = {"log_comment": table_name, "log_queries": 1}
     if query_id_source != "client":
         settings["query_id"] = insert_query_id
@@ -712,12 +776,13 @@ def test_insert_query_id_is_not_shared_with_describe(
         assert call(param_client.query, f"SELECT key FROM {table_name}").result_rows == [(79,)]
         for _ in range(50):
             call(param_client.command, "SYSTEM FLUSH LOGS")
+            # Older TCP servers reject bind names that match settings.
             rows = call(
                 param_client.query,
                 "SELECT query_kind, query_id FROM system.query_log "
-                "WHERE log_comment = {log_comment:String} AND type = 'QueryFinish' "
+                "WHERE log_comment = {test_log_comment:String} AND type = 'QueryFinish' "
                 "AND query_kind IN ('Describe', 'Insert') ORDER BY query_kind",
-                parameters={"log_comment": table_name},
+                parameters={"test_log_comment": table_name},
             ).result_rows
             if len(rows) == 2:
                 break
@@ -767,6 +832,8 @@ def test_insert_enum_names_with_backslash_escapes(
 
 @pytest.mark.parametrize("method", ["insert_arrow", pytest.param("insert", marks=pytest.mark.local_only)])
 def test_insert_quotes_qualified_table(param_client: Client, call, table_context, test_db, method):
+    if method == "insert_arrow" and isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        pytest.skip("Arrow inserts are unavailable over TCP")
     if method == "insert_arrow":
         pa = pytest.importorskip("pyarrow")
         arrow_table = pa.table({"id": pa.array([13], type=pa.uint64())})
@@ -812,6 +879,8 @@ def test_insert_quotes_qualified_table(param_client: Client, call, table_context
     ],
 )
 def test_insert_table_function_target(param_client: Client, call, table_context, test_db, test_config, method, target_kind):
+    if method == "insert_arrow" and isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        pytest.skip("Arrow inserts are unavailable over TCP")
     if method == "insert_arrow":
         pa = pytest.importorskip("pyarrow")
         arrow_table = pa.table({"id": pa.array([13], type=pa.uint64())})

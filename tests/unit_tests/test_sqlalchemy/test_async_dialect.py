@@ -43,6 +43,13 @@ def test_async_dialect_registry_and_flags():
     assert ClickHouseAsyncDialect.supports_server_side_cursors is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{"interface": "tcp"}, {"dsn": "tcps://localhost"}])
+async def test_async_dialect_rejects_tcp(options):
+    with pytest.raises(dbapi.NotSupportedError, match="async SQLAlchemy dialect"):
+        await greenlet_spawn(ClickHouseAsyncDialect.import_dbapi().connect, **options)
+
+
 def test_async_dbapi_mirrors_pep249_surface():
     async_dbapi = ClickHouseAsyncDialect.import_dbapi()
 
