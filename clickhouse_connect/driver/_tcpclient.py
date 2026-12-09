@@ -13,7 +13,8 @@ A client quota_key setting is sent in the handshake and a change reconnects.
 A per-call quota_key setting is unsupported.
 Invalid client settings can fail during construction and make ping return
 False while the invalid value is pending. Errors have numeric codes only.
-Below server 26.7, parameter names that match a setting fail. Rename the parameter or use HTTP.
+Below server 26.7, a parameter name that matches a setting fails and closes
+the connection. Rename the parameter or use HTTP.
 Database switches use SQL USE. Its SHOW DATABASES access check also applies
 when returning to the user's default database.
 Command values use client-side TSV rendering. Dynamic and Time values can

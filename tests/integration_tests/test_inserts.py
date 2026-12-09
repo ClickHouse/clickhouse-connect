@@ -16,6 +16,7 @@ from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.binding import finalize_query
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import DatabaseError, DataError
+from tests.helpers import InsertAbort
 from tests.integration_tests.conftest import TestConfig
 
 HAS_TZSET = hasattr(time_module, "tzset")
@@ -86,6 +87,37 @@ def test_insert_serialization_error_after_async_insert_ack(client_factory, call,
         with pytest.raises(DataError):
             call(client.data_insert, context)
         assert context.insert_exception is None
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("native_codec", ["python", "rust"])
+def test_insert_data_base_exception_stores_nothing(client_factory, call, table_context, native_codec):
+    if native_codec == "rust":
+        pytest.importorskip("_ch_core")
+    client = client_factory(native_codec=native_codec, autogenerate_session_id=False)
+    error = InsertAbort()
+
+    class AbortingRows:
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                return [self[i] for i in range(*index.indices(len(self)))]
+            if index == 2:
+                raise error
+            return (index,)
+
+    table = f"test_insert_base_exception_{uuid4().hex}"
+    with table_context(table, ["n UInt8"]):
+        context = call(client.create_insert_context, table, data=AbortingRows())
+        context.block_row_count = 1
+        with pytest.raises(InsertAbort) as exc:
+            call(client.data_insert, context)
+        assert exc.value is error
+        assert call(client.command, f"SELECT count() FROM {table}") == 0
+        call(client.insert, table, [(13,)])
+        assert call(client.command, f"SELECT count() FROM {table}") == 1
 
 
 @pytest.mark.skipif(not HAS_TZSET, reason="time.tzset is required")

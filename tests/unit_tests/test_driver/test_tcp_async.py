@@ -7,16 +7,19 @@ import struct
 from collections import deque
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.driver import _tcpasyncclient
 from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue
 from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError, ProgrammingError, StreamFailureError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
 from tests.helpers import TCP_UINT8_BLOCK as _ROWS
+from tests.helpers import InsertAbort, failing_insert_context
 
 
 class Writer:
@@ -155,6 +158,55 @@ async def test_reader_stream_end(setup, failure):
             assert await asyncio.to_thread(list, source.gen) == []
             assert not case.writer.aborted
         source.close()
+    finally:
+        await case.backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name,minor,retired",
+    [("limit", 6, True), ("limit", 7, False), ("value", 6, False)],
+    ids=["setting-26.6", "setting-26.7", "non-setting-26.6"],
+)
+async def test_packet_read_error_connection_reuse(setup, monkeypatch, name, minor, retired):
+    case = setup()
+    case.backend._builtin_settings = frozenset({"limit"})
+    case.connection.engine.server_hello = {"version_major": 26, "version_minor": minor}
+    ensure = case.backend._ensure_connection
+    replacement = None
+    redialed = asyncio.Event()
+
+    async def connect(exchange):
+        nonlocal replacement
+        if case.backend._connection is None:
+            replacement = setup(backend=case.backend)
+            redialed.set()
+        return await ensure(exchange)
+
+    monkeypatch.setattr(case.backend, "_ensure_connection", connect)
+    try:
+        sql = f"SELECT {{{name}:UInt32}}"
+        context = QueryContext(sql, parameters={name: 13})
+        query = asyncio.create_task(case.backend.execute_query(context, QueryRuntime(), sql))
+        await case.feed([("Exception", (467, "DB::Exception", "Cannot parse query parameter"))])
+        with pytest.raises(DatabaseError, match="Cannot parse query parameter") as error:
+            await asyncio.wait_for(query, 2)
+        assert type(error.value) is DatabaseError
+        assert error.value.code == 467
+
+        if retired:
+            assert case.backend._connection is None
+            assert case.writer.aborted
+        else:
+            assert case.backend._connection is case.connection
+        followup = asyncio.create_task(case.query())
+        if retired:
+            await asyncio.wait_for(redialed.wait(), 2)
+            target = replacement
+        else:
+            target = case
+        await target.feed([("EndOfStream", None)])
+        assert (await asyncio.wait_for(followup, 2)).columns == []
     finally:
         await case.backend.close()
 
@@ -571,6 +623,50 @@ async def test_data_insert_pipelines_upload(setup, monkeypatch, outcome):
                 await asyncio.wait_for(task, 2)
             assert writes == (["query"] if outcome == "wait-mismatch" else ["query", b"first"])
             assert case.writer.aborted
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await case.backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codec", ["python", "rust_strict"])
+@pytest.mark.parametrize("pipelined", [False, True], ids=["wait", "pipelined"])
+async def test_tcp_insert_producer_abort_retires_connection(setup, monkeypatch, codec, pipelined):
+    if codec == "rust_strict":
+        pytest.importorskip("_ch_core")
+    case = setup(timeout=10)
+    dial = AsyncMock(side_effect=AssertionError("Unexpected reconnect"))
+    monkeypatch.setattr(case.backend, "_dial", dial)
+    monkeypatch.setattr(_tcpasyncclient, "TcpAsyncBackend", lambda **kwargs: case.backend)
+    client = _tcpasyncclient.TcpAsyncClient(host="unused", native_codec=codec, compress=False)
+    client.protocol_version = case.connection.revision
+    error = InsertAbort()
+    context = failing_insert_context(error)
+    context._fresh_insert_schema = pipelined
+    engine = case.connection.engine
+    engine.insert = Mock()
+    engine.insert_data = Mock()
+    engine.finish_insert = Mock(side_effect=AssertionError("Unexpected insert terminator"))
+
+    async def insert():
+        with pytest.raises(InsertAbort) as caught:
+            await client.data_insert(context)
+        assert caught.value is error
+
+    task = asyncio.create_task(insert())
+    try:
+        if not pipelined:
+            await case.feed([("InsertSchema", (None, [("n", "UInt8")]))])
+        await asyncio.wait_for(task, timeout=5)
+        dial.assert_not_awaited()
+        engine.insert.assert_called_once()
+        engine.insert_data.assert_called_once_with(_ROWS)
+        engine.finish_insert.assert_not_called()
+        assert case.backend._connection is None
+        assert case.writer.aborted
+        assert context.empty
+        assert context.insert_exception is None
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
