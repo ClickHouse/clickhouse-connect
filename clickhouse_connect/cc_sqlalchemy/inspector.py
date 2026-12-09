@@ -188,7 +188,7 @@ def get_view_definition(connection, view_name: str, schema: str | None = None) -
             text("SELECT as_select FROM system.tables WHERE database = :database AND name = :view_name AND engine IN :engines").bindparams(
                 bindparam("database", type_=String()),
                 bindparam("view_name", type_=String()),
-                bindparam("engines", expanding=True),
+                bindparam("engines", type_=String(), expanding=True),
             )
         ),
         {"database": database, "view_name": view_name, "engines": sorted(VIEW_ENGINE_KINDS)},
