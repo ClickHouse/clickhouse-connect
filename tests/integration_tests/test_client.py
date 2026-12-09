@@ -327,6 +327,31 @@ def test_get_columns_only(param_client, call):
     call(param_client.query, "INSERT INTO test_zero_insert SELECT 1 LIMIT 0")
 
 
+@pytest.mark.local_only
+def test_query_limit_does_not_limit_insert_select(client_factory, call):
+    client = client_factory(query_limit=1)
+    table = f"insert_select_limit_{uuid.uuid4().hex}"
+    call(client.command, f"CREATE TABLE {table} (value UInt64) ENGINE Memory")
+    try:
+        call(client.query, f"INSERT INTO {table} SELECT number FROM numbers(5)")
+        assert call(client.query, f"SELECT value FROM {table} ORDER BY value LIMIT 10").result_rows == [(i,) for i in range(5)]
+        assert call(client.query, f"SELECT value FROM {table} ORDER BY value").result_rows == [(0,)]
+    finally:
+        call(client.command, f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.local_only
+def test_query_limit_does_not_change_inline_insert_data(client_factory, call):
+    client = client_factory(query_limit=2)
+    table = f"inline_insert_limit_{uuid.uuid4().hex}"
+    call(client.command, f"CREATE TABLE {table} (value String) ENGINE Memory")
+    try:
+        call(client.query, f"INSERT INTO {table} FORMAT TabSeparated\nSELECT value_1")
+        assert call(client.query, f"SELECT value FROM {table} LIMIT 10").result_rows == [("SELECT value_1",)]
+    finally:
+        call(client.command, f"DROP TABLE IF EXISTS {table}")
+
+
 @pytest.mark.parametrize(
     "sql, expected_rows, expected_name, expected_type",
     [
