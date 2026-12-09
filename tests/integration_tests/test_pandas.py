@@ -3,7 +3,7 @@ import random
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from io import StringIO
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -115,6 +115,23 @@ def test_pandas_integer_missing_defaults(param_client, call, table_context, dtyp
         rows = call(param_client.query, "SELECT value FROM test_pandas_integer_missing_defaults ORDER BY id").result_rows
         assert rows == [(13,), (None if nullable else 0,), (79,)]
     pd.testing.assert_frame_equal(source, original)
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("inner_type,dtype", [("Int32", "Int32"), ("UInt64", "UInt64"), ("Float64", "float64"), ("Int32", "float64")])
+def test_pandas_nullable_simple_aggregate(param_client, call, inner_type, dtype):
+    table = f"test_pandas_nullable_simple_aggregate_{uuid4().hex}"
+    source = pd.DataFrame({"id": [0, 1, 2], "value": pd.Series([13, None, 79], dtype=dtype)})
+    call(
+        param_client.command,
+        f"CREATE TABLE {table} (id UInt8, value SimpleAggregateFunction(anyLast, Nullable({inner_type}))) ENGINE Memory",
+    )
+    try:
+        call(param_client.insert_df, table, source)
+        rows = call(param_client.query, f"SELECT value FROM {table} ORDER BY id").result_rows
+        assert rows == [(13,), (None,), (79,)]
+    finally:
+        call(param_client.command, f"DROP TABLE {table}")
 
 
 @pytest.mark.local_only
