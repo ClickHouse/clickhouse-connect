@@ -12,9 +12,7 @@ from tests.integration_tests.test_sqlalchemy.test_alembic import ch_name  # noqa
 from tests.integration_tests.test_sqlalchemy.test_skip_indexes import run_sqlalchemy  # noqa: F401
 
 
-def test_dictionary_metadata_lifecycle(run_sqlalchemy, test_db, ch_name, test_config):
-    if test_config.cloud:
-        pytest.skip("Dictionary source references a local table not accessible on Cloud")
+def test_dictionary_metadata_lifecycle(run_sqlalchemy, test_db, ch_name):
     metadata = sa.MetaData(schema=test_db)
     source = sa.Table(
         ch_name("z_dictionary_source"),
@@ -82,9 +80,7 @@ def test_invalid_dictionary_column_sends_no_sql(run_sqlalchemy, test_db, ch_name
     run_sqlalchemy(workflow)
 
 
-def test_dictionary_attribute_reflection(run_sqlalchemy, test_db, ch_name, test_config):
-    if test_config.cloud:
-        pytest.skip("Dictionary source references a local table not accessible on Cloud")
+def test_dictionary_attribute_reflection(run_sqlalchemy, test_db, ch_name):
     dictionary = ch_name("dictionary_attributes")
     source = ch_name("dictionary_attributes_source")
     attributes = [

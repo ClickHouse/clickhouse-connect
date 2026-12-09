@@ -45,9 +45,13 @@ from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
     SummingMergeTree,
 )
 from clickhouse_connect.datatypes.registry import parse_name
+from clickhouse_connect.driver.binding import format_str
+from tests.integration_tests.test_sqlalchemy.conftest import skip_if_sql_security_none_denied
 from tests.integration_tests.test_sqlalchemy.test_view_reflection import reflection_connection  # noqa: F401
 
 logging.getLogger("alembic").setLevel(logging.WARNING)
+
+_SYSTEM_ONE_SOURCE = "CLICKHOUSE(DB 'system' TABLE 'one')"
 
 
 def _name(prefix: str) -> str:
@@ -882,17 +886,17 @@ def test_alembic_autogenerate_text_expression_ttl_round_trip_live(test_engine: E
         assert "ORDER BY (toStartOfDay(timestamp), resource_type, workload_identity, id)" in create_sql
 
 
-def test_alembic_autogenerate_dictionary_round_trip_live(test_engine: Engine, test_db: str, tmp_path: Path, ch_name, test_config):
-    if test_config.cloud:
-        pytest.skip("Dictionary SOURCE references cross-database tables not accessible on Cloud")
+def test_alembic_autogenerate_dictionary_round_trip_live(test_engine: Engine, test_db: str, tmp_path: Path, ch_name):
     dictionary_name = ch_name("alembic_dictionary")
     metadata = MetaData(schema=test_db)
+    query = "SELECT toUInt64(dummy) AS id, 'user_1' AS value FROM system.one"
+    source = f"CLICKHOUSE(QUERY {format_str(query)})"
     Dictionary(
         dictionary_name,
         metadata,
-        Column("id", UInt32),
+        Column("id", UInt64),
         Column("value", String),
-        source="CLICKHOUSE(TABLE 'system.one')",
+        source=source,
         layout="FLAT",
         lifetime="MIN 0 MAX 10",
         primary_key="id",
@@ -918,26 +922,24 @@ def test_alembic_autogenerate_dictionary_round_trip_live(test_engine: Engine, te
     with test_engine.begin() as conn:
         create_sql = conn.execute(text(f"SHOW CREATE DICTIONARY `{test_db}`.`{dictionary_name}`")).scalar()
         assert "PRIMARY KEY id" in create_sql
-        assert "`id` UInt32" in create_sql
-        assert "SOURCE(CLICKHOUSE(TABLE 'system.one'))" in create_sql
+        assert "`id` UInt64" in create_sql
+        assert "`value` String" in create_sql
+        assert f"SOURCE({source})" in create_sql
         assert "LIFETIME(MIN 0 MAX 10)" in create_sql
         assert "LAYOUT(FLAT())" in create_sql
 
 
-def test_alembic_dictionary_downgrade_uses_drop_dictionary_live(test_engine: Engine, test_db: str, tmp_path: Path, ch_name, test_config):
-    if test_config.cloud:
-        pytest.skip("Dictionary SOURCE references cross-database tables not accessible on Cloud")
+def test_alembic_dictionary_downgrade_uses_drop_dictionary_live(test_engine: Engine, test_db: str, tmp_path: Path, ch_name):
     dictionary_name = ch_name("alembic_dictionary")
     metadata = MetaData(schema=test_db)
     Dictionary(
         dictionary_name,
         metadata,
-        Column("id", UInt32),
-        Column("value", String),
-        source="CLICKHOUSE(TABLE 'system.one')",
+        Column("dummy", UInt64),
+        source=_SYSTEM_ONE_SOURCE,
         layout="FLAT",
         lifetime="MIN 0 MAX 10",
-        primary_key="id",
+        primary_key="dummy",
     )
 
     with test_engine.connect() as conn:
@@ -1266,10 +1268,8 @@ def test_alembic_materialized_view_raw_sql_colon_literal_live(test_engine: Engin
         assert rows == [(13, "path\\:tenant")]
 
 
-def test_alembic_dictionary_helpers_live(test_engine: Engine, test_db: str, ch_name, test_config):
+def test_alembic_dictionary_helpers_live(test_engine: Engine, test_db: str, ch_name):
     """create/drop dictionary helpers apply on a live server."""
-    if test_config.cloud:
-        pytest.skip("Dictionary source references a local table not accessible on Cloud")
     source_name = ch_name("alembic_dict_helper_source")
     dictionary_name = ch_name("alembic_dict_helper")
 
@@ -1289,7 +1289,7 @@ def test_alembic_dictionary_helpers_live(test_engine: Engine, test_db: str, ch_n
             lifetime="MIN 0 MAX 10",
             if_not_exists=True,
             schema=test_db,
-            clickhouse_settings={"log_queries": 0},
+            clickhouse_settings={"max_threads": 1},
         )
 
         op.reload_clickhouse_dictionary(dictionary_name, schema=test_db)
@@ -1308,10 +1308,8 @@ def test_alembic_dictionary_helpers_live(test_engine: Engine, test_db: str, ch_n
         assert still_exists == 0
 
 
-def test_alembic_reload_dictionary_live(test_engine: Engine, test_db: str, ch_name, test_config):
+def test_alembic_reload_dictionary_live(test_engine: Engine, test_db: str, ch_name):
     """reload_clickhouse_dictionary issues SYSTEM RELOAD DICTIONARY so a Dictionary construct loads its source data."""
-    if test_config.cloud:
-        pytest.skip("Dictionary reload sources a local table not accessible on Cloud")
     source_name = ch_name("alembic_dict_source")
     dictionary_name = ch_name("alembic_reload_dict")
     metadata = MetaData(schema=test_db)
@@ -1369,25 +1367,27 @@ def test_materialized_view_sql_security(reflection_connection, test_db, ch_name,
         op = Operations(MigrationContext.configure(connection))
         if sink:
             connection.exec_driver_sql(f"CREATE TABLE `{test_db}`.`{sink}` (id UInt32) ENGINE = Memory")
-        op.create_clickhouse_materialized_view(
-            view,
-            sink,
-            "SELECT 13 AS id",
-            schema=test_db,
-            to_schema=test_db if use_target else None,
-            engine=None if use_target else "Memory",
-            refresh=ClickHouseRefresh(after="1 DAY", append=True) if refresh else None,
-            empty=refresh,
-            columns=[Column("id", UInt32)],
-            sql_security=mode,
-            comment="security test",
-        )
+        with skip_if_sql_security_none_denied(mode):
+            op.create_clickhouse_materialized_view(
+                view,
+                sink,
+                "SELECT 13 AS id",
+                schema=test_db,
+                to_schema=test_db if use_target else None,
+                engine=None if use_target else "Memory",
+                refresh=ClickHouseRefresh(after="1 DAY", append=True) if refresh else None,
+                empty=refresh,
+                columns=[Column("id", UInt32)],
+                sql_security=mode,
+                comment="security test",
+            )
         catalog = text("SELECT create_table_query FROM system.tables WHERE database = :db AND name = :name")
         params = {"db": test_db, "name": view}
         stored = connection.execute(catalog, params).scalar_one()
         assert "`id` UInt32" in stored and f"SQL SECURITY {mode}" in stored and "COMMENT 'security test'" in stored
         changed = "DEFINER" if mode == "NONE" else "NONE"
-        op.modify_clickhouse_view_sql_security(view, changed, schema=test_db)
+        with skip_if_sql_security_none_denied(changed):
+            op.modify_clickhouse_view_sql_security(view, changed, schema=test_db)
         assert f"SQL SECURITY {changed}" in connection.execute(catalog, params).scalar_one()
 
     reflection_connection(workflow)

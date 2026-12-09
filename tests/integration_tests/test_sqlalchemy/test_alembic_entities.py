@@ -33,6 +33,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic import (
 from clickhouse_connect.driver.binding import quote_identifier
 
 # ruff: noqa: F811
+from tests.integration_tests.test_sqlalchemy.conftest import skip_if_sql_security_none_denied
 from tests.integration_tests.test_sqlalchemy.test_alembic import ch_name  # noqa: F401
 from tests.integration_tests.test_sqlalchemy.test_view_reflection import reflection_connection  # noqa: F401
 
@@ -177,7 +178,8 @@ def test_materialized_view_round_trip(reflection_connection, test_db, mv_catalog
             if not expected:
                 return
             edit = produce_migrations(context, new_metadata)
-            _run_revision(connection, context, edit.upgrade_ops)
+            with skip_if_sql_security_none_denied(new.sql_security):
+                _run_revision(connection, context, edit.upgrade_ops)
             assert not compare_metadata(context, new_metadata)
             if isinstance(edit.upgrade_ops.ops[0], DropClickHouseMaterializedViewOp):
                 assert "DEFINER = " in stored() and "COMMENT ':word %% {p:T}'" in stored()
