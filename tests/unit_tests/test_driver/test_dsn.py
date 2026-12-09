@@ -50,29 +50,19 @@ def test_explicit_keyword_arguments_override_dsn_query_parameters():
 
 
 @pytest.mark.parametrize(
-    "explicit, dsn_option",
+    "explicit, dsn_option, expected",
     (
-        ({"compression": "zstd"}, "compress=lz4"),
-        ({"compress": "zstd"}, "compression=lz4"),
+        ({"compression": "zstd"}, "compress=lz4", "zstd"),
+        ({"compress": "zstd"}, "compression=lz4", "zstd"),
+        ({"compression": False}, "compress=lz4", False),
+        ({}, "compression=lz4", "lz4"),
+        ({"compression": None}, "compress=lz4", "lz4"),
     ),
 )
-def test_explicit_compress_alias_overrides_other_dsn_spelling(explicit, dsn_option):
+def test_compress_aliases_resolve_explicit_value_over_dsn(explicit, dsn_option, expected):
     kwargs = dict(explicit)
     parse(f"http://host:8123/db?{dsn_option}", kwargs=kwargs)
-    assert kwargs == {"compress": "zstd"}
-
-
-@pytest.mark.parametrize(
-    "explicit, dsn_option",
-    (
-        ({}, "compression=lz4"),
-        ({"compression": None}, "compress=lz4"),
-    ),
-)
-def test_dsn_compress_alias_applies_without_explicit_value(explicit, dsn_option):
-    kwargs = dict(explicit)
-    parse(f"http://host:8123/db?{dsn_option}", kwargs=kwargs)
-    assert kwargs["compress"] == "lz4"
+    assert {k: v for k, v in kwargs.items() if v is not None} == {"compress": expected}
 
 
 def test_none_keyword_argument_falls_through_to_dsn_query_parameter():
