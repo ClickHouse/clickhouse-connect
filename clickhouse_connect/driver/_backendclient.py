@@ -105,6 +105,8 @@ class SyncBackendClient(Client):
             context.insert_exception = None
             if active_source is not None:
                 active_source.close(timeout=None)
+                if active_source.abort is not None:
+                    raise active_source.abort
             context.current_row = 0
             context.current_block = 0
             if threaded:

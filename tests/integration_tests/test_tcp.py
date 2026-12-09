@@ -524,6 +524,29 @@ def test_tcp_parameter_name_matching_setting(tcp_factory):
     assert tcp.query("SELECT {limit:UInt32}", parameters={"limit": 13}).result_rows == [(13,)]
 
 
+@pytest.mark.local_only
+@pytest.mark.parametrize(
+    "sql,parameters,code",
+    [
+        ("SELECT {limit:UInt32}", {"limit": 13}, 26),
+        ("SELECT {limit:String}", {"limit": "'13'"}, 27),
+        ("SELECT {final:String}", {"final": "abc"}, 467),
+    ],
+    ids=["26", "27", "467"],
+)
+def test_tcp_old_server_parameter_collision_keeps_next_operation_working(tcp_client_factory, call, caplog, sql, parameters, code):
+    tcp = tcp_client_factory(query_retries=0)
+    if tcp.min_version("26.7"):
+        pytest.skip("Requires a parameter name collision on ClickHouse before 26.7")
+
+    for _ in range(2):
+        with pytest.raises(DatabaseError) as error:
+            call(tcp.query, sql, parameters=parameters)
+        assert error.value.code == code
+        assert call(tcp.command, "SELECT 79") == 79
+    assert not any("liveness check" in message for message in caplog.messages)
+
+
 def test_tcp_session_timezone(tcp_factory):
     tcp = tcp_factory(native_codec="python", settings={"session_timezone": "Asia/Tokyo"})
     result = tcp.query("SELECT toDateTime(0)", tz_mode="aware")
@@ -962,6 +985,26 @@ def test_tcp_insert_pre_schema_error_keeps_temporary_table(tcp_client_factory, c
 
     assert error.value.code == 60
     assert call(tcp.command, "SELECT n FROM insert_session_data") == 13
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize(
+    "sql,parameters,code",
+    [
+        ("SELECT CAST('[foo]' AS Array(String))", None, 26),
+        ("SELECT {value:UInt32}, CAST('[foo]' AS Array(String))", {"value": 13}, 26),
+    ],
+    ids=["cast", "parameterized-cast"],
+)
+def test_tcp_sql_error_keeps_temporary_table(tcp_client_factory, call, sql, parameters, code):
+    tcp = tcp_client_factory()
+    call(tcp.command, "CREATE TEMPORARY TABLE query_session_data ENGINE = Memory AS SELECT 13 AS n")
+
+    with pytest.raises(DatabaseError) as error:
+        call(tcp.query, sql, parameters=parameters)
+
+    assert error.value.code == code
+    assert call(tcp.command, "SELECT n FROM query_session_data") == 13
 
 
 @pytest.mark.local_only
