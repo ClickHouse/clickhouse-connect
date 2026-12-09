@@ -11,6 +11,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- With `clickhouse-connect-core` 0.3.0 or later, the Rust codec decodes JSON inside Dynamic columns into dictionaries in row and column results, including JSON held in shared storage. Before, it could return the encoded bytes.
 - Synchronous inserts with the Rust codec no longer hang when reading or encoding input data raises `KeyboardInterrupt` or another `BaseException`. The insert raises the original exception.
 - Asynchronous inserts now raise the original exception when reading or encoding input data raises `KeyboardInterrupt` or another `BaseException`. Previously the insert could report success after storing only part of the input.
 - `insert_df` now preserves missing pandas values as NULL in `SimpleAggregateFunction` columns with nullable element types. Previously it could store zeros or NaNs, or raise an error for some element types, such as integers from a float column.

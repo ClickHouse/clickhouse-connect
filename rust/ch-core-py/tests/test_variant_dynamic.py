@@ -360,6 +360,18 @@ _DYNAMIC_TIME = bytes.fromhex(
 _JSON_DESCRIPTOR_TAIL = b"\x00\x80\x08\x20\x00\x00\x00"
 # One JSON value with a single Int64 path: {"value": 79}.
 _JSON_VALUE_79 = b"\x01\x05value\x0a" + struct.pack("<q", 79)
+_JSON_DESCRIPTOR = b"\x30" + _JSON_DESCRIPTOR_TAIL
+_JSON_CELL_79 = _JSON_DESCRIPTOR + _JSON_VALUE_79
+_ARRAY_JSON_CELL = b"\x1e" + _JSON_DESCRIPTOR + b"\x01" + _JSON_VALUE_79
+_JSON_ITEMS = b"\x01\x05items" + _ARRAY_JSON_CELL
+_JSON_ITEMS_EXPECTED = {"items": [{"value": 79}]}
+
+
+def _deep_array_json_cell():
+    nested = b"\x0a" + struct.pack("<q", 79)
+    for _ in range(51):
+        nested = b"\x1e" + _JSON_DESCRIPTOR + b"\x01\x01\x01a" + nested
+    return nested
 
 
 class TestDynamic:
@@ -402,6 +414,9 @@ class TestDynamic:
             # Named Tuple(a Bool, b String)
             b"\x20\x02\x01a\x2d\x01b\x15" + b"\x01" + b"\x01x",
             b"\x26\x15\x02lc",  # LowCardinality(String), no framing
+            _JSON_CELL_79,
+            _JSON_CELL_79[:-8] + struct.pack("<q", 13),
+            _JSON_DESCRIPTOR + _JSON_ITEMS,
             None,
         ]
         expected = [
@@ -411,6 +426,9 @@ class TestDynamic:
             [1, None],
             {"a": True, "b": "x"},
             "lc",
+            {"value": 79},
+            {"value": 13},
+            _JSON_ITEMS_EXPECTED,
             None,
         ]
         batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block(cells))
@@ -448,33 +466,92 @@ class TestDynamic:
         assert list(batch.column_data(0)) == cells
 
     @pytest.mark.parametrize(
-        "cell",
+        "cell, expected",
         [
-            pytest.param(b"\x30" + _JSON_DESCRIPTOR_TAIL + _JSON_VALUE_79, id="JSON"),
-            pytest.param(b"\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01" + _JSON_VALUE_79, id="Array(JSON)"),
             pytest.param(
-                b"\x1e\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x01" + _JSON_VALUE_79,
+                b"\x1e\x1e" + _JSON_DESCRIPTOR + b"\x01\x01" + _JSON_ITEMS,
+                [[_JSON_ITEMS_EXPECTED]],
                 id="Array(Array(JSON))",
             ),
             pytest.param(
-                b"\x1e\x23\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x00" + _JSON_VALUE_79,
+                b"\x1e\x23" + _JSON_DESCRIPTOR + b"\x02\x00" + _JSON_ITEMS + b"\x01",
+                [_JSON_ITEMS_EXPECTED, None],
                 id="Array(Nullable(JSON))",
             ),
             pytest.param(
-                b"\x1f\x02\x0a\x30" + _JSON_DESCRIPTOR_TAIL + struct.pack("<q", 13) + _JSON_VALUE_79,
+                b"\x1f\x02\x0a" + _JSON_DESCRIPTOR + struct.pack("<q", 13) + _JSON_ITEMS,
+                (13, _JSON_ITEMS_EXPECTED),
                 id="Tuple(Int64, JSON)",
             ),
             pytest.param(
-                b"\x27\x15\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x01k" + _JSON_VALUE_79,
+                b"\x27\x15" + _JSON_DESCRIPTOR + b"\x01\x01k" + _JSON_ITEMS,
+                {"k": _JSON_ITEMS_EXPECTED},
                 id="Map(String, JSON)",
             ),
         ],
     )
-    def test_shared_json_cells_stay_bytes(self, cell):
-        # Server-written cells for {"value": 79}. The driver decodes JSON
-        # shared cells itself, so the binding passes them through.
+    def test_dynamic_shared_json_cells_decode(self, cell, expected):
         batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell]))
-        assert list(batch.column_data(0)) == [cell]
+        assert list(batch.column_data(0)) == [expected]
+
+    @pytest.mark.parametrize(
+        "cell, good, expected",
+        [
+            pytest.param(_deep_array_json_cell(), _ARRAY_JSON_CELL, [{"value": 79}], id="depth"),
+            pytest.param(
+                _JSON_DESCRIPTOR + b"\x02\x01a\x01\x0d\x03a.b\x01\x4f",
+                _JSON_CELL_79,
+                {"value": 79},
+                id="overlapping-paths",
+            ),
+        ],
+    )
+    def test_dynamic_shared_json_keeps_undecodable_cells(self, cell, good, expected):
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell, good, cell]))
+        assert list(batch.column_data(0)) == [cell, expected, cell]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_dynamic_typed_json_decodes_its_shared_data(self, nested):
+        type_name = "Array(Dynamic)" if nested else "Dynamic"
+        body = struct.pack("<QB", 2, 1) + _encode_varint_string("JSON(max_dynamic_paths=0)") + bytes(8)
+        body += struct.pack("<QB", 2, 0)
+        if nested:
+            body += struct.pack("<Q", 1)
+        body += struct.pack("<BQ", 0, 1)
+        body += _encode_varint_string("items") + _encode_varint(len(_ARRAY_JSON_CELL)) + _ARRAY_JSON_CELL
+        native = build_native_block_from_bodies([("v", type_name, body)], 1)
+        batch = _ch_core.ColBatch.decode_native(native)
+        expected = [_JSON_ITEMS_EXPECTED] if nested else _JSON_ITEMS_EXPECTED
+        assert list(batch.column_data(0)) == [expected]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_json_dynamic_path_keeps_shared_json_cell(self, nested):
+        type_name = "Array(JSON)" if nested else "JSON"
+        body = struct.pack("<QB", 2, 1) + _encode_varint_string("items")
+        body += struct.pack("<QBQ", 2, 0, 0)
+        if nested:
+            body += struct.pack("<Q", 1)
+        body += b"\x00" + _encode_varint(len(_ARRAY_JSON_CELL)) + _ARRAY_JSON_CELL + bytes(8)
+        native = build_native_block_from_bodies([("v", type_name, body)], 1)
+        batch = _ch_core.ColBatch.decode_native(native)
+        expected = {"items": _ARRAY_JSON_CELL}
+        assert list(batch.column_data(0)) == [[expected] if nested else expected]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_json_shared_data_cell_stays_bytes(self, nested):
+        cell = b"\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01" + _JSON_VALUE_79
+        type_name = "JSON(max_dynamic_paths=0)"
+        expected = {"shared": cell}
+        body = struct.pack("<Q", 2) + b"\x00"
+        if nested:
+            type_name = f"Array({type_name})"
+            expected = [expected]
+            body += struct.pack("<Q", 1)
+        body += struct.pack("<Q", 1)
+        body += _encode_varint_string("shared") + _encode_varint(len(cell)) + cell
+        native = build_native_block_from_bodies([("v", type_name, body)], 1)
+        batch = _ch_core.ColBatch.decode_native(native)
+        assert list(batch.column_data(0)) == [expected]
 
     @pytest.mark.parametrize(
         "cell",

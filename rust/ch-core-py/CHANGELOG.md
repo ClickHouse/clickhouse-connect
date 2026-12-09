@@ -18,6 +18,7 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Bug Fixes
 
+- Fixed Python object output for JSON inside Dynamic columns, including JSON in shared storage and containers that hold JSON. Before, these values returned encoded bytes.
 - Fixed inserts of `Nullable(Tuple(...))` values with `Dynamic` fields, including through `Array`, `Map`, and `SimpleAggregateFunction` wrappers.
 - Native type parsing accepts bare keyword field names such as `values` in `Tuple(values UInt8)`. Previously they could raise `NotImplementedError`.
 - Fixed inserts of `SimpleAggregateFunction(f, Nullable(T))` values inside Array, Tuple, Map, Nested, and Variant columns. Encoding and decoding also support deeply nested `SimpleAggregateFunction` aliases.
