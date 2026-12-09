@@ -342,6 +342,7 @@ def test_low_cardinality_interval(client_factory, call, consume_stream, method, 
     [
         pytest.param(b"\x16\x03x\x00\xff", b"x\x00\xff", id="fixed-string"),
         pytest.param(b"\x19\x09\x02" + (-13).to_bytes(4, "little", signed=True), Decimal("-0.13"), id="decimal"),
+        pytest.param(b"\x30\x00\x80\x08\x20\x00\x00\x00\x01\x05value\x0a" + struct.pack("<q", 79), {"value": 79}, id="json-cell"),
         pytest.param(
             b"\x2c\x08Geometry\x03" + struct.pack("<dd", 1.5, -2.5),
             b"\x2c\x08Geometry\x03" + struct.pack("<dd", 1.5, -2.5),
