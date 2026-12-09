@@ -1,4 +1,4 @@
-"""Metadata declarations for ClickHouse views and SQL functions."""
+"""Metadata declarations for ClickHouse views, materialized views, and SQL functions."""
 
 from __future__ import annotations
 
@@ -8,8 +8,11 @@ from typing import Any, Literal, TypeAlias
 
 from sqlalchemy import Column, MetaData
 
+from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
+from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import TableEngine
+
 _ENTITY_INFO_KEY = "clickhousedb_entities"
-_EntityKey: TypeAlias = tuple[Literal["view", "function"], str | None, str]
+_EntityKey: TypeAlias = tuple[Literal["view", "materialized_view", "function"], str | None, str]
 
 
 def _view_columns(columns: Sequence[Column[Any]] | None) -> tuple[Column[Any], ...] | None:
@@ -30,6 +33,32 @@ def _normalize_sql_security(sql_security: str | None) -> str | None:
     if mode not in ("DEFINER", "INVOKER", "NONE"):
         raise ValueError("sql_security must be DEFINER, INVOKER, or NONE")
     return mode
+
+
+def _normalize_mv_sql_security(sql_security: str | None) -> str | None:
+    mode = _normalize_sql_security(sql_security)
+    if mode == "INVOKER":
+        raise ValueError("SQL SECURITY INVOKER is not supported for materialized views")
+    return mode
+
+
+def _validate_mv_storage(
+    to_table: str | None,
+    to_schema: str | None,
+    engine: TableEngine | str | None,
+    refresh: ClickHouseRefresh | None,
+    empty: bool,
+) -> None:
+    if (to_table is not None) == (engine is not None):
+        raise ValueError("create_clickhouse_materialized_view requires exactly one of to_table or engine")
+    if to_schema is not None and to_table is None:
+        raise ValueError("to_schema requires to_table")
+    if empty and refresh is None:
+        raise ValueError("empty requires refresh")
+    if refresh is not None and not isinstance(refresh, ClickHouseRefresh):
+        raise ValueError("refresh must be a ClickHouseRefresh")
+    if engine is not None and not (isinstance(engine, TableEngine) or isinstance(engine, str) and engine.strip()):
+        raise ValueError("engine must be a TableEngine or a non-empty string")
 
 
 @dataclass(frozen=True)
@@ -64,12 +93,39 @@ class ClickHouseView:
         object.__setattr__(self, "depends_on", _dependencies(self.depends_on))
 
 
-ClickHouseEntity: TypeAlias = ClickHouseFunction | ClickHouseView
+@dataclass(frozen=True)
+class ClickHouseMaterializedView:
+    """A materialized view. A schema of None uses the connection's default database."""
+
+    name: str
+    select: str
+    to_table: str | None = None
+    to_schema: str | None = None
+    engine: TableEngine | str | None = None
+    refresh: ClickHouseRefresh | None = None
+    empty: bool = False
+    comment: str | None = None
+    schema: str | None = None
+    columns: Sequence[Column[Any]] | None = None
+    definer: str | None = None
+    sql_security: str | None = None
+    depends_on: Sequence[ClickHouseEntity] = ()
+
+    def __post_init__(self) -> None:
+        if self.schema == "":
+            raise ValueError("schema must be a database name or None")
+        _validate_mv_storage(self.to_table, self.to_schema, self.engine, self.refresh, self.empty)
+        object.__setattr__(self, "columns", _view_columns(self.columns))
+        object.__setattr__(self, "sql_security", _normalize_mv_sql_security(self.sql_security))
+        object.__setattr__(self, "depends_on", _dependencies(self.depends_on))
+
+
+ClickHouseEntity: TypeAlias = ClickHouseFunction | ClickHouseView | ClickHouseMaterializedView
 
 
 def _dependencies(entities: Sequence[ClickHouseEntity]) -> tuple[ClickHouseEntity, ...]:
     result = tuple(entities)
-    if not all(isinstance(entity, (ClickHouseView, ClickHouseFunction)) for entity in result):
+    if not all(isinstance(entity, ClickHouseEntity) for entity in result):
         raise TypeError("depends_on must contain ClickHouse entity objects")
     return result
 
@@ -77,7 +133,14 @@ def _dependencies(entities: Sequence[ClickHouseEntity]) -> tuple[ClickHouseEntit
 def _entity_key(entity: ClickHouseEntity) -> _EntityKey:
     if isinstance(entity, ClickHouseView):
         return "view", entity.schema, entity.name
+    if isinstance(entity, ClickHouseMaterializedView):
+        return "materialized_view", entity.schema, entity.name
     return "function", None, entity.name
+
+
+def _mv_options(entity: ClickHouseMaterializedView) -> tuple[object, ...]:
+    engine = entity.engine.compile() if isinstance(entity.engine, TableEngine) else entity.engine
+    return entity.to_table, entity.to_schema, engine, entity.refresh, entity.empty, entity.comment
 
 
 def _entities_match(left: ClickHouseEntity | None, right: ClickHouseEntity) -> bool:
@@ -91,7 +154,10 @@ def _entities_match(left: ClickHouseEntity | None, right: ClickHouseEntity) -> b
         return False
     if isinstance(left, ClickHouseFunction) and isinstance(right, ClickHouseFunction):
         return left.expression == right.expression
-    assert isinstance(left, ClickHouseView) and isinstance(right, ClickHouseView)
+    assert not isinstance(left, ClickHouseFunction) and not isinstance(right, ClickHouseFunction)
+    if isinstance(left, ClickHouseMaterializedView) and isinstance(right, ClickHouseMaterializedView):
+        if _mv_options(left) != _mv_options(right):
+            return False
     if (left.select, left.definer, left.sql_security) != (right.select, right.definer, right.sql_security):
         return False
     if left.columns is None or right.columns is None:
@@ -111,9 +177,14 @@ def register_entities(metadata: MetaData, entities: Iterable[ClickHouseEntity]) 
     """Register entities for Alembic autogenerate. MetaData.create_all does not create them."""
     registry: dict[_EntityKey, ClickHouseEntity] = dict(metadata.info.get(_ENTITY_INFO_KEY, {}))
     for entity in entities:
-        if not isinstance(entity, (ClickHouseView, ClickHouseFunction)):
+        if not isinstance(entity, ClickHouseEntity):
             raise TypeError("entities must contain ClickHouse entity objects")
         key = _entity_key(entity)
+        kind, schema, name = key
+        if (kind == "view" and ("materialized_view", schema, name) in registry) or (
+            kind == "materialized_view" and ("view", schema, name) in registry
+        ):
+            raise ValueError(f"Conflicting ClickHouse entity {key!r}")
         previous = registry.setdefault(key, entity)
         if not _entities_match(previous, entity):
             raise ValueError(f"Conflicting ClickHouse entity {key!r}")

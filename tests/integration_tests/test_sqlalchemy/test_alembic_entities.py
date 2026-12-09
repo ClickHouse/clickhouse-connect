@@ -1,3 +1,6 @@
+from dataclasses import replace
+from io import StringIO
+
 import pytest
 import sqlalchemy as sa
 from alembic.autogenerate import compare_metadata, produce_migrations, render_python_code
@@ -5,14 +8,24 @@ from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Column, MetaData, event, literal_column, text
 
-from clickhouse_connect.cc_sqlalchemy import ClickHouseFunction, ClickHouseView, register_entities, types
+from clickhouse_connect.cc_sqlalchemy import (
+    ClickHouseFunction,
+    ClickHouseMaterializedView,
+    ClickHouseRefresh,
+    ClickHouseView,
+    register_entities,
+    types,
+)
 from clickhouse_connect.cc_sqlalchemy.alembic import (
     DROP_UNDECLARED_FUNCTIONS_OPT,
+    DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT,
     DROP_UNDECLARED_VIEWS_OPT,
     ENTITY_SCRATCH_VIEWS_OPT,
     CreateClickHouseFunctionOp,
+    CreateClickHouseMaterializedViewOp,
     CreateClickHouseViewOp,
     DropClickHouseFunctionOp,
+    DropClickHouseMaterializedViewOp,
     DropClickHouseViewOp,
     EntityComparisonError,
     include_object,
@@ -41,6 +54,304 @@ def _metadata(*entities):
     metadata = MetaData()
     register_entities(metadata, entities)
     return metadata
+
+
+@pytest.fixture
+def mv_catalog(ch_name):
+    name, source, target, alternate = (ch_name(f"cc_mv_{kind}") for kind in ("view", "source", "target", "alternate"))
+
+    def create(connection, *tables):
+        for table in tables:
+            connection.exec_driver_sql(f"CREATE TABLE {table} (n UInt8, tag String) ENGINE = MergeTree ORDER BY n")
+
+    def cleanup(connection):
+        connection.exec_driver_sql(f"DROP VIEW IF EXISTS {name} SYNC")
+        for table in (source, target, alternate):
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table} SYNC")
+
+    return name, source, target, alternate, create, cleanup
+
+
+def _run_revision(connection, context, revision, *, offline=False):
+    out = StringIO()
+    runner = Operations(
+        MigrationContext.configure(dialect=connection.dialect, opts={"as_sql": True, "output_buffer": out}) if offline else context
+    )
+    source = render_python_code(revision, migration_context=context)
+    namespace = {
+        "op": runner,
+        "sa": sa,
+        "ClickHouseRefresh": ClickHouseRefresh,
+        "UInt8": types.UInt8,
+        "UInt16": types.UInt16,
+        "Nullable": types.Nullable,
+        "String": types.String,
+    }
+    exec("def run():\n" + source, namespace)
+    namespace["run"]()
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("to_query", ["modify_clickhouse_materialized_view_query"]),
+        ("inner_query", ["modify_clickhouse_materialized_view_query"]),
+        ("refresh_schedule", ["modify_clickhouse_materialized_view_refresh"]),
+        ("refresh_settings_order", ["modify_clickhouse_materialized_view_refresh"]),
+        ("refresh_replicas_spelling", ["modify_clickhouse_materialized_view_refresh"]),
+        ("security", ["modify_clickhouse_view_sql_security"]),
+        ("no_security", None),
+        ("target", ["drop_clickhouse_materialized_view", "create_clickhouse_materialized_view"]),
+        ("columns", ["drop_clickhouse_materialized_view", "create_clickhouse_materialized_view"]),
+        ("append", ["drop_clickhouse_materialized_view", "create_clickhouse_materialized_view"]),
+        ("all_replicas", ["drop_clickhouse_materialized_view", "create_clickhouse_materialized_view"]),
+        ("regular_to_refresh", ["drop_clickhouse_materialized_view", "create_clickhouse_materialized_view"]),
+        ("to_inner", None),
+        ("inner_to", None),
+        ("inner_columns", None),
+        ("ignored", []),
+    ],
+)
+def test_materialized_view_round_trip(reflection_connection, test_db, mv_catalog, change, expected):
+    name, source, target, alternate, create_tables, cleanup = mv_catalog
+    select = f"SELECT n, concat(tag, ':word %% {{p:T}}') AS tag FROM {source}"
+    mode = {} if change == "no_security" else {"definer": "CURRENT_USER", "sql_security": "DEFINER"}
+    form = {"engine": "MergeTree ORDER BY n"} if change.startswith("inner_") else {"to_table": target}
+    refresh = ClickHouseRefresh(every="1 DAY", settings={"refresh_retries": 2, "refresh_retry_initial_backoff_ms": 110})
+    if change == "refresh_schedule":
+        refresh = replace(refresh, depends_on=((test_db, f"{name}-:word%{{p:T}}"),))
+    refreshable = change.startswith("refresh_") or change in ("append", "all_replicas")
+    old = ClickHouseMaterializedView(
+        name, select, **form, **mode, comment=":word %% {p:T}", refresh=refresh if refreshable else None, empty=refreshable
+    )
+    columns = [Column("n", types.UInt16), Column("tag", types.String)]
+    edits = {
+        "to_query": {"select": select.replace("concat(tag", "concat(upper(tag)")},
+        "inner_query": {"select": select.replace("concat(tag", "concat(upper(tag)")},
+        "refresh_schedule": {"refresh": replace(refresh, every="2 DAYS")},
+        "refresh_settings_order": {"refresh": replace(refresh, settings=dict(reversed(list(refresh.settings.items()))))},
+        "refresh_replicas_spelling": {"refresh": replace(refresh, settings={"all_replicas": "false"})},
+        "security": {"sql_security": "NONE", "definer": None},
+        "no_security": {"sql_security": "DEFINER", "definer": "CURRENT_USER"},
+        "target": {"to_table": alternate},
+        "columns": {"columns": columns},
+        "append": {"refresh": replace(refresh, append=True)},
+        "all_replicas": {"refresh": replace(refresh, settings={"all_replicas": 1})},
+        "regular_to_refresh": {"refresh": refresh, "empty": True},
+        "to_inner": {"to_table": None, "engine": "MergeTree ORDER BY n"},
+        "inner_to": {"to_table": target, "engine": None},
+        "inner_columns": {"columns": [Column("n", types.Nullable(types.UInt8)), Column("tag", types.String)]},
+        "ignored": {"engine": "Memory", "comment": "changed"},
+    }
+    if change == "ignored":
+        old = replace(old, to_table=None, engine="MergeTree ORDER BY n", refresh=replace(refresh, append=True), empty=True)
+        edits[change]["empty"] = False
+    new = replace(old, **edits[change])
+    if expected and expected[0] == "drop_clickhouse_materialized_view":
+        new = replace(new, definer=None, sql_security=None, comment=None)
+
+    def check(connection):
+        context = _context(connection, {name})
+        old_metadata, new_metadata = _metadata(old), _metadata(new)
+        runner = Operations(context)
+
+        def stored():
+            return connection.execute(
+                text("SELECT create_table_query FROM system.tables WHERE database = currentDatabase() AND name = :name"), {"name": name}
+            ).scalar_one()
+
+        try:
+            create_tables(connection, source, target, *([alternate] if change == "target" else []))
+            initial = produce_migrations(context, old_metadata)
+            assert isinstance(initial.upgrade_ops.ops[0], CreateClickHouseMaterializedViewOp)
+            assert isinstance(initial.downgrade_ops.ops[0], DropClickHouseMaterializedViewOp)
+            _run_revision(connection, context, initial.upgrade_ops)
+            original_sql = stored()
+            assert not compare_metadata(context, old_metadata)
+            if expected is None:
+                with pytest.raises(EntityComparisonError, match="no security clause" if change == "no_security" else "inner-engine"):
+                    produce_migrations(context, new_metadata)
+                return
+            assert [diff[0] for diff in compare_metadata(context, new_metadata)] == expected
+            if not expected:
+                return
+            edit = produce_migrations(context, new_metadata)
+            _run_revision(connection, context, edit.upgrade_ops)
+            assert not compare_metadata(context, new_metadata)
+            if isinstance(edit.upgrade_ops.ops[0], DropClickHouseMaterializedViewOp):
+                assert "DEFINER = " in stored() and "COMMENT ':word %% {p:T}'" in stored()
+            if expected[0] == "drop_clickhouse_materialized_view":
+                assert original_sql + ";" in _run_revision(connection, context, edit.downgrade_ops, offline=True)
+            elif change == "refresh_schedule":
+                old_refresh = original_sql[original_sql.index("REFRESH ") : original_sql.index(" TO ")]
+                assert f"MODIFY {old_refresh};" in _run_revision(connection, context, edit.downgrade_ops, offline=True)
+            _run_revision(connection, context, edit.downgrade_ops)
+            assert not compare_metadata(context, old_metadata)
+            assert stored() == original_sql
+            if change == "inner_query":
+                drop_context = _context(connection, {name}, **{DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT: True})
+                removal = produce_migrations(drop_context, _metadata())
+                (drop,) = removal.upgrade_ops.ops
+                assert isinstance(drop, DropClickHouseMaterializedViewOp)
+                runner.invoke(drop)
+                assert original_sql + ";" in _run_revision(connection, drop_context, removal.downgrade_ops, offline=True)
+                _run_revision(connection, drop_context, removal.downgrade_ops)
+                assert stored() == original_sql
+        finally:
+            cleanup(connection)
+
+    reflection_connection(check)
+
+
+def test_refresh_dependency_uses_session_database_in_alter(reflection_connection, test_db, ch_name, mv_catalog):
+    name, source, target, _, create_tables, cleanup = mv_catalog
+    schema = ch_name("cc_mv_schema")
+    upstream = ch_name("cc_mv_upstream")
+    select = f"SELECT n, tag FROM {quote_identifier(test_db)}.{source}"
+    refresh = ClickHouseRefresh(every="1 DAY")
+    first = ClickHouseMaterializedView(upstream, select, to_table=target, refresh=refresh, empty=True)
+    second = ClickHouseMaterializedView(
+        name, select, schema=schema, to_table=target, to_schema=test_db, refresh=replace(refresh, append=True), empty=True
+    )
+    edited = replace(second, refresh=replace(second.refresh, depends_on=(upstream,)))
+
+    def check(connection):
+        context = _context(connection, {name, upstream})
+        try:
+            connection.exec_driver_sql(f"CREATE DATABASE {schema}")
+            create_tables(connection, source, target)
+            initial = produce_migrations(context, _metadata(first, second))
+            _run_revision(connection, context, initial.upgrade_ops)
+            metadata = _metadata(first, edited)
+            migration = produce_migrations(context, metadata)
+            (alter,) = migration.upgrade_ops.ops
+            _run_revision(connection, context, migration.upgrade_ops)
+            stored = connection.execute(
+                text("SELECT create_table_query FROM system.tables WHERE database = :db AND name = :name"),
+                {"db": schema, "name": name},
+            ).scalar_one()
+            assert f"DEPENDS ON {test_db}.{upstream}" in stored
+            assert alter.refresh.depends_on == ((test_db, upstream),)
+            assert not compare_metadata(context, metadata)
+        finally:
+            connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {schema} SYNC")
+            connection.exec_driver_sql(f"DROP VIEW IF EXISTS {upstream} SYNC")
+            cleanup(connection)
+
+    reflection_connection(check)
+
+
+def test_inner_engine_materialized_view_without_object_filter(reflection_connection, ch_name):
+    name = ch_name("cc_inner_mv")
+    select = "SELECT toUInt8(13) AS n"
+    declaration = ClickHouseMaterializedView(name, select, engine="Memory")
+
+    def check(connection):
+        context = _context(
+            connection,
+            {name},
+            include_name=lambda candidate, kind, _: kind == "schema" or candidate == name or (candidate or "").startswith(".inner"),
+            include_object=None,
+        )
+        runner = Operations(context)
+        try:
+            runner.invoke(CreateClickHouseMaterializedViewOp(name, None, select, engine="Memory"))
+            assert not compare_metadata(context, _metadata(declaration))
+        finally:
+            runner.invoke(DropClickHouseMaterializedViewOp(name, if_exists=True))
+
+    reflection_connection(check)
+
+
+@pytest.mark.parametrize(
+    "option,registered,bundled,filtered,expected",
+    [
+        (None, False, True, None, []),
+        (None, True, True, None, ["drop_clickhouse_materialized_view", "create_clickhouse_materialized_view"]),
+        (True, False, False, None, ["drop_clickhouse_materialized_view"]),
+        (False, True, False, None, ["create_clickhouse_materialized_view"]),
+        (True, False, True, "name", []),
+        (True, False, True, "object", []),
+    ],
+)
+def test_undeclared_materialized_view(reflection_connection, ch_name, mv_catalog, option, registered, bundled, filtered, expected):
+    name, _, target, _, create_tables, cleanup = mv_catalog
+    new_name = ch_name("cc_mv_new")
+    select = "SELECT toUInt8(13) AS n, 'new' AS tag"
+    calls = []
+
+    def name_filter(name_, kind, parents):
+        if kind == "materialized_view":
+            calls.append((kind, name_, parents["schema_name"]))
+            return filtered != "name"
+        return kind == "schema" or (name_ == name and kind == "table")
+
+    def object_filter(entity, name_, kind, reflected, compare_to):
+        if kind == "materialized_view":
+            assert isinstance(entity, ClickHouseMaterializedView)
+            calls.append((reflected, name_, entity.to_table, compare_to))
+            return filtered != "object"
+        return include_object(entity, name_, kind, reflected, compare_to) if bundled else True
+
+    def check(connection):
+        try:
+            create_tables(connection, target)
+            context = _context(connection, {name, new_name})
+            Operations(context).invoke(CreateClickHouseMaterializedViewOp(name, target, select))
+            context = _context(
+                connection,
+                {name, new_name},
+                include_name=name_filter,
+                include_object=object_filter,
+                **({DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT: option} if option is not None else {}),
+            )
+            metadata = _metadata(*([ClickHouseMaterializedView(new_name, select, to_table=target)] if registered else []))
+            assert [diff[0] for diff in compare_metadata(context, metadata)] == expected
+            if filtered == "name":
+                assert calls == [("materialized_view", name, None)]
+            elif filtered == "object":
+                assert calls == [("materialized_view", name, None), (True, name, target, None)]
+        finally:
+            cleanup(connection)
+
+    reflection_connection(check)
+
+
+@pytest.mark.parametrize("upstream_first_by_name", [False, True])
+def test_materialized_view_refresh_dependency_round_trip(reflection_connection, test_db, ch_name, mv_catalog, upstream_first_by_name):
+    name, source, target, alternate, create_tables, cleanup = mv_catalog
+    upstream = ch_name("aa_mv_upstream" if upstream_first_by_name else "zz_mv_upstream")
+    select = f"SELECT n, tag FROM {source}"
+    first = ClickHouseMaterializedView(upstream, select, to_table=target, refresh=ClickHouseRefresh(every="1 DAY"), empty=True)
+    second = ClickHouseMaterializedView(
+        name, select, to_table=target, refresh=ClickHouseRefresh(every="1 DAY", depends_on=(upstream,), append=True), empty=True
+    )
+
+    def check(connection):
+        context = _context(connection, {name, upstream})
+        old = _metadata(second, first)
+        try:
+            create_tables(connection, source, target, alternate)
+            initial = produce_migrations(context, old)
+            assert [op.name for op in initial.upgrade_ops.ops] == [upstream, name]
+            _run_revision(connection, context, initial.upgrade_ops)
+            for spelling in (f"{test_db}.{upstream}", (test_db, upstream)):
+                equivalent = replace(second, refresh=replace(second.refresh, depends_on=(spelling,)))
+                assert not compare_metadata(context, _metadata(equivalent, first))
+            edited = _metadata(replace(second, to_table=alternate), replace(first, to_table=alternate))
+            edit = produce_migrations(context, edited)
+            assert [op.name for op in edit.upgrade_ops.ops] == [name, upstream, upstream, name]
+            _run_revision(connection, context, edit.upgrade_ops)
+            assert not compare_metadata(context, edited)
+            _run_revision(connection, context, edit.downgrade_ops)
+            assert not compare_metadata(context, old)
+        finally:
+            connection.exec_driver_sql(f"DROP VIEW IF EXISTS {name} SYNC")
+            connection.exec_driver_sql(f"DROP VIEW IF EXISTS {upstream} SYNC")
+            cleanup(connection)
+
+    reflection_connection(check)
 
 
 @pytest.mark.parametrize("kind", ["view", "function"])
