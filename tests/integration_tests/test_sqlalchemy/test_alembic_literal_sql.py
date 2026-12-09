@@ -102,9 +102,7 @@ def test_materialized_view_literal_sql(run_sqlalchemy, test_db, ch_name, engine_
 
 
 @pytest.mark.parametrize("percent_identifiers", [False, True])
-def test_dictionary_literal_sql(run_sqlalchemy, test_db, ch_name, test_config, percent_identifiers):
-    if test_config.cloud:
-        pytest.skip("Dictionary query uses the local ClickHouse server")
+def test_dictionary_literal_sql(run_sqlalchemy, test_db, ch_name, percent_identifiers):
     suffix = " `\\ % %% %s %(name)s" if percent_identifiers else ""
     name = ch_name("literal_dictionary" + suffix)
     key, label = "id" + suffix, "value" + suffix
