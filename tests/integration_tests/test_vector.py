@@ -235,7 +235,7 @@ def test_qbit_dimension_mismatch_error(param_client: Client, call, table_context
     with table_context("dim_test", ["id Int32", "vec QBit(Float32, 8)"]):
         wrong_data = [(1, [1.0, 2.0, 3.0, 4.0, 5.0])]
 
-        expected = DataError if test_config.native_codec == "rust" else ValueError
+        expected = DataError if test_config.native_codec != "python" else ValueError
         with pytest.raises(expected) as exc_info:
             call(param_client.insert, "dim_test", wrong_data)
 

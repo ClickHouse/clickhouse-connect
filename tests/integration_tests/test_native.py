@@ -257,7 +257,7 @@ def test_empty_tuple_inserts(param_client: Client, call, table_context: Callable
     with table_context("empty_tuple_root", ["value Tuple()"], order_by="tuple()"):
         call(param_client.insert, "empty_tuple_root", [[()], [()], [()]])
         assert call(param_client.query, "SELECT value FROM empty_tuple_root").result_rows == [((),), ((),), ((),)]
-        if test_config.native_codec == "rust":
+        if test_config.native_codec != "python":
             request.node.add_marker(
                 pytest.mark.xfail(strict=True, raises=AssertionError, reason="Rust uses a different Tuple() error message")
             )

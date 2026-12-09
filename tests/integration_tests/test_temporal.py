@@ -264,7 +264,7 @@ def test_nullable_time_columns(param_client, call, table_context):
 )
 def test_time_out_of_range_values(param_client, call, table_context, test_config: TestConfig, invalid_value: Any, rust_match: str):
     """Test that the client rejects out-of-range Time values."""
-    expected, match = (DataError, rust_match) if test_config.native_codec == "rust" else (ValueError, "out of range")
+    expected, match = (DataError, rust_match) if test_config.native_codec != "python" else (ValueError, "out of range")
     with table_context(TABLE_NAME, STANDARD_TIME_TABLE_SCHEMA, settings={"enable_time_time64_type": 1}):
         rows = [create_test_row(0, invalid_value)]
         with pytest.raises(expected, match=match):
@@ -281,7 +281,7 @@ def test_time_out_of_range_values(param_client, call, table_context, test_config
 )
 def test_invalid_time_formats(param_client, call, table_context, test_config: TestConfig, time_val: str, time64_val: str):
     """Test that the client rejects invalid time formats."""
-    expected = DataError if test_config.native_codec == "rust" else ValueError
+    expected = DataError if test_config.native_codec != "python" else ValueError
     with table_context(TABLE_NAME, STANDARD_TIME_TABLE_SCHEMA, settings={"enable_time_time64_type": 1}):
         rows = [create_nullable_test_row(0, t=time_val, t64_us=time64_val, t64_ns=time64_val)]
         with pytest.raises(expected):
@@ -557,7 +557,7 @@ def test_time64_extended_scale_insert_df(param_client, call, table_context):
 def test_time64_nat_into_non_nullable_insert_df_rejected(param_client, call, table_context, test_config: TestConfig, values):
     """NaT aimed at a non-nullable Time64 column reports the NaT rather than emitting a short block."""
     table = "temp_time64_nat_non_nullable_test"
-    if test_config.native_codec == "rust":
+    if test_config.native_codec != "python":
         expected, match = DataError, r"is NaT but Time64\(3\) is not Nullable"
     else:
         expected, match = ValueError, "NaT out of range"

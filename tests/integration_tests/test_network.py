@@ -87,7 +87,7 @@ def test_ipv6_read_as_string(param_client: Client, call, table_context: Callable
 
 def test_ipv6_insert_invalid_fails(param_client: Client, call, table_context: Callable, test_config: TestConfig):
     """Test that the client correctly rejects an invalid IPv6 string."""
-    if test_config.native_codec == "rust":
+    if test_config.native_codec != "python":
         expected, match = DataError, "cannot be converted to IPv6"
     else:
         expected, match = ValueError, "Failed to parse 'not a valid ip address'"
