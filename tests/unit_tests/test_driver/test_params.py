@@ -1572,11 +1572,18 @@ def test_finalize_query_map_literal_only_in_values_data(query, parameters, expec
             "INSERT INTO FUNCTION null('m Map(String, UInt8)') VALUES (%(m)s)",
             "INSERT INTO FUNCTION null('m Map(String, UInt8)') VALUES ({'a':1})",
         ),
-        ("INSERT INTO t FROM values('m Map(String, UInt8)', %(m)s)", "INSERT INTO t FROM values('m Map(String, UInt8)', map('a', 1))"),
+        (
+            "INSERT INTO FUNCTION `null`('m Map(String, UInt8)') VALUES (%(m)s)",
+            "INSERT INTO FUNCTION `null`('m Map(String, UInt8)') VALUES ({'a':1})",
+        ),
+        (
+            "INSERT INTO FUNCTION file('f', 'Values', 'from String, m Map(String, UInt8)') PARTITION BY from VALUES ('a', %(m)s)",
+            "INSERT INTO FUNCTION file('f', 'Values', 'from String, m Map(String, UInt8)') PARTITION BY from VALUES ('a', {'a':1})",
+        ),
     ],
 )
 def test_finalize_query_reads_the_insert_target_as_a_name(query, expected):
-    # Keywords are not reserved, so a table or database can be named select, with, values or format
+    # Keywords are not reserved, so a table, database, function or column can be named select, with, values, format or from
     assert finalize_query(query, {"m": {"a": 1}}) == expected
 
 

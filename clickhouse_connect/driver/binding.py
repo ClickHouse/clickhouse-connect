@@ -1017,11 +1017,13 @@ def _insert_target_end(query: str, index: int, heredoc_ends: dict[str, int]) -> 
     token, start, end = _next_significant_token(query, index, heredoc_ends)
     if token == _SQL_TOKEN_WORD and query[start:end].upper() == "TABLE":
         token, start, end = _next_significant_token(query, end, heredoc_ends)
-    if token == _SQL_TOKEN_WORD and query[start:end].upper() == "FUNCTION":
+    function = token == _SQL_TOKEN_WORD and query[start:end].upper() == "FUNCTION"
+    if function:
         token, start, end = _next_significant_token(query, end, heredoc_ends)
-        return end if token == _SQL_TOKEN_WORD else -1
     if token not in (_SQL_TOKEN_WORD, _SQL_TOKEN_OTHER):
         return -1
+    if function:
+        return end
     dot, dot_start, dot_end = _next_significant_token(query, end, heredoc_ends)
     if dot == _SQL_TOKEN_OTHER and query[dot_start:dot_end] == ".":
         token, start, end = _next_significant_token(query, dot_end, heredoc_ends)
@@ -1055,7 +1057,7 @@ def _insert_values_start(query: str) -> int:
                         return -1
             elif word == "VALUES":
                 return token_end
-            elif word in ("SELECT", "WITH", "FROM") or previous == "FORMAT":
+            elif word in ("SELECT", "WITH") or previous == "FORMAT":
                 return -1
             previous = word
         index = token_end
