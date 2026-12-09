@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver import rustnumpy
+from clickhouse_connect.driver import rustcodec, rustnumpy
 from clickhouse_connect.driver.npquery import NumpyResult
 from clickhouse_connect.driver.query import QueryContext
 
@@ -388,9 +388,13 @@ def test_nested_nullable_integer_alias_dataframe(core, leaf, extended, chunks, d
 def test_nullable_numeric_dataframe_boundary(core, monkeypatch, block_count, streaming, extended):
     np = pytest.importorskip("numpy")
     pd = pytest.importorskip("pandas")
-    type_names = ["Nullable(UInt64)", "Nullable(Float32)", "Nullable(Bool)", "Array(Int32)"]
+    type_names = ["Nullable(UInt64)", "Nullable(Float32)", "Nullable(Bool)"]
+    columns = [[2**64 - 1, None, 2**63 + 13], [-0.0, None, float("nan")], [True, None, False]]
+    leaf_materializer = getattr(core, "LEAF_MATERIALIZER_API_VERSION", 0) >= rustcodec.LEAF_MATERIALIZER_API_VERSION
+    if leaf_materializer:
+        type_names.append("Array(Int32)")
+        columns.append([[13], [], [79]])
     types = [get_from_name(name) for name in type_names]
-    columns = [[2**64 - 1, None, 2**63 + 13], [-0.0, None, float("nan")], [True, None, False], [[13], [], [79]]]
     context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended)
     converters = rustnumpy._build_converters(types, context)
     monkeypatch.setattr(rustnumpy.options, "arrow", None)
@@ -400,7 +404,7 @@ def test_nullable_numeric_dataframe_boundary(core, monkeypatch, block_count, str
             batch = _batch(core, type_names, [column[rows] for column in columns])
             yield rustnumpy._convert_block(batch, converters)
 
-    result = NumpyResult(blocks(), ("c0", "c1", "c2", "c3"), tuple(types), [typ.np_type for typ in types])
+    result = NumpyResult(blocks(), tuple(f"c{index}" for index in range(len(types))), tuple(types), [typ.np_type for typ in types])
     pieces = []
     if streaming:
         with result.df_stream as stream:
@@ -419,7 +423,8 @@ def test_nullable_numeric_dataframe_boundary(core, monkeypatch, block_count, str
         pd.testing.assert_series_equal(frame["c0"], expected, check_names=False)
     assert np.signbit(frame["c1"].iloc[0])
     assert list(frame["c2"]) == columns[2]
-    assert list(frame["c3"]) == columns[3]
+    if leaf_materializer:
+        assert list(frame["c3"]) == columns[3]
     frame.iloc[0, 0] = 79
     frame.iloc[1, 1] = 13.5
     frame.iloc[1, 2] = True
