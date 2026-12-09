@@ -29,6 +29,22 @@ def catalog_prefix():
     return f"cc_reflection_limit_{uuid.uuid4().hex}"
 
 
+def test_insert_from_select_preserves_rows_with_query_limit(run_sqlalchemy):  # noqa: F811
+    table_name = f"cc_insert_select_limit_{uuid.uuid4().hex}"
+    table = sa.table(table_name, sa.column("value", UInt32()))
+
+    def check(connection):
+        connection.exec_driver_sql(f"CREATE TABLE {table_name} (value UInt32) ENGINE Memory")
+        try:
+            source = sa.select(sa.column("number")).select_from(sa.text("numbers(5)"))
+            connection.execute(table.insert().from_select(["value"], source))
+            assert connection.exec_driver_sql(f"SELECT count() FROM {table_name}").scalar() == 5
+        finally:
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {table_name}")
+
+    run_sqlalchemy(check, connect_args={"query_limit": 1})
+
+
 @pytest.mark.parametrize(
     ("kind", "definition", "method"),
     [
