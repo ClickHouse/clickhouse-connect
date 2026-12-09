@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterable, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from contextvars import copy_context
@@ -1010,7 +1010,14 @@ class AsyncBackendClient(Client):
         serializer_error: Exception | None = None
 
         active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop, maxsize=10)
-        active_source.start_producer()
+        if not native:
+            active_source.start_producer()
+
+        async def native_body() -> AsyncGenerator[bytes, None]:
+            active_source.start_producer()
+            async with aclosing(active_source.async_generator()) as blocks:
+                async for block in blocks:
+                    yield block
 
         async def rebuild_body():
             nonlocal active_source, serializer_error
@@ -1029,12 +1036,11 @@ class AsyncBackendClient(Client):
         caught: BaseException | None = None
         try:
             try:
-                body = active_source.async_generator()
                 if native:
-                    async with aclosing(body):
+                    async with aclosing(native_body()) as body:
                         summary = await self._backend.execute_data_insert(context, runtime, body, rebuild_body)
                 else:
-                    summary = await self._backend.execute_data_insert(context, runtime, body, rebuild_body)
+                    summary = await self._backend.execute_data_insert(context, runtime, active_source.async_generator(), rebuild_body)
             except BaseException as ex:
                 caught = ex
                 await active_source.close()

@@ -690,8 +690,6 @@ class TcpSyncBackend:
                 for kind, _ in self._insert_events(exchange, conn):
                     if kind == "EndOfStream":
                         if final:
-                            if exchange.pipelined:
-                                exchange.completed = bool(conn.engine.reusable)
                             return True
                         break
             except _TransportError:
@@ -738,7 +736,6 @@ class TcpSyncBackend:
                         if kind == "EndOfStream":
                             if not final:
                                 raise OperationalError("TCP insert ended before the client finished the upload") from None
-                            exchange.completed = bool(conn.engine.reusable)
                             return True
             except ssl.SSLEOFError as ex:
                 raise _TransportError(f"TCP write failed: {ex}") from ex

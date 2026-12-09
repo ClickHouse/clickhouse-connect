@@ -66,8 +66,9 @@ async def test_tcp_insert_serializer_error_precedence(monkeypatch, backend_error
     client, context, sources = make_client_context(monkeypatch, tcp, body_closed=body_closed)
 
     async def execute_data_insert(_context, _runtime, body, _retry_body):
-        assert sources[-1].started
+        assert not sources[-1].started
         assert await anext(body) == b"block"
+        assert sources[-1].started
         sources[-1].insert_exception = serializer_error
         raise backend_error
 
