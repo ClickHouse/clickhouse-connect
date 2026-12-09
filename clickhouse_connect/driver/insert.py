@@ -34,6 +34,8 @@ class InsertContext(BaseQueryContext):
     Reusable Argument/parameter object for inserts.
     """
 
+    _fresh_insert_schema = False
+
     def __init__(
         self,
         table: str,

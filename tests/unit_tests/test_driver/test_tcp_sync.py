@@ -1542,6 +1542,136 @@ def test_data_insert_pre_schema_error_keeps_connection(scripted):
     assert _query(backend).summary == {"query_id": _QUERY_ID}
 
 
+@pytest.mark.parametrize("outcome", ["success", "mismatch", "exception", "exception-before-data", "write-error", "backpressure", "end"])
+def test_data_insert_pipelines_upload(scripted, monkeypatch, outcome):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    context._fresh_insert_schema = True
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    query_received = Event()
+    blocked = Event()
+    packet = b"\x02\x00" + _ROWS
+    terminator = b"\x02\x00" + _EMPTY
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        query_received.set()
+        if outcome == "backpressure":
+            assert blocked.wait(timeout=2)
+        elif outcome != "exception-before-data":
+            assert _read_exact(sock, len(packet)) == packet
+        if outcome in ("success", "mismatch"):
+            assert _read_exact(sock, len(packet)) == packet
+            assert _read_exact(sock, len(terminator)) == terminator
+            schema = _HEADER if outcome == "success" else _block(0, ("other", "UInt16", b""))
+            sock.sendall(_data(schema) + _END)
+            return
+        response = _END if outcome == "end" else _exception(60, "Table does not exist")
+        sock.sendall(response)
+        assert sock.recv(1) == b""
+
+    closed = peer(respond, on_recv=lambda _: None)
+    backend.connect()
+    conn = backend._connection
+    if outcome in ("write-error", "backpressure"):
+        send = conn.sock.send
+
+        def write(data):
+            if outcome == "backpressure" and bytes(data) == packet:
+                blocked.set()
+                raise BlockingIOError("send buffer is full")
+            sent = send(data)
+            if outcome == "write-error" and bytes(data) == packet:
+                raise BrokenPipeError("peer closed during the upload")
+            return sent
+
+        monkeypatch.setattr(conn.sock, "send", write)
+
+    def body():
+        assert query_received.wait(timeout=2)
+        if outcome != "exception-before-data":
+            yield _ROWS
+        if outcome in ("exception", "exception-before-data", "end"):
+            # Wait until the peer has replied, without reading the reply here.
+            assert select([conn.sock], [], [], 2)[0]
+        yield _ROWS
+
+    def execute():
+        return backend.execute_data_insert(context, runtime, body(), lambda: pytest.fail("Unexpected retry"))
+
+    if outcome in ("success", "mismatch"):
+        assert execute()["written_rows"] == "2"
+        assert backend._connection is conn
+    else:
+        error_type, match = (
+            (OperationalError, "ended before the server sent a schema") if outcome == "end" else (DatabaseError, "Table does not exist")
+        )
+        with pytest.raises(error_type, match=match):
+            execute()
+        assert backend._connection is None
+    closed.result(timeout=3)
+
+
+@pytest.mark.parametrize("transport", ["scripted", "scripted_tls"], ids=["tcp", "tls"])
+def test_pipelined_insert_resumes_partial_write(request, monkeypatch, transport):
+    backend, peer = request.getfixturevalue(transport)
+    tls = transport == "scripted_tls"
+    value = b"x" * (_TLS_WRITE_SIZE + 1)
+    type_name = f"FixedString({len(value)})"
+    context = InsertContext("target", ["n"], [get_from_name(type_name)], data=[(value,), (value,)])
+    context._fresh_insert_schema = True
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    block = _block(2, ("n", type_name, value + value))
+    packet = b"\x02\x00" + block
+    terminator = b"\x02\x00" + _EMPTY
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        assert _read_exact(sock, 1) == packet[:1]
+        sock.sendall(_data(_block(0, ("n", type_name, b""))))
+        assert _read_exact(sock, len(packet) - 1) == packet[1:]
+        assert _read_exact(sock, len(terminator)) == terminator
+        sock.sendall(_END)
+
+    done = peer(respond) if tls else peer(respond, on_recv=lambda _: None)
+    backend.connect()
+    conn = backend._connection
+    send = conn.sock.send
+    writes = []
+    schema_waits = []
+    blocked = False
+
+    def write(data):
+        nonlocal blocked
+        writes.append(len(data))
+        if not blocked and data == packet[: len(data)]:
+            blocked = True
+            return send(data[:1])
+        if blocked and conn.engine.state == "AwaitingInsertSchema":
+            if tls:
+                raise ssl.SSLWantReadError("read needed to resume write")
+            raise BlockingIOError("send buffer is full")
+        return send(data)
+
+    if tls:
+
+        class ReadSelector(tcp_sync.selectors.DefaultSelector):
+            def register(self, fileobj, events, data=None):
+                if conn.engine.state == "AwaitingInsertSchema":
+                    schema_waits.append(events)
+                return super().register(fileobj, events, data)
+
+        monkeypatch.setattr(tcp_sync.selectors, "DefaultSelector", ReadSelector)
+    monkeypatch.setattr(conn.sock, "send", write)
+    summary = backend.execute_data_insert(context, runtime, iter([block]), lambda: pytest.fail("Unexpected retry"))
+    assert summary["written_rows"] == "2"
+    assert blocked
+    if tls:
+        assert schema_waits and set(schema_waits) == {tcp_sync.selectors.EVENT_READ}
+        assert max(writes) <= _TLS_WRITE_SIZE
+    done.result(timeout=3)
+
+
 @pytest.mark.parametrize(
     "split_exception,more_blocks",
     [(False, True), (True, True), (True, False)],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import selectors
 import socket
 import ssl
 from collections.abc import Callable, Iterator, Sequence
@@ -70,6 +71,12 @@ _READ_SIZE = 64 * 1024
 _TLS_WRITE_SIZE = 256 * 1024
 _IDLE_PING_AFTER = 30
 _PING_TIMEOUT = 3
+
+
+@dataclass(eq=False)
+class _InsertExchange(_Exchange):
+    pipelined: bool = False
+    schema_seen: bool = False
 
 
 @dataclass(eq=False)
@@ -162,13 +169,14 @@ class TcpSyncBackend:
         self._builtin_settings: frozenset[str] = frozenset()
         self._session_database: _UseTarget | None = None
 
-    def _acquire(self) -> _Exchange:
+    def _acquire(self, exchange: _Exchange | None = None) -> _Exchange:
         with self._state:
             while self._active is not None:
                 if self._active.streaming:
                     raise ProgrammingError("A TCP query result is still open. Consume or close it before starting another operation.")
                 self._state.wait()
-            exchange = _Exchange()
+            if exchange is None:
+                exchange = _Exchange()
             self._active = exchange
             return exchange
 
@@ -612,21 +620,25 @@ class TcpSyncBackend:
         database, query_id, wire = self._request_settings(runtime)
         parameters = [(key.removeprefix("param_"), value) for key, value, _ in wire if key.startswith("param_")]
         settings = [setting for setting in wire if not setting[0].startswith("param_")]
-        exchange = self._acquire()
+        exchange = _InsertExchange(pipelined=context._fresh_insert_schema)
+        self._acquire(exchange)
         try:
             conn = self._ensure_connection(exchange)
             self._select_database(exchange, conn, database)
             queue_query(conn.engine.insert, sql, query_id, settings, parameters)
             exchange.completed = exchange.response_started = False
-            self._send(conn)
-            schema = None
-            while schema is None:
-                for kind, payload in self._insert_events(exchange, conn, once=True):
-                    if kind == "InsertSchema":
-                        schema = payload[1]
-                    elif kind == "EndOfStream":
-                        raise OperationalError("TCP insert ended before the server sent a schema")  # noqa: TRY301
-            validate_insert_schema(context, schema)
+            if exchange.pipelined:
+                self._write_insert_output(exchange, conn)
+            else:
+                self._send(conn)
+                schema = None
+                while schema is None:
+                    for kind, payload in self._insert_events(exchange, conn, once=True):
+                        if kind == "InsertSchema":
+                            schema = payload[1]
+                        elif kind == "EndOfStream":
+                            raise OperationalError("TCP insert ended before the server sent a schema")  # noqa: TRY301
+                validate_insert_schema(context, schema)
 
             for block in body:
                 self._send_insert_write(exchange, conn, conn.engine.insert_data, block)
@@ -642,7 +654,7 @@ class TcpSyncBackend:
                     return summary
             raise AssertionError("unreachable")  # noqa: TRY301
         except BaseException as ex:
-            if type(ex) is not DatabaseError:
+            if type(ex) is not DatabaseError or (exchange.pipelined and not exchange.schema_seen):
                 exchange.completed = False
             recorded, context.insert_exception = context.insert_exception, None
             if isinstance(ex, (OperationalError, _TransportError)) and recorded is not None and recorded is not ex:
@@ -654,36 +666,97 @@ class TcpSyncBackend:
             self._release(exchange)
 
     def _send_insert_write(
-        self, exchange: _Exchange, conn: _Connection, write: Callable[..., None], *args: bytes, final: bool = False
+        self, exchange: _InsertExchange, conn: _Connection, write: Callable[..., None], *args: bytes, final: bool = False
     ) -> bool:
         """Returns True when a failed final write is followed by the server's EndOfStream."""
-        for _ in self._insert_events(exchange, conn, nonblocking=True):
-            pass
+        for kind, _ in self._insert_events(exchange, conn, nonblocking=True):
+            if kind == "EndOfStream":
+                raise OperationalError("TCP insert ended before the client finished the upload")
         while not queue_insert_write(write, *args):
-            for _ in self._insert_events(exchange, conn, once=True):
-                pass
+            for kind, _ in self._insert_events(exchange, conn, once=True):
+                if kind == "EndOfStream":
+                    raise OperationalError("TCP insert ended before the client finished the upload")
+        return self._write_insert_output(exchange, conn, final=final)
+
+    def _write_insert_output(self, exchange: _InsertExchange, conn: _Connection, *, final: bool = False) -> bool:
         try:
+            if exchange.pipelined:
+                return self._send_pipelined_insert(exchange, conn, final=final)
             self._send(conn)
         except _TransportError as ex:
             if not isinstance(ex.__cause__, (ConnectionError, ssl.SSLEOFError)):
                 raise
-            with suppress(_TransportError, OperationalError):
+            try:
                 for kind, _ in self._insert_events(exchange, conn):
                     if kind == "EndOfStream":
                         if final:
                             return True
                         break
+            except _TransportError:
+                pass
+            except OperationalError:
+                if exchange.pipelined and conn.engine.state == "Failed(InsertEndedBeforeSchema)":
+                    raise
             raise
+        except (EOFError, RuntimeError) as ex:
+            raise OperationalError(str(ex)) from ex
+        return False
+
+    def _send_pipelined_insert(self, exchange: _InsertExchange, conn: _Connection, *, final: bool) -> bool:
+        """Drain the response if the socket cannot accept the rest of the write."""
+        remaining = memoryview(conn.engine.take_output())
+        deadline = monotonic() + self._io_timeout
+        tls = isinstance(conn.sock, ssl.SSLSocket)
+        while remaining:
+            try:
+                with conn.socket_io() as sock:
+                    sock.setblocking(False)
+                    try:
+                        while remaining:
+                            sent = sock.send(remaining[:_TLS_WRITE_SIZE] if tls else remaining)
+                            if sent == 0:
+                                raise BrokenPipeError("socket wrote zero bytes")
+                            remaining = remaining[sent:]
+                    finally:
+                        sock.settimeout(self._io_timeout)
+            except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError) as ex:
+                try:
+                    events = selectors.EVENT_READ
+                    if not isinstance(ex, ssl.SSLWantReadError):
+                        events |= selectors.EVENT_WRITE
+                    with conn.socket_io() as sock, selectors.DefaultSelector() as selector:
+                        selector.register(sock, events)
+                        ready = selector.select(max(0, deadline - monotonic()))
+                except OSError as select_error:
+                    raise _TransportError(f"TCP write failed: {select_error}") from select_error
+                if not ready or monotonic() >= deadline:
+                    raise OperationalError("TCP write timed out: timed out") from ex
+                if ready[0][1] & selectors.EVENT_READ:
+                    for kind, _ in self._insert_events(exchange, conn, nonblocking=True, once=True):
+                        if kind == "EndOfStream":
+                            if not final:
+                                raise OperationalError("TCP insert ended before the client finished the upload") from None
+                            return True
+            except ssl.SSLEOFError as ex:
+                raise _TransportError(f"TCP write failed: {ex}") from ex
+            except ssl.SSLError as ex:
+                raise OperationalError(f"TCP TLS write failed: {ex}") from ex
+            except OSError as ex:
+                raise _TransportError(f"TCP write failed: {ex}") from ex
         return False
 
     def _insert_events(
-        self, exchange: _Exchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False
+        self, exchange: _InsertExchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False
     ) -> Iterator[tuple[str, Any]]:
         for kind, payload in self._read_packets(exchange, conn, nonblocking=nonblocking, once=once):
             if kind == "Exception":
                 with self._state:
                     exchange.completed = bool(conn.engine.reusable)
                 raise self._server_error(payload)
+            if kind == "InsertSchema":
+                exchange.schema_seen = True
+            elif kind == "EndOfStream" and exchange.pipelined and not exchange.schema_seen:
+                raise OperationalError("TCP insert ended before the server sent a schema")
             yield kind, payload
 
     def execute_raw_insert(

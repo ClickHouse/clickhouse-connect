@@ -9,8 +9,9 @@ from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import _asyncbackendclient as asyncclient
 from clickhouse_connect.driver import _tcpasyncclient as tcpasyncclient
 from clickhouse_connect.driver.asyncclient import AsyncClient
-from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
+from clickhouse_connect.driver.models import SettingDef
 from clickhouse_connect.driver.streaming import StreamingInsertSource
 from clickhouse_connect.driver.transform import NativeTransform
 
@@ -24,20 +25,24 @@ class FalseySerializerError(Exception):
         return False
 
 
-def make_client_context(monkeypatch, client=None):
+def make_client_context(monkeypatch, client=None, *, body_closed=None):
     sources = []
 
     class NoopInsertSource:
         def __init__(self, **kwargs):
             self.insert_exception = None
+            self.started = False
             sources.append(self)
 
         def start_producer(self):
-            pass
+            self.started = True
 
         async def async_generator(self):
-            if False:
-                yield b""
+            if body_closed is not None:
+                try:
+                    yield b"block"
+                finally:
+                    body_closed.set()
 
         async def close(self, timeout=1.0):
             pass
@@ -57,10 +62,13 @@ async def test_tcp_insert_serializer_error_precedence(monkeypatch, backend_error
     monkeypatch.setattr(tcpasyncclient, "TcpAsyncBackend", lambda **kwargs: AsyncMock())
     tcp = tcpasyncclient.TcpAsyncClient(host="localhost", native_codec="python")
     tcp.protocol_version = 54460
-    client, context, sources = make_client_context(monkeypatch, tcp)
+    body_closed = asyncio.Event()
+    client, context, sources = make_client_context(monkeypatch, tcp, body_closed=body_closed)
 
     async def execute_data_insert(_context, _runtime, body, _retry_body):
-        await anext(body, None)
+        assert not sources[-1].started
+        assert await anext(body) == b"block"
+        assert sources[-1].started
         sources[-1].insert_exception = serializer_error
         raise backend_error
 
@@ -71,8 +79,25 @@ async def test_tcp_insert_serializer_error_precedence(monkeypatch, backend_error
         await client.data_insert(context)
 
     assert caught.value is expected_error
+    assert body_closed.is_set()
     assert context.empty
     assert context.insert_exception is None
+
+
+@pytest.mark.asyncio
+async def test_tcp_insert_validates_settings_before_starting_producer(monkeypatch):
+    monkeypatch.setattr(tcpasyncclient, "TcpAsyncBackend", lambda **kwargs: AsyncMock())
+    tcp = tcpasyncclient.TcpAsyncClient(host="localhost", native_codec="python")
+    tcp.protocol_version = 54460
+    tcp.server_settings = {"max_threads": SettingDef("max_threads", "8", 1)}
+    tcp._backend.get_client_setting = lambda _: None
+    client, context, sources = make_client_context(monkeypatch, tcp)
+    context.settings = {"max_threads": 2}
+
+    with pytest.raises(ProgrammingError, match="readonly"):
+        await client.data_insert(context)
+
+    assert all(not source.started for source in sources)
 
 
 @pytest.mark.asyncio

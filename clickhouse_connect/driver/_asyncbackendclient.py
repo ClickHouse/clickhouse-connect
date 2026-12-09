@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 from contextvars import copy_context
 from datetime import tzinfo
 from threading import Lock
@@ -600,6 +601,7 @@ class AsyncBackendClient(Client):
         """
         if (context is None or context.empty) and data is None:
             raise ProgrammingError("No data specified for insert") from None
+        fresh_schema = context is None and column_types is None and column_type_names is None
         if context is None:
             if table is None:
                 raise ProgrammingError("No table specified for insert") from None
@@ -617,7 +619,13 @@ class AsyncBackendClient(Client):
             if not context.empty:
                 raise ProgrammingError("Attempting to insert new data with non-empty insert context") from None
             context.data = data
-        return await self.data_insert(context)
+        if not fresh_schema:
+            return await self.data_insert(context)
+        context._fresh_insert_schema = True
+        try:
+            return await self.data_insert(context)
+        finally:
+            context._fresh_insert_schema = False
 
     async def query_arrow(
         self,
@@ -996,6 +1004,7 @@ class AsyncBackendClient(Client):
         self._prepare_insert_context(context)
         context.insert_exception = None
         native = bool(context.protocol_revision)
+        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
 
         loop = asyncio.get_running_loop()
         serializer_error: Exception | None = None
@@ -1004,10 +1013,11 @@ class AsyncBackendClient(Client):
         if not native:
             active_source.start_producer()
 
-        async def native_body() -> AsyncIterator[bytes]:
+        async def native_body() -> AsyncGenerator[bytes, None]:
             active_source.start_producer()
-            async for block in active_source.async_generator():
-                yield block
+            async with aclosing(active_source.async_generator()) as blocks:
+                async for block in blocks:
+                    yield block
 
         async def rebuild_body():
             nonlocal active_source, serializer_error
@@ -1023,12 +1033,14 @@ class AsyncBackendClient(Client):
             active_source.start_producer()
             return active_source.async_generator()
 
-        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         caught: BaseException | None = None
         try:
             try:
-                body = native_body() if native else active_source.async_generator()
-                summary = await self._backend.execute_data_insert(context, runtime, body, rebuild_body)
+                if native:
+                    async with aclosing(native_body()) as body:
+                        summary = await self._backend.execute_data_insert(context, runtime, body, rebuild_body)
+                else:
+                    summary = await self._backend.execute_data_insert(context, runtime, active_source.async_generator(), rebuild_body)
             except BaseException as ex:
                 caught = ex
                 await active_source.close()

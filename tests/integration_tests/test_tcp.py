@@ -705,10 +705,21 @@ def observe_tcp_wire(monkeypatch):
             def __init__(self):
                 self.received = bytearray()
                 self.sent = 0
+                self.insert_events = []
 
             def feed(self, data):
                 self.received.extend(data)
-                return engine.feed(data)
+                events, error = engine.feed(data)
+                self.insert_events.extend(kind for kind, _ in events if kind == "InsertSchema")
+                return events, error
+
+            def insert_data(self, data):
+                self.insert_events.append("Data")
+                engine.insert_data(data)
+
+            def finish_insert(self):
+                self.insert_events.append("Finish")
+                engine.finish_insert()
 
             def take_output(self):
                 data = engine.take_output()
@@ -753,7 +764,13 @@ def test_tcp_engine_compression(tcp_client_factory, request, call, consume_strea
         has_zstd = b"\x28\xb5\x2f\xfd" in wire.received
         assert has_zstd == (compress == "zstd")
     wire.sent = 0
-    summary = call(tcp.insert, "compression_data", [(13, payload)], column_names=["id", "label"], column_type_names=["UInt64", "String"])
+    summary = call(
+        tcp.insert,
+        "compression_data",
+        [(13, payload)],
+        column_names=["id", "label"],
+        column_type_names=None if tls else ["UInt64", "String"],
+    )
     assert summary.written_rows == 1
     # Count Native traffic between the socket and engine, before TLS framing.
     if compress:
@@ -825,6 +842,60 @@ def test_tcp_insert_schema_mismatch(tcp_client_factory, call, tcp_insert_table):
         call(tcp.insert, tcp_insert_table, [(13,)], column_names=["`id`"], column_type_names=["UInt64"])
 
     assert call(tcp.command, f"SELECT count() FROM {tcp_insert_table}") == 0
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("source", ["types", "type-names", "context"])
+def test_tcp_insert_schema_order(tcp_client_factory, call, tcp_insert_table, observe_tcp_wire, source):
+    tcp = tcp_client_factory()
+    rows = [(13, "user_1"), (79, "user_2")]
+    context = call(tcp.create_insert_context, tcp_insert_table)
+    engine = observe_tcp_wire(tcp)
+    options = {
+        "types": {"column_names": context.column_names, "column_types": context.column_types},
+        "type-names": {"column_names": context.column_names, "column_type_names": ["UInt64", "String"]},
+        "context": {"context": context},
+    }[source]
+    assert call(tcp.insert, tcp_insert_table, rows, **options).written_rows == len(rows)
+    assert engine.insert_events == ["InsertSchema", "Data", "Finish"]
+    assert call(tcp.query, f"SELECT * FROM {tcp_insert_table} ORDER BY id").result_rows == rows
+
+
+def _after_insert_describe(tcp, client_mode, monkeypatch, action):
+    describe = tcp.create_insert_context
+    if client_mode == "async":
+
+        async def alter(*args, **kwargs):
+            context = await describe(*args, **kwargs)
+            action()
+            return context
+    else:
+
+        def alter(*args, **kwargs):
+            context = describe(*args, **kwargs)
+            action()
+            return context
+
+    monkeypatch.setattr(tcp, "create_insert_context", alter)
+
+
+@pytest.mark.local_only
+def test_tcp_pipelined_insert_pre_schema_error(tcp_client_factory, client_mode, call, tcp_insert_table, http_client, monkeypatch):
+    tcp = tcp_client_factory(compress=False, send_receive_timeout=15)
+    call(tcp.command, "CREATE TEMPORARY TABLE insert_session_data ENGINE = Memory AS SELECT 13 AS n")
+    assert call(tcp.command, "SELECT n FROM insert_session_data") == 13
+
+    def drop_table():
+        http_client.command(f"DROP TABLE {tcp_insert_table} SYNC")
+
+    _after_insert_describe(tcp, client_mode, monkeypatch, drop_table)
+    with pytest.raises(DatabaseError) as error:
+        call(tcp.insert, tcp_insert_table, [(13, "user_1")])
+    assert error.value.code == 60
+    assert call(tcp.command, "SELECT 79") == 79
+    with pytest.raises(DatabaseError) as missing_temp_table:
+        call(tcp.command, "SELECT n FROM insert_session_data")
+    assert missing_temp_table.value.code == 60
 
 
 @pytest.mark.local_only
