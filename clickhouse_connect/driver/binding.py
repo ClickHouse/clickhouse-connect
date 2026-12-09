@@ -994,9 +994,11 @@ def finalize_query(query: str, parameters: Sequence | dict[str, Any] | None, ser
     query = query.rstrip(";")
     if not parameters:
         return query
+    # The Values format types a Map literal from its column, which a map() call does not
+    map_literal = _query_is_insert(query)
     if hasattr(parameters, "items"):
-        return query % {k: format_query_value(v, server_tz) for k, v in parameters.items()}
-    return query % tuple(format_query_value(v, server_tz) for v in parameters)
+        return query % {k: format_query_value(v, server_tz, map_literal) for k, v in parameters.items()}
+    return query % tuple(format_query_value(v, server_tz, map_literal) for v in parameters)
 
 
 # Cached because containers unwrap the same element type for every value
@@ -1349,11 +1351,12 @@ def escape_bytes(value):
     return "".join([_BYTE_ESCAPES[b] for b in value])
 
 
-def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
+def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc, map_literal: bool = False):
     """
     Format Python values in a ClickHouse query
     :param value: Python object
     :param server_tz: Server timezone for adjusting datetime values
+    :param map_literal: Write a dict as a {} Map literal instead of a map() call
     :return: Literal string for python value
     """
     if value is None:
@@ -1376,17 +1379,20 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     if isinstance(value, (time, timedelta)):
         return f"'{_format_time_of_day(value)}'"
     if isinstance(value, list):
-        return f"[{', '.join(str_query_value(x, server_tz) for x in value)}]"
+        return f"[{', '.join(str_query_value(x, server_tz, map_literal) for x in value)}]"
     if isinstance(value, tuple):
-        return f"({', '.join(str_query_value(x, server_tz) for x in value)})"
+        return f"({', '.join(str_query_value(x, server_tz, map_literal) for x in value)})"
     if isinstance(value, dict):
         if common.get_setting("dict_parameter_format") == "json":
             return format_str(any_to_json(value).decode())
+        if map_literal:
+            pairs = [str_query_value(k, server_tz, True) + ":" + str_query_value(v, server_tz, True) for k, v in value.items()]
+            return f"{{{', '.join(pairs)}}}"
         # In SQL text "{" starts a query parameter, so a Map must be a map() call
         items = [str_query_value(item, server_tz) for pair in value.items() for item in pair]
         return f"map({', '.join(items)})"
     if isinstance(value, Enum):
-        return format_query_value(value.value, server_tz)
+        return format_query_value(value.value, server_tz, map_literal)
     if isinstance(value, (uuid.UUID, ipaddress.IPv4Address, ipaddress.IPv6Address)):
         return f"'{value}'"
     if isinstance(value, PurePath):
@@ -1394,8 +1400,8 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     return value
 
 
-def str_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
-    return str(format_query_value(value, server_tz))
+def str_query_value(value: Any, server_tz: tzinfo | None = timezone.utc, map_literal: bool = False):
+    return str(format_query_value(value, server_tz, map_literal))
 
 
 def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_level: bool = True):

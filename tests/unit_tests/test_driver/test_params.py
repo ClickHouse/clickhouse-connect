@@ -1517,7 +1517,12 @@ def test_format_query_value_map_is_an_expression(value, expected):
 def test_finalize_query_map_in_expression_and_values():
     parameters = {"m": {"user_1": 1}}
     assert finalize_query("SELECT %(m)s", parameters) == "SELECT map('user_1', 1)"
-    assert finalize_query("INSERT INTO t (m) VALUES (%(m)s)", parameters) == "INSERT INTO t (m) VALUES (map('user_1', 1))"
+    # The Values format types a Map literal from its column, which a map() call does not
+    assert finalize_query("INSERT INTO t (m) VALUES (%(m)s)", parameters) == "INSERT INTO t (m) VALUES ({'user_1':1})"
+    rows = {"m": {"user_1": 1, "user_2": None}, "e": {}, "a": [{"k": {"x": 2}}]}
+    insert = "WITH 1 AS one INSERT INTO t VALUES (%(m)s, %(e)s, %(a)s)"
+    assert finalize_query(insert, rows) == "WITH 1 AS one INSERT INTO t VALUES ({'user_1':1, 'user_2':NULL}, {}, [{'k':{'x':2}}])"
+    assert finalize_query("INSERT INTO t VALUES (%s)", [{"user_1": 1}]) == "INSERT INTO t VALUES ({'user_1':1})"
 
 
 @pytest.mark.usefixtures("map_format")
