@@ -790,6 +790,38 @@ def test_server_error_before_data_can_reuse_connection(scripted, show_error, mes
     assert _query(backend, "SELECT 79").summary == {"query_id": _QUERY_ID}
 
 
+@pytest.mark.parametrize(
+    "name,minor,retired",
+    [("limit", 6, True), ("limit", 7, False), ("value", 6, False)],
+    ids=["setting-26.6", "setting-26.7", "non-setting-26.6"],
+)
+def test_packet_read_error_connection_reuse(scripted, server_hello, name, minor, retired):
+    backend, peer = scripted
+    backend._builtin_settings = frozenset({"limit"})
+    sql = f"SELECT {{{name}:UInt32}}"
+    server_hello = server_hello.replace(b"ClickHouse\x1a\x08", b"ClickHouse\x1a" + bytes([minor]), 1)
+
+    def reject(sock, engine):
+        _request(sock, engine, sql, parameters=[(name, "13")])
+        sock.sendall(_exception(467, "Cannot parse query parameter"))
+        if not retired:
+            respond(sock, engine)
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 79")
+        sock.sendall(_END)
+
+    peer(reject, hello=server_hello)
+    with pytest.raises(DatabaseError, match="Cannot parse query parameter") as error:
+        backend.execute_query(QueryContext(sql, parameters={name: 13}), QueryRuntime(settings={"query_id": _QUERY_ID}), sql)
+    assert type(error.value) is DatabaseError
+    assert error.value.code == 467
+    if retired:
+        assert backend._connection is None
+        peer(respond)
+    assert _query(backend, "SELECT 79").summary == {"query_id": _QUERY_ID}
+
+
 @pytest.mark.parametrize("streaming,error_type", [(True, StreamFailureError), (False, DatabaseError)])
 def test_server_error_after_data_preserves_prior_blocks(scripted, streaming, error_type):
     backend, peer = scripted
@@ -1365,11 +1397,23 @@ def test_insert_is_not_retried_even_if_runtime_is_retryable(scripted):
     assert type(error.value) is OperationalError
 
 
-@pytest.mark.parametrize("failure", ["schema", "serialization", "transport", "transport-after-serialization", "interrupt"])
-def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
+@pytest.mark.parametrize(
+    "failure,pipelined",
+    [
+        ("schema", False),
+        ("serialization", False),
+        ("transport", False),
+        ("transport-after-serialization", False),
+        pytest.param("interrupt", False, id="interrupt-wait"),
+        pytest.param("interrupt", True, id="interrupt-pipelined"),
+    ],
+)
+def test_data_insert_closes_without_terminator_or_retry(scripted, failure, pipelined):
     backend, peer = scripted
     context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    context._fresh_insert_schema = pipelined
     serialized_error = DataError("Unable to write the second block")
+    interrupt = KeyboardInterrupt()
     parameters = [("value", "79")]
 
     def respond(sock, engine):
@@ -1384,7 +1428,8 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
         if failure == "transport":
             return
         header = _block(0, ("other", "UInt8", b"")) if failure == "schema" else _HEADER
-        sock.sendall(_data(header))
+        if not pipelined:
+            sock.sendall(_data(header))
         if failure in ("serialization", "transport-after-serialization", "interrupt"):
             assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
         if failure != "transport-after-serialization":
@@ -1395,7 +1440,7 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
         yield _ROWS
         context.insert_exception = serialized_error
         if failure == "interrupt":
-            raise KeyboardInterrupt
+            raise interrupt
         if failure == "transport-after-serialization":
             closed.result(timeout=3)
             yield _ROWS
@@ -1418,6 +1463,9 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
         backend.execute_data_insert(context, runtime, body(), retry_body)
     if error_type is DataError:
         assert error.value is serialized_error
+    if error_type is KeyboardInterrupt:
+        assert error.value is interrupt
+        assert backend._connection is None
     assert context.insert_exception is None
     closed.result(timeout=3)
 
@@ -1540,6 +1588,136 @@ def test_data_insert_pre_schema_error_keeps_connection(scripted):
     assert error.value.code == 60
     assert backend._connection is conn
     assert _query(backend).summary == {"query_id": _QUERY_ID}
+
+
+@pytest.mark.parametrize("outcome", ["success", "mismatch", "exception", "exception-before-data", "write-error", "backpressure", "end"])
+def test_data_insert_pipelines_upload(scripted, monkeypatch, outcome):
+    backend, peer = scripted
+    context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    context._fresh_insert_schema = True
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    query_received = Event()
+    blocked = Event()
+    packet = b"\x02\x00" + _ROWS
+    terminator = b"\x02\x00" + _EMPTY
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        query_received.set()
+        if outcome == "backpressure":
+            assert blocked.wait(timeout=2)
+        elif outcome != "exception-before-data":
+            assert _read_exact(sock, len(packet)) == packet
+        if outcome in ("success", "mismatch"):
+            assert _read_exact(sock, len(packet)) == packet
+            assert _read_exact(sock, len(terminator)) == terminator
+            schema = _HEADER if outcome == "success" else _block(0, ("other", "UInt16", b""))
+            sock.sendall(_data(schema) + _END)
+            return
+        response = _END if outcome == "end" else _exception(60, "Table does not exist")
+        sock.sendall(response)
+        assert sock.recv(1) == b""
+
+    closed = peer(respond, on_recv=lambda _: None)
+    backend.connect()
+    conn = backend._connection
+    if outcome in ("write-error", "backpressure"):
+        send = conn.sock.send
+
+        def write(data):
+            if outcome == "backpressure" and bytes(data) == packet:
+                blocked.set()
+                raise BlockingIOError("send buffer is full")
+            sent = send(data)
+            if outcome == "write-error" and bytes(data) == packet:
+                raise BrokenPipeError("peer closed during the upload")
+            return sent
+
+        monkeypatch.setattr(conn.sock, "send", write)
+
+    def body():
+        assert query_received.wait(timeout=2)
+        if outcome != "exception-before-data":
+            yield _ROWS
+        if outcome in ("exception", "exception-before-data", "end"):
+            # Wait until the peer has replied, without reading the reply here.
+            assert select([conn.sock], [], [], 2)[0]
+        yield _ROWS
+
+    def execute():
+        return backend.execute_data_insert(context, runtime, body(), lambda: pytest.fail("Unexpected retry"))
+
+    if outcome in ("success", "mismatch"):
+        assert execute()["written_rows"] == "2"
+        assert backend._connection is conn
+    else:
+        error_type, match = (
+            (OperationalError, "ended before the server sent a schema") if outcome == "end" else (DatabaseError, "Table does not exist")
+        )
+        with pytest.raises(error_type, match=match):
+            execute()
+        assert backend._connection is None
+    closed.result(timeout=3)
+
+
+@pytest.mark.parametrize("transport", ["scripted", "scripted_tls"], ids=["tcp", "tls"])
+def test_pipelined_insert_resumes_partial_write(request, monkeypatch, transport):
+    backend, peer = request.getfixturevalue(transport)
+    tls = transport == "scripted_tls"
+    value = b"x" * (_TLS_WRITE_SIZE + 1)
+    type_name = f"FixedString({len(value)})"
+    context = InsertContext("target", ["n"], [get_from_name(type_name)], data=[(value,), (value,)])
+    context._fresh_insert_schema = True
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    block = _block(2, ("n", type_name, value + value))
+    packet = b"\x02\x00" + block
+    terminator = b"\x02\x00" + _EMPTY
+
+    def respond(sock, engine):
+        _request(sock, engine, "INSERT INTO target (`n`) FORMAT Native", insert=True)
+        assert _read_exact(sock, 1) == packet[:1]
+        sock.sendall(_data(_block(0, ("n", type_name, b""))))
+        assert _read_exact(sock, len(packet) - 1) == packet[1:]
+        assert _read_exact(sock, len(terminator)) == terminator
+        sock.sendall(_END)
+
+    done = peer(respond) if tls else peer(respond, on_recv=lambda _: None)
+    backend.connect()
+    conn = backend._connection
+    send = conn.sock.send
+    writes = []
+    schema_waits = []
+    blocked = False
+
+    def write(data):
+        nonlocal blocked
+        writes.append(len(data))
+        if not blocked and data == packet[: len(data)]:
+            blocked = True
+            return send(data[:1])
+        if blocked and conn.engine.state == "AwaitingInsertSchema":
+            if tls:
+                raise ssl.SSLWantReadError("read needed to resume write")
+            raise BlockingIOError("send buffer is full")
+        return send(data)
+
+    if tls:
+
+        class ReadSelector(tcp_sync.selectors.DefaultSelector):
+            def register(self, fileobj, events, data=None):
+                if conn.engine.state == "AwaitingInsertSchema":
+                    schema_waits.append(events)
+                return super().register(fileobj, events, data)
+
+        monkeypatch.setattr(tcp_sync.selectors, "DefaultSelector", ReadSelector)
+    monkeypatch.setattr(conn.sock, "send", write)
+    summary = backend.execute_data_insert(context, runtime, iter([block]), lambda: pytest.fail("Unexpected retry"))
+    assert summary["written_rows"] == "2"
+    assert blocked
+    if tls:
+        assert schema_waits and set(schema_waits) == {tcp_sync.selectors.EVENT_READ}
+        assert max(writes) <= _TLS_WRITE_SIZE
+    done.result(timeout=3)
 
 
 @pytest.mark.parametrize(

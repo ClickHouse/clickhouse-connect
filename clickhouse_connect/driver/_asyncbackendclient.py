@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 from contextvars import copy_context
 from datetime import tzinfo
 from threading import Lock
@@ -600,6 +601,7 @@ class AsyncBackendClient(Client):
         """
         if (context is None or context.empty) and data is None:
             raise ProgrammingError("No data specified for insert") from None
+        fresh_schema = context is None and column_types is None and column_type_names is None
         if context is None:
             if table is None:
                 raise ProgrammingError("No table specified for insert") from None
@@ -617,7 +619,13 @@ class AsyncBackendClient(Client):
             if not context.empty:
                 raise ProgrammingError("Attempting to insert new data with non-empty insert context") from None
             context.data = data
-        return await self.data_insert(context)
+        if not fresh_schema:
+            return await self.data_insert(context)
+        context._fresh_insert_schema = True
+        try:
+            return await self.data_insert(context)
+        finally:
+            context._fresh_insert_schema = False
 
     async def query_arrow(
         self,
@@ -996,26 +1004,33 @@ class AsyncBackendClient(Client):
         self._prepare_insert_context(context)
         context.insert_exception = None
         native = bool(context.protocol_revision)
+        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
 
         loop = asyncio.get_running_loop()
-        serializer_error: Exception | None = None
+        serializer_error: BaseException | None = None
 
         active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop, maxsize=10)
         if not native:
             active_source.start_producer()
 
-        async def native_body() -> AsyncIterator[bytes]:
+        async def native_body() -> AsyncGenerator[bytes, None]:
             active_source.start_producer()
-            async for block in active_source.async_generator():
-                yield block
+            async with aclosing(active_source.async_generator()) as blocks:
+                async for block in blocks:
+                    yield block
+
+        def record_serializer_error() -> None:
+            nonlocal serializer_error
+            source_error = active_source.insert_exception
+            if serializer_error is None or (source_error is not None and not isinstance(source_error, Exception)):
+                serializer_error = source_error
 
         async def rebuild_body():
-            nonlocal active_source, serializer_error
+            nonlocal active_source
             await active_source.close(timeout=None)
-            if serializer_error is None:
-                serializer_error = active_source.insert_exception
-            if isinstance(serializer_error, Error):
-                # Deterministic client-side refusal; a rebuilt insert would fail identically.
+            record_serializer_error()
+            # Refusals and producer aborts would fail identically on a rebuilt insert.
+            if isinstance(serializer_error, Error) or (serializer_error is not None and not isinstance(serializer_error, Exception)):
                 raise serializer_error
             context.current_row = 0
             context.current_block = 0
@@ -1023,12 +1038,14 @@ class AsyncBackendClient(Client):
             active_source.start_producer()
             return active_source.async_generator()
 
-        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         caught: BaseException | None = None
         try:
             try:
-                body = native_body() if native else active_source.async_generator()
-                summary = await self._backend.execute_data_insert(context, runtime, body, rebuild_body)
+                if native:
+                    async with aclosing(native_body()) as body:
+                        summary = await self._backend.execute_data_insert(context, runtime, body, rebuild_body)
+                else:
+                    summary = await self._backend.execute_data_insert(context, runtime, active_source.async_generator(), rebuild_body)
             except BaseException as ex:
                 caught = ex
                 await active_source.close()
@@ -1036,11 +1053,12 @@ class AsyncBackendClient(Client):
             try:
                 await active_source.close()
             finally:
-                if serializer_error is None:
-                    serializer_error = active_source.insert_exception
+                record_serializer_error()
                 context.data = None
                 context.insert_exception = None
 
+        if serializer_error is not None and not isinstance(serializer_error, Exception):
+            raise serializer_error from None
         if caught is not None:
             if serializer_error is not None:
                 if native:

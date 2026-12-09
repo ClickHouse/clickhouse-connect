@@ -34,6 +34,8 @@ class InsertContext(BaseQueryContext):
     Reusable Argument/parameter object for inserts.
     """
 
+    _fresh_insert_schema = False
+
     def __init__(
         self,
         table: str,
@@ -154,8 +156,16 @@ class InsertContext(BaseQueryContext):
         return data_conv.pivot(self._block_rows, block_start, block_end)
 
     def _convert_pandas(self, df):
+        from clickhouse_connect.datatypes.special import SimpleAggregateFunction
+
         data = []
         for df_col_name, col_name, ch_type in zip(df.columns, self.column_names, self.column_types):
+            if isinstance(ch_type, SimpleAggregateFunction) and not ch_type.wrappers:
+                element_type = ch_type.element_type
+                while isinstance(element_type, SimpleAggregateFunction) and not element_type.wrappers:
+                    element_type = element_type.element_type
+                if element_type.nullable:
+                    ch_type = element_type
             df_col = df[df_col_name]
             d_type_kind = df_col.dtype.kind
             if ch_type.base_type == "UUID" and not ch_type.nullable:

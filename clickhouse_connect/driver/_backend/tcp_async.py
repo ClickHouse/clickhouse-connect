@@ -45,6 +45,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     request_defaults,
     request_settings,
     response_timezone,
+    reusable_after_exception,
     select_database_target,
     server_error,
     socket_read_state,
@@ -132,6 +133,9 @@ class _Response:
     schema_seen: bool = False
     columns: list[dict[str, Any]] | None = None
     error: BaseException | None = None
+    insert_write_ready: asyncio.Event | None = None
+    insert_terminator_queued: bool = False
+    parameters: list[tuple[str, str]] | None = None
 
     async def next_event(self) -> _Event:
         kind, payload = await self.events.get()
@@ -321,6 +325,7 @@ class TcpAsyncBackend:
         insert_text: bool = False,
         insert_data: bool = False,
         use_target: _UseTarget | None = None,
+        parameters: list[tuple[str, str]] | None = None,
     ) -> _Response:
         if exchange.closed:
             raise OperationalError(_CLOSED)
@@ -330,7 +335,14 @@ class TcpAsyncBackend:
             raise _TransportError("The TCP connection closed before a response")
         exchange.completed = exchange.response_started = exchange.data_seen = False
         response = _Response(
-            exchange, self._io_timeout if timeout is None else timeout, query, streaming, insert_text, insert_data, use_target
+            exchange,
+            self._io_timeout if timeout is None else timeout,
+            query,
+            streaming,
+            insert_text,
+            insert_data,
+            use_target,
+            parameters=parameters,
         )
         conn.response = response
         self._arm_read_timeout(conn)
@@ -373,7 +385,9 @@ class TcpAsyncBackend:
                     elif kind == "Exception":
                         check_feed_error(error)
                         exchange = response.exchange
-                        exchange.completed = bool(conn.engine.reusable) and not response.schema_seen
+                        exchange.completed = not response.schema_seen and reusable_after_exception(
+                            conn, response.parameters, self._builtin_settings
+                        )
                         self._end_response(
                             conn, response, error=server_error(payload, self.show_clickhouse_errors, streaming=exchange.streaming)
                         )
@@ -381,11 +395,18 @@ class TcpAsyncBackend:
                     else:
                         await self._dispatch(response, kind, payload)
                 check_feed_error(error)
+                if response.insert_write_ready is not None:
+                    response.insert_write_ready.set()
                 if terminal is not None and conn.response is response:
                     response.exchange.completed = bool(conn.engine.reusable)
-                    if response.use_target is not None:
-                        conn.database = self._session_database = response.use_target
-                    self._end_response(conn, response, terminal=terminal)
+                    if response.insert_write_ready is not None and not (response.schema_seen and response.insert_terminator_queued):
+                        response.exchange.completed = False
+                        missing = "the client finished the upload" if response.schema_seen else "the server sent a schema"
+                        self._end_response(conn, response, error=OperationalError(f"TCP insert ended before {missing}"))
+                    else:
+                        if response.use_target is not None:
+                            conn.database = self._session_database = response.use_target
+                        self._end_response(conn, response, terminal=terminal)
                 if not data:
                     break
         except asyncio.CancelledError:
@@ -431,8 +452,10 @@ class TcpAsyncBackend:
         else:
             if response.insert_data and kind == "InsertSchema":
                 response.schema_seen = True
-                response.timeout = None
-            response.events.put_nowait((kind, payload))
+                if not response.insert_terminator_queued:
+                    response.timeout = None
+            if response.insert_write_ready is None:
+                response.events.put_nowait((kind, payload))
 
     @staticmethod
     def _end_response(
@@ -449,6 +472,8 @@ class TcpAsyncBackend:
             response.events.put_nowait(terminal if terminal is not None else ("Error", error))
         if response.upload_error is not None and not response.upload_error.done() and error is not None:
             response.upload_error.set_result(error)
+        if response.insert_write_ready is not None:
+            response.insert_write_ready.set()
 
     async def _send(self, conn: _Connection, timeout: float | None = None) -> None:
         try:
@@ -608,7 +633,7 @@ class TcpAsyncBackend:
     async def _control_query(
         self, exchange: _AsyncExchange, conn: _Connection, sql: str, parameters: list[tuple[str, str]] | None = None
     ) -> list[bytes]:
-        response = self._begin(conn, exchange)
+        response = self._begin(conn, exchange, parameters=parameters)
         queue_query(conn.engine.query, sql, "", None, parameters)
         await self._send(conn)
         blocks: list[bytes] = []
@@ -693,7 +718,13 @@ class TcpAsyncBackend:
                     conn = await self._ensure_connection(exchange)
                     await self._select_database(exchange, conn, database)
                     response = self._begin(
-                        conn, exchange, query=True, streaming=context.streaming, insert_text=insert_text, use_target=use_target
+                        conn,
+                        exchange,
+                        query=True,
+                        streaming=context.streaming,
+                        insert_text=insert_text,
+                        use_target=use_target,
+                        parameters=parameters,
                     )
                     send_request = conn.engine.insert if insert_text else conn.engine.query
                     queue_query(send_request, sql, query_id, settings, parameters)
@@ -777,22 +808,35 @@ class TcpAsyncBackend:
         parameters = [(key.removeprefix("param_"), value) for key, value, _ in wire if key.startswith("param_")]
         settings = [setting for setting in wire if not setting[0].startswith("param_")]
         exchange = await self._acquire()
+        pipelined = context._fresh_insert_schema
+        response = None
         try:
             conn = await self._ensure_connection(exchange)
             await self._select_database(exchange, conn, database)
-            response = self._begin(conn, exchange, insert_data=True)
+            response = self._begin(conn, exchange, insert_data=True, parameters=parameters)
+            if pipelined:
+                response.insert_write_ready = asyncio.Event()
             queue_query(conn.engine.insert, sql, query_id, settings, parameters)
-            await self._send(conn)
-            while True:
-                kind, payload = await response.next_event()
-                if exchange.closed:
-                    raise OperationalError(_CLOSED)  # noqa: TRY301
-                if kind == "InsertSchema":
-                    validate_insert_schema(context, payload[1])
-                    break
-                if kind == "EndOfStream":
-                    raise OperationalError("TCP insert ended before the server sent a schema")  # noqa: TRY301
-            exchange.completed = False
+            try:
+                await self._send(conn)
+            except _TransportError as ex:
+                if pipelined:
+                    await self._read_after_insert_write_error(conn, response, ex, final=False)
+                raise
+            if not pipelined:
+                while True:
+                    kind, payload = await response.next_event()
+                    if exchange.closed:
+                        raise OperationalError(_CLOSED)  # noqa: TRY301
+                    if kind == "InsertSchema":
+                        validate_insert_schema(context, payload[1])
+                        break
+                    if kind == "EndOfStream":
+                        raise OperationalError("TCP insert ended before the server sent a schema")  # noqa: TRY301
+                exchange.completed = False
+            else:
+                response.timeout = None
+                self._clear_read_timeout(conn)
             if response.error is not None:
                 raise response.error  # noqa: TRY301
             response.upload_error = asyncio.get_running_loop().create_future()
@@ -813,7 +857,7 @@ class TcpAsyncBackend:
                 if kind == "EndOfStream":
                     return {"written_rows": str(context.row_count), "query_id": query_id}
         except BaseException as ex:
-            if type(ex) is not DatabaseError:
+            if type(ex) is not DatabaseError or (pipelined and response is not None and not response.schema_seen):
                 exchange.completed = False
             if isinstance(ex, _TransportError):
                 raise OperationalError(str(ex)) from ex.__cause__
@@ -829,35 +873,48 @@ class TcpAsyncBackend:
                 response.timeout = self._io_timeout
                 self._arm_read_timeout(conn)
                 try:
-                    await response.next_event()
+                    ready = response.insert_write_ready
+                    if ready is None:
+                        await response.next_event()
+                    else:
+                        ready.clear()
+                        await ready.wait()
+                        if response.error is not None:
+                            raise response.error
                 finally:
                     response.timeout = None
                     self._clear_read_timeout(conn)
             if final:
+                response.insert_terminator_queued = True
                 response.timeout = self._io_timeout
                 self._arm_read_timeout(conn)
             try:
                 await self._send(conn)
             except _TransportError as ex:
-                if not isinstance(ex.__cause__, (ConnectionError, ssl.SSLEOFError)):
-                    raise
-                response.timeout = self._io_timeout
-                if conn.read_timer is None:
-                    self._arm_read_timeout(conn)
-                with suppress(_TransportError, OperationalError):
-                    while True:
-                        kind, payload = await response.next_event()
-                        if kind == "EndOfStream":
-                            if final:
-                                response.events.put_nowait((kind, payload))
-                                return
-                            break
+                if await self._read_after_insert_write_error(conn, response, ex, final=final):
+                    return
                 raise
 
         async for block in body:
             await write(conn.engine.insert_data, block)
             await asyncio.sleep(0)
         await write(conn.engine.finish_insert, final=True)
+
+    async def _read_after_insert_write_error(self, conn: _Connection, response: _Response, error: _TransportError, *, final: bool) -> bool:
+        if isinstance(error.__cause__, (ConnectionError, ssl.SSLEOFError)):
+            if isinstance(response.error, DatabaseError):
+                raise response.error
+            with suppress(_TransportError, OperationalError):
+                while True:
+                    response.timeout = self._io_timeout
+                    if conn.read_timer is None:
+                        self._arm_read_timeout(conn)
+                    kind, payload = await response.next_event()
+                    if kind == "EndOfStream":
+                        if final:
+                            response.events.put_nowait((kind, payload))
+                        return final
+        return False
 
     async def execute_raw_insert(
         self,

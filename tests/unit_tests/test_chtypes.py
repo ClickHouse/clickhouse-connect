@@ -6,6 +6,7 @@ from clickhouse_connect.datatypes.base import _TypeArgs, type_map
 from clickhouse_connect.datatypes.container import Nested
 from clickhouse_connect.datatypes.registry import _WRAPPER_TYPE_ARGS
 from clickhouse_connect.datatypes.registry import get_from_name as gfn
+from clickhouse_connect.driver.models import ColumnDef
 from clickhouse_connect.driver.query import QueryContext
 
 INTERVAL_TYPES = (
@@ -21,6 +22,27 @@ INTERVAL_TYPES = (
     "IntervalMicrosecond",
     "IntervalNanosecond",
 )
+
+
+@pytest.mark.parametrize(
+    "pretty, compact",
+    [
+        ("Map(String, Tuple(\n    a UInt8))", "Map(String, Tuple(a UInt8))"),
+        ("Tuple(\n    a Tuple(\n        b UInt8,\n        c String),\n    d UInt8)", "Tuple(a Tuple(b UInt8, c String), d UInt8)"),
+        ("Array(Array(Tuple(\n    a UInt8,\n    b String)))", "Array(Array(Tuple(a UInt8, b String)))"),
+        (
+            "Variant(Map(String, Tuple(UInt8)), Map(String, Tuple(\n    a UInt8)))",
+            "Variant(Map(String, Tuple(UInt8)), Map(String, Tuple(a UInt8)))",
+        ),
+        ("Array(Tuple(\n    a UInt8,\n    b String))", "Array(Tuple(a UInt8, b String))"),  # Flattened Nested column
+        ("Tuple(\n    a Enum8('left,(\\n right)' = 13),\n    b UInt8)", "Tuple(a Enum8('left,(\\n right)' = 13), b UInt8)"),
+        ("Nullable(Tuple(a UInt8, b String))", "Nullable(Tuple(a UInt8, b String))"),
+        ("UInt8", "UInt8"),
+    ],
+)
+def test_describe_type_name(pretty, compact):
+    column = ColumnDef("value", pretty, "", "", "", "", "")
+    assert column.type_name == compact
 
 
 def test_type_argument_metadata():

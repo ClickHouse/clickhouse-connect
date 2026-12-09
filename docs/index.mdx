@@ -204,4 +204,4 @@ with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
     # Output: [(0,), (1,), (2,)]
 ```
 
-Both client factories support TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression is on by default. Raw and Arrow methods, `insert_file`, and external data are not available yet. Defaults and some behaviors may still change while the interface is experimental. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.
+Both client factories support TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression is on by default. Raw and Arrow methods, `insert_file`, and external data are not available yet. Defaults such as compression, `command()` result rendering, error naming, and reconnect behavior may change. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.
