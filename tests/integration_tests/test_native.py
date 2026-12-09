@@ -9,7 +9,7 @@ import pytest
 from clickhouse_connect.datatypes.format import clear_default_format, set_default_formats, set_read_format
 from clickhouse_connect.driver import Client
 from clickhouse_connect.driver.exceptions import DatabaseError, DataError
-from tests.integration_tests.conftest import nullable_tuple_settings
+from tests.integration_tests.conftest import TestConfig, nullable_tuple_settings
 
 
 def test_tuple_keyword_field(param_client: Client, call):
@@ -233,13 +233,7 @@ def test_empty_tuple_queries(param_client: Client, call, expression, expected_va
     assert rows == list(zip(expected_values, (79, 80, 81)))
 
 
-def test_empty_tuple_inserts(param_client: Client, call, table_context: Callable):
-    with table_context("empty_tuple_root", ["value Tuple()"], order_by="tuple()"):
-        call(param_client.insert, "empty_tuple_root", [[()], [()], [()]])
-        assert call(param_client.query, "SELECT value FROM empty_tuple_root").result_rows == [((),), ((),), ((),)]
-        with pytest.raises(DataError, match=r"Tuple\(\) values must be empty tuples"):
-            call(param_client.insert, "empty_tuple_root", [[(13,)]])
-
+def test_empty_tuple_inserts(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     columns = [
         "key UInt8",
         "empty_value Tuple()",
@@ -259,6 +253,16 @@ def test_empty_tuple_inserts(param_client: Client, call, table_context: Callable
         (13, (), ((), 80), {"empty_value": (), "number": 81}, [(), ()]),
         (79, (), ((), 82), {"empty_value": (), "number": 83}, []),
     ]
+
+    with table_context("empty_tuple_root", ["value Tuple()"], order_by="tuple()"):
+        call(param_client.insert, "empty_tuple_root", [[()], [()], [()]])
+        assert call(param_client.query, "SELECT value FROM empty_tuple_root").result_rows == [((),), ((),), ((),)]
+        if test_config.native_codec == "rust":
+            request.node.add_marker(
+                pytest.mark.xfail(strict=True, raises=AssertionError, reason="Rust uses a different Tuple() error message")
+            )
+        with pytest.raises(DataError, match=r"Tuple\(\) values must be empty tuples"):
+            call(param_client.insert, "empty_tuple_root", [[(13,)]])
 
 
 def test_nullable_empty_tuple(param_client: Client, call, test_config):

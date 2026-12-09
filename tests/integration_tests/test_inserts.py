@@ -214,14 +214,15 @@ def test_insert_date32_extended_range(param_client, call, table_context):
         assert result.result_rows == sorted(rows)
 
 
-def test_query_date32_year_zero(param_client, call):
+def test_query_date32_year_zero(param_client, call, test_config: TestConfig):
     if not param_client.min_version("26.8.1.2041"):
         pytest.skip("Date32 year zero requires ClickHouse 26.8.1.2041+")
 
     query = "SELECT toDate32(toInt32(-719528))"
     integer_rows = call(param_client.query, query, query_formats={"Date32": "int"}).result_rows
     assert integer_rows == [(-719528,)]
-    with pytest.raises(ValueError):
+    expected = DataError if test_config.native_codec == "rust" else ValueError
+    with pytest.raises(expected):
         call(param_client.query, query)
 
 
@@ -537,26 +538,34 @@ def test_rust_codec_insert_numpy(client_factory, call, table_context: Callable):
         assert result == [(13, 1.25), (79, 2.5)]
 
 
-def test_bad_data_insert(param_client: Client, call, table_context: Callable):
+def test_bad_data_insert(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context("test_bad_insert", ["key Int32", "float_col Float64"]):
         data = [[1, 3.22], [2, "nope"]]
+        if test_config.native_codec == "rust":
+            request.node.add_marker(
+                pytest.mark.xfail(strict=True, raises=AssertionError, reason="Rust uses a different Float64 error message")
+            )
         with pytest.raises(DataError, match="array"):
             call(param_client.insert, "test_bad_insert", data)
 
 
-def test_bad_strings(param_client: Client, call, table_context: Callable):
+def test_bad_strings(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context("test_bad_strings", "key Int32, fs FixedString(6), nsf Nullable(FixedString(4))"):
-        try:
+        with pytest.raises(DataError) as binary_error:
             call(param_client.insert, "test_bad_strings", [[1, b"\x0535", None]])
-        except DataError as ex:
-            assert "match" in str(ex)
-        try:
+        with pytest.raises(DataError) as text_error:
             call(param_client.insert, "test_bad_strings", [[1, b"\x0535abc", "😀🙃"]])
-        except DataError as ex:
-            assert "encoded" in str(ex)
+        assert "encoded" in str(text_error.value)
+        if test_config.native_codec == "rust":
+            request.node.add_marker(
+                pytest.mark.xfail(
+                    strict=True, raises=AssertionError, reason="Rust uses a different FixedString binary length error message"
+                )
+            )
+        assert "match" in str(binary_error.value)
 
 
-def test_fixed_string_empty_bytes(param_client: Client, call, table_context: Callable):
+def test_fixed_string_empty_bytes(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context(
         "test_fs_empty_bytes",
         "key Int32, fs FixedString(6), nfs Nullable(FixedString(6)), afs Array(FixedString(6))",
@@ -566,6 +575,8 @@ def test_fixed_string_empty_bytes(param_client: Client, call, table_context: Cal
             [79, b"needle", b"abcdef", [b"needle", b""]],
             [13, b"", b"", [b"", b"abcdef"]],
         ]
+        if test_config.native_codec == "rust":
+            request.node.add_marker(pytest.mark.xfail(strict=True, raises=DataError, reason="Rust rejects empty bytes for FixedString"))
         call(param_client.insert, "test_fs_empty_bytes", data)
         result = call(param_client.query, "SELECT key, fs, nfs, afs FROM test_fs_empty_bytes ORDER BY key").result_set
         assert result == [
@@ -601,9 +612,13 @@ def test_column_names_spaces(param_client: Client, call, table_context: Callable
         assert result[1][1] == "str 2"
 
 
-def test_numeric_conversion(param_client: Client, call, table_context: Callable):
+def test_numeric_conversion(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context("test_numeric_convert", columns=["key Int32", "n_int Nullable(UInt64)", "n_flt Nullable(Float64)"]):
         data = [[1, None, None], [2, "2", "5.32"]]
+        if test_config.native_codec == "rust":
+            request.node.add_marker(
+                pytest.mark.xfail(strict=True, raises=DataError, reason="Rust rejects numeric strings for numeric columns")
+            )
         call(param_client.insert, "test_numeric_convert", data)
         result = call(param_client.query, "SELECT * FROM test_numeric_convert").result_rows
         assert result[1][1] == 2

@@ -228,8 +228,12 @@ jobs:
 
   tcp-integration-tests:
     runs-on: ubuntu-26.04
-    name: Local TCP integration tests
+    name: Local TCP integration tests (${{ matrix.native-codec }})
     needs: [bare-import-test, clickhouse-versions]
+    strategy:
+      fail-fast: false
+      matrix:
+        native-codec: [python, rust]
     env:
       CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
       COMPOSE_PROJECT_NAME: clickhouse-connect-tcp-ci
@@ -264,6 +268,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_INTERFACE: tcp
           CLICKHOUSE_CONNECT_TEST_TLS: '1'
+          CLICKHOUSE_CONNECT_NATIVE_CODEC: ${{ matrix.native-codec }}
         run: pytest -n 4 tests/integration_tests
       - name: Stop ClickHouse
         if: ${{ always() && hashFiles('docker-compose.yml') != '' }}

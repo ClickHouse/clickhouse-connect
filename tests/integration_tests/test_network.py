@@ -4,6 +4,8 @@ from ipaddress import IPv4Address, IPv6Address
 import pytest
 
 from clickhouse_connect.driver import Client
+from clickhouse_connect.driver.exceptions import DataError
+from tests.integration_tests.conftest import TestConfig
 
 # A collection of diverse IPv6 addresses for testing
 IPV6_TEST_CASES = [
@@ -83,10 +85,12 @@ def test_ipv6_read_as_string(param_client: Client, call, table_context: Callable
         assert read_val == str(ip)
 
 
-def test_ipv6_insert_invalid_fails(param_client: Client, call, table_context: Callable):
+def test_ipv6_insert_invalid_fails(param_client: Client, call, table_context: Callable, test_config: TestConfig):
     """Test that the client correctly rejects an invalid IPv6 string."""
+    if test_config.native_codec == "rust":
+        expected, match = DataError, "cannot be converted to IPv6"
+    else:
+        expected, match = ValueError, "Failed to parse 'not a valid ip address'"
     with table_context("ipv6_invalid_test", ["id UInt32", "ip_addr IPv6", "ip_addr_nullable Nullable(IPv6)"], order_by="id"):
-        with pytest.raises(ValueError) as excinfo:
+        with pytest.raises(expected, match=match):
             call(param_client.insert, "ipv6_invalid_test", [[1, "not a valid ip address", None]])
-
-        assert "Failed to parse 'not a valid ip address'" in str(excinfo.value)
