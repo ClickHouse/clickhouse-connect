@@ -18,6 +18,7 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Bug Fixes
 
+- Fixed Python object output for values in Dynamic shared storage whose type contains Dynamic, such as `Array(Dynamic)`, `Map`, `Tuple`, and JSON typed paths. Before, these values returned encoded bytes.
 - Fixed Python object output for JSON inside Dynamic columns, including JSON in shared storage and containers that hold JSON. Before, these values returned encoded bytes.
 - Fixed inserts of `Nullable(Tuple(...))` values with `Dynamic` fields, including through `Array`, `Map`, and `SimpleAggregateFunction` wrappers.
 - Native type parsing accepts bare keyword field names such as `values` in `Tuple(values UInt8)`. Previously they could raise `NotImplementedError`.
@@ -28,7 +29,7 @@ Driver integration changes and core version requirements belong in the [driver c
 ### Compatibility
 
 - Drivers can detect optional typed leaf conversion through `LEAF_MATERIALIZER_API_VERSION = 1`.
-- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.3](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.3/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged. JSON values in Dynamic and JSON shared data still reach the driver as raw bytes, so query results do not change.
+- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.4](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.4/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged.
 - Building the wheel from source now needs a C compiler, because `ch-core-rs` builds libzstd.
 
 ## 0.2.4, 2026-12-01

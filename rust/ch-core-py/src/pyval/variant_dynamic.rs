@@ -272,8 +272,8 @@ pub(super) unsafe fn dynamic_value_owned_ptr<'py>(
 /// one-row Column and route it through the same conversion machinery as a
 /// typed column. AggregateFunction cells and unsupported descriptors or
 /// encodings stay raw bytes. Decode descriptors with JSON at any depth only
-/// inside Dynamic values. These cells also stay raw bytes on decode or
-/// materialization errors. Use one policy per cache.
+/// inside Dynamic values. Cells with JSON or Dynamic at any depth also stay
+/// raw bytes on decode or materialization errors. Use one policy per cache.
 ///
 /// # Safety
 ///
@@ -305,8 +305,8 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
     if matches!(ch_type, ChType::AggregateFunction { .. }) {
         return bytes_owned_ptr(py, cell);
     }
-    let fallback_on_error = contains_json(&ch_type);
-    if fallback_on_error && shared_json != SharedJson::Dynamic {
+    let has_json = contains_json(&ch_type);
+    if has_json && shared_json != SharedJson::Dynamic {
         return bytes_owned_ptr(py, cell);
     }
     let payload = &cell[consumed..];
@@ -318,14 +318,13 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
                 descriptor: cell[..consumed].to_vec(),
                 ch_type,
                 ctx,
-                fallback_on_error,
+                fallback_on_error: false,
             });
         }
         return fast;
     }
-    // Decode before preparing a context, so a bytes-fallback descriptor
-    // (Variant, Dynamic, ...) never runs the Python ctx machinery,
-    // which can raise (for one, a nested unknown timezone).
+    let fallback_on_error = has_json || contains_dynamic(&ch_type);
+    // Decode first to skip context preparation for unsupported values.
     let column = match decode_binary_value(&ch_type, payload) {
         Ok(column) => column,
         Err(BinaryValueError::Unsupported(_)) => return bytes_owned_ptr(py, cell),
@@ -365,6 +364,22 @@ fn contains_json(ch_type: &ChType) -> bool {
         ChType::Nested(fields) => fields.iter().any(|(_, ty)| contains_json(ty)),
         ChType::Variant(types) => types.iter().any(contains_json),
         ChType::SimpleAggregateFunction { inner, .. } => contains_json(inner),
+        _ => false,
+    }
+}
+
+/// Whether a shared-cell type has Dynamic at any depth.
+fn contains_dynamic(ch_type: &ChType) -> bool {
+    match ch_type {
+        ChType::Dynamic { .. } => true,
+        ChType::Nullable(inner) | ChType::LowCardinality(inner) | ChType::Array(inner) => {
+            contains_dynamic(inner)
+        }
+        ChType::Map(key, value) => contains_dynamic(key) || contains_dynamic(value),
+        ChType::Tuple(elements) => elements.iter().any(|(_, ty)| contains_dynamic(ty)),
+        ChType::Nested(fields) => fields.iter().any(|(_, ty)| contains_dynamic(ty)),
+        ChType::Variant(types) => types.iter().any(contains_dynamic),
+        ChType::SimpleAggregateFunction { inner, .. } => contains_dynamic(inner),
         _ => false,
     }
 }

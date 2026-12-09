@@ -1,5 +1,6 @@
 """Native codecs preserve the same scalar types inside object-valued columns."""
 
+import json
 import struct
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -371,3 +372,45 @@ def test_shared_binary_prefixes(client_factory, call, method, json_storage, enco
         )
         value = result.first_row[0] if method == "query" else result.iloc[0, 0] if method == "query_df" else result[0][0]
         assert value == expected
+
+
+@pytest.mark.parametrize(
+    "expression,expected",
+    [
+        pytest.param("""'{"g":[13,"x"]}'::JSON::Dynamic(max_types=0)""", {"g": [13, "x"]}, id="mixed-json"),
+        pytest.param("[13::Int64::Dynamic, 'x'::Dynamic, NULL::Dynamic]::Dynamic(max_types=0)", [13, "x", None], id="array"),
+        pytest.param("[[13::Int64::Dynamic], ['x'::Dynamic]]::Dynamic(max_types=0)", [[13], ["x"]], id="nested-array"),
+        pytest.param("map('a', 13::Int64::Dynamic, 'b', NULL::Dynamic)::Dynamic(max_types=0)", {"a": 13, "b": None}, id="map"),
+        pytest.param("tuple(13::Int64::Dynamic, 'x')::Dynamic(max_types=0)", (13, "x"), id="tuple"),
+        pytest.param("""'{"a":13}'::JSON(a Dynamic)::Dynamic(max_types=0)""", {"a": 13}, id="typed-path"),
+        pytest.param("'{}'::JSON(a Dynamic)::Dynamic(max_types=0)", {"a": None}, id="missing-typed-path"),
+        pytest.param("""'{"g":[13,"x"]}'::JSON(max_dynamic_paths=0)::Dynamic""", {"g": [13, "x"]}, id="json-shared-path"),
+    ],
+)
+def test_shared_nested_dynamic_values(client_factory, call, expression, expected):
+    query = f"SELECT {expression} SETTINGS input_format_json_infer_array_of_dynamic_from_array_of_different_types = 1"
+    for codec in ("python", "rust_strict"):
+        result = call(client_factory(native_codec=codec).query, query)
+        assert exact_cells(result.first_row[0]) == exact_cells(expected)
+
+
+@pytest.mark.parametrize("declared_json", [True, False], ids=["declared-json", "array-dynamic"])
+def test_shared_nested_dynamic_depth_fallback(client_factory, call, declared_json):
+    nested = 13
+    for _ in range(49):
+        nested = [{"a": nested}]
+    if declared_json:
+        document = json.dumps({"g": [{"a": nested}, 1]})
+        expression = f"'{document}'::JSON(max_dynamic_paths=0)"
+        expected = {"g": [{"a": nested}, 1]}
+    else:
+        document = json.dumps({"a": nested})
+        expression = f"['{document}'::JSON::Dynamic, 1::Int64::Dynamic]::Dynamic(max_types=0)"
+        expected = [{"a": nested}, 1]
+
+    query = f"SELECT {expression} SETTINGS input_format_json_infer_array_of_dynamic_from_array_of_different_types = 1"
+    python = call(client_factory(native_codec="python").query, query).first_row[0]
+    rust = call(client_factory(native_codec="rust_strict").query, query).first_row[0]
+    assert python == expected
+    if declared_json or not isinstance(rust, bytes):
+        assert rust == expected
