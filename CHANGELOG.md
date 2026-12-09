@@ -11,6 +11,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- NumPy and pandas query methods now honor read format overrides for `Date32`, `DateTime`, `DateTime64`, `Time`, and `Time64` columns, including `Nullable`, `LowCardinality`, and nested container columns. Before, `Date32`, `Time`, and `Time64` returned `datetime64` or `timedelta64` values (or raised `ProgrammingError` on `Time64` scales without a NumPy unit) instead of the requested `int`, `string`, or `time` format, and `Nullable` `DateTime` and `DateTime64` columns with the `int` format converted the integer ticks to timestamps or raised `TypeError`. `Nullable` `Time` and `Time64` columns now use `pandas.NA` with extended dtypes for the `string` and `time` formats as well as `int`, and with the `time` format return `datetime.time(0, 0)` when `use_none=False` and ignore masked ticks on `NULL` rows.
 - Synchronous inserts with the Rust codec no longer hang when reading or encoding input data raises `KeyboardInterrupt` or another `BaseException`. The insert raises the original exception.
 - Asynchronous inserts now raise the original exception when reading or encoding input data raises `KeyboardInterrupt` or another `BaseException`. Previously the insert could report success after storing only part of the input.
 - `insert_df` now preserves missing pandas values as NULL in `SimpleAggregateFunction` columns with nullable element types. Previously it could store zeros or NaNs, or raise an error for some element types, such as integers from a float column.
