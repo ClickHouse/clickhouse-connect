@@ -469,6 +469,11 @@ class TestDynamic:
         "cell, expected",
         [
             pytest.param(
+                b"\x1e\x1e" + _JSON_DESCRIPTOR + b"\x01\x01" + _JSON_ITEMS,
+                [[_JSON_ITEMS_EXPECTED]],
+                id="Array(Array(JSON))",
+            ),
+            pytest.param(
                 b"\x1e\x23" + _JSON_DESCRIPTOR + b"\x02\x00" + _JSON_ITEMS + b"\x01",
                 [_JSON_ITEMS_EXPECTED, None],
                 id="Array(Nullable(JSON))",
