@@ -12,6 +12,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- With `server_side_params=True`, SQLAlchemy can now reflect view definitions, and Alembic autogenerate can read MergeTree setting defaults. Previously, view reflection raised a compile error, and Alembic could report changes for settings already at their defaults.
 - With `clickhouse-connect-core` 0.3.0 or later, the Rust codec decodes values in Dynamic shared storage whose type contains Dynamic, such as `Array(Dynamic)`, `Map` and `Tuple` values, mixed-type JSON arrays, and JSON typed paths. Before, row and column results could contain encoded bytes.
 - With `clickhouse-connect-core` 0.3.0 or later, the Rust codec decodes JSON inside Dynamic columns into dictionaries in row and column results, including JSON held in shared storage. Before, it could return the encoded bytes.
 - Synchronous inserts with the Rust codec no longer hang when reading or encoding input data raises `KeyboardInterrupt` or another `BaseException`. The insert raises the original exception.
