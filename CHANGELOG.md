@@ -7,6 +7,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### New Features
 
+- Alembic can autogenerate ordered create, modify, and drop operations for registered `ClickHouseMaterializedView` entities, including refreshable views. Registering a materialized view enables drops of undeclared materialized views in compared schemas. Pass `clickhousedb_drop_undeclared_materialized_views=False` to keep them.
 - Alembic can autogenerate ordered create, replace, and drop operations for ordinary ClickHouse views and SQL functions registered with `register_entities`. Registering an ordinary view makes autogenerate drop undeclared views in compared schemas by default. Pass `clickhousedb_drop_undeclared_views=False` to keep them. Comparison is read-only by default, with an opt-in scratch view for SELECT definitions rewritten by the server.
 
 ### Bug Fixes

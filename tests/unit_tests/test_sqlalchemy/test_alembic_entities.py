@@ -1,6 +1,6 @@
 import subprocess
 import sys
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,19 +9,31 @@ from alembic.autogenerate import render_python_code
 from alembic.autogenerate.api import AutogenContext
 from alembic.operations import ops
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Column, MetaData
+from sqlalchemy import Column, MetaData, text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
-from clickhouse_connect.cc_sqlalchemy import ClickHouseFunction, ClickHouseView, register_entities, types
+from clickhouse_connect.cc_sqlalchemy import (
+    ClickHouseFunction,
+    ClickHouseMaterializedView,
+    ClickHouseRefresh,
+    ClickHouseView,
+    register_entities,
+    types,
+)
 from clickhouse_connect.cc_sqlalchemy.alembic import (
     COMPARE_ENTITIES_OPT,
     DROP_UNDECLARED_FUNCTIONS_OPT,
+    DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT,
     DROP_UNDECLARED_VIEWS_OPT,
     ENTITY_SCRATCH_VIEWS_OPT,
+    CreateClickHouseMaterializedViewOp,
     CreateClickHouseViewOp,
     DropClickHouseFunctionOp,
+    DropClickHouseMaterializedViewOp,
     DropClickHouseViewOp,
     EntityComparisonError,
+    ModifyClickHouseMaterializedViewRefreshOp,
+    ModifyClickHouseViewSQLSecurityOp,
 )
 from clickhouse_connect.cc_sqlalchemy.alembic import entities as compare
 from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
@@ -127,13 +139,293 @@ def test_view_property_changes_with_identical_select(monkeypatch, field):
     ],
 )
 def test_view_head(sql, expected):
-    assert compare._view_head(sql) == expected
+    head = compare._view_head(sql)
+    assert (head.mode, head.definer, head.columns) == expected
+    assert head.target is head.engine is head.refresh is None
 
 
 @pytest.mark.parametrize("sql", ["SELECT 13", "CREATE VIEW v (`n` UInt32) SQL FOO NONE AS SELECT 13", "CREATE VIEW v AS"])
 def test_bad_view_head(sql):
     with pytest.raises(ValueError):
         compare._view_head(sql)
+
+
+@pytest.mark.parametrize(
+    "kwargs,error",
+    [
+        ({}, ValueError),
+        ({"engine": "Memory", "sql_security": "invoker"}, ValueError),
+        ({"engine": "Memory", "schema": ""}, ValueError),
+        ({"engine": "Memory", "columns": ["bad"]}, TypeError),
+        ({"engine": "Memory", "depends_on": ["bad"]}, TypeError),
+    ],
+)
+def test_invalid_materialized_view(kwargs, error):
+    with pytest.raises(error):
+        ClickHouseMaterializedView("mv", "SELECT 13", **kwargs)
+
+
+def test_materialized_view_registration():
+    metadata = MetaData()
+
+    def declare(column_type):
+        return ClickHouseMaterializedView("v", "SELECT 13 AS n", engine="Memory", columns=[Column("n", column_type)])
+
+    mv = declare(types.UInt8)
+    consumer = ClickHouseView("consumer", "SELECT n FROM v", depends_on=[mv])
+    with pytest.raises(ValueError, match="not registered"):
+        register_entities(metadata, [consumer])
+    register_entities(metadata, [mv, consumer])
+    register_entities(metadata, [declare(types.UInt8), consumer])
+    assert isinstance(mv.columns, tuple)
+    with pytest.raises(ValueError, match="Conflicting"):
+        register_entities(metadata, [declare(types.UInt32)])
+    with pytest.raises(ValueError, match="Conflicting"):
+        register_entities(metadata, [ClickHouseView(mv.name, mv.select)])
+
+
+@pytest.mark.parametrize(
+    "clause,target,engine",
+    [
+        ("TO `a.b`.`AS` (`n` UInt8)", ("a.b", "AS"), None),
+        ("(`n` UInt8) ENGINE = MergeTree ORDER BY (n)", None, "MergeTree ORDER BY (n)"),
+    ],
+)
+def test_materialized_view_head(clause, target, engine):
+    refresh = "REFRESH EVERY 1 DAY OFFSET 2 HOURS RANDOMIZE FOR 5 MINUTES DEPENDS ON db.`TO` SETTINGS refresh_retries = 3 APPEND"
+    head = compare._view_head(f"CREATE MATERIALIZED VIEW db.as {refresh} {clause} DEFINER = `user 1` SQL SECURITY DEFINER AS SELECT 13")
+    assert (head.target, head.engine, head.refresh, head.columns) == (target, engine, refresh, "`n` UInt8")
+    assert (head.mode, head.definer) == ("DEFINER", "user 1")
+    assert compare._stored_refresh(head.refresh) == ClickHouseRefresh(
+        every="1 DAY",
+        offset="2 HOURS",
+        randomize_for="5 MINUTES",
+        depends_on=(("db", "TO"),),
+        settings={"refresh_retries": 3},
+        append=True,
+    )
+
+
+@pytest.mark.parametrize("column", ["as", "comment", "definer", "engine", "refresh", "sql", "to"])
+def test_materialized_view_head_engine_keyword_identifier(column):
+    engine = f"MergeTree ORDER BY {column} SETTINGS index_granularity = 8192"
+    head = compare._view_head(
+        f"CREATE MATERIALIZED VIEW db.v (`{column}` UInt8) ENGINE = {engine} COMMENT '' AS SELECT toUInt8(13) AS `{column}`"
+    )
+    assert head.engine == engine
+    assert head.has_comment
+
+
+@pytest.mark.parametrize("expression", ["engine = 1", "definer = 1"])
+def test_materialized_view_head_keyword_in_engine_expression(expression):
+    engine = f"MergeTree ORDER BY {expression}"
+    head = compare._view_head(f"CREATE MATERIALIZED VIEW v (`n` UInt8) ENGINE = {engine} AS SELECT toUInt8(13) AS n")
+    assert head.engine == engine
+    assert head.definer is None
+
+
+@pytest.mark.parametrize("schema", ["append", "appending"])
+@pytest.mark.parametrize("append", [False, True])
+def test_stored_refresh_dependency_named_like_append(schema, append):
+    sql = f"REFRESH EVERY 1 DAY DEPENDS ON default.first, {schema}.second" + (" APPEND" if append else "")
+    refresh = compare._stored_refresh(sql)
+    assert refresh == ClickHouseRefresh(every="1 DAY", depends_on=(("default", "first"), (schema, "second")), append=append)
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_refresh_dependency_ordering(monkeypatch, cycle):
+    first = ClickHouseMaterializedView(
+        "z_mv", "SELECT 13", to_table="target", refresh=ClickHouseRefresh(every="1 DAY", depends_on=("a_mv",) if cycle else ())
+    )
+    second = ClickHouseMaterializedView(
+        "a_mv", "SELECT 13", to_table="target", refresh=ClickHouseRefresh(every="1 DAY", depends_on=(("my_db", "z_mv"),))
+    )
+    context = _context(second, first)
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "my_db")
+    monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {})
+    upgrade = ops.UpgradeOps([])
+    if cycle:
+        with pytest.raises(EntityComparisonError, match="dependency cycle") as exc:
+            compare._compare_clickhouse_entities(context, upgrade, {None})
+        assert exc.value.kind == "materialized_view"
+    else:
+        compare._compare_clickhouse_entities(context, upgrade, {None})
+        assert [op.name for op in upgrade.ops if isinstance(op, CreateClickHouseMaterializedViewOp)] == ["z_mv", "a_mv"]
+
+
+@pytest.mark.parametrize(
+    ("fragment", "reason"),
+    [
+        (r"\\:word", r"contains \\:"),
+        (":$", r"version-dependent bind parameter pattern with \$"),
+        (":$x", r"version-dependent bind parameter pattern with \$"),
+        ("$:x", r"version-dependent bind parameter pattern with \$"),
+        (":a$:", r"version-dependent bind parameter pattern with \$"),
+    ],
+)
+def test_materialized_view_refuses_unreplayable_stored_sql(monkeypatch, fragment, reason):
+    context = _context(**{DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT: True})
+    select = "SELECT 13 AS n"
+    old = compare._ViewRow(select, f"CREATE MATERIALIZED VIEW mv TO target COMMENT '{fragment}' AS {select}", "", "MaterializedView")
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {"mv": old})
+    with pytest.raises(EntityComparisonError, match=reason + " and cannot be replayed") as exc:
+        compare._compare_clickhouse_entities(context, ops.UpgradeOps([]), {None})
+    assert isinstance(exc.value.reflected, ClickHouseMaterializedView)
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_incremental_refresh_requires_manual_comparison(monkeypatch, declared):
+    select = "SELECT 13 AS n"
+    mv = ClickHouseMaterializedView("mv", select, to_table="target", refresh=ClickHouseRefresh(every="1 DAY", append=True))
+    old = compare._ViewRow(
+        select, f"CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 DAY APPEND INCREMENTAL TO target AS {select}", "", "MaterializedView"
+    )
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {"mv": old})
+    context = _context(*([mv] if declared else []), **{DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT: True})
+    upgrade = ops.UpgradeOps([])
+    if declared:
+        with pytest.raises(EntityComparisonError, match="incremental refresh requires an explicit migration"):
+            compare._compare_clickhouse_entities(context, upgrade, {None})
+    else:
+        compare._compare_clickhouse_entities(context, upgrade, {None})
+        (drop,) = upgrade.ops
+        assert isinstance(drop, DropClickHouseMaterializedViewOp)
+        reverse = drop.reverse()
+        assert isinstance(reverse, ops.ExecuteSQLOp)
+        assert reverse.sqltext == old.create_query
+
+
+@pytest.mark.parametrize("fragment", [":word", "[[:alpha:]]", "x::UInt8", "12:30", "%", "%%", "{p:T}"])
+def test_materialized_view_replay_text(fragment):
+    sql = f"CREATE MATERIALIZED VIEW mv ENGINE = Memory AS SELECT '{fragment}' AS n"
+    reverse = DropClickHouseMaterializedViewOp("mv", existing_sql=sql).reverse()
+    assert isinstance(reverse, ops.ExecuteSQLOp)
+    compiled = text(reverse.sqltext).compile(dialect=ClickHouseDialect(paramstyle="pyformat"))
+    assert not compiled.params
+    assert str(compiled) % {} == sql
+
+
+@pytest.mark.parametrize("kind", ["drop", "refresh"])
+def test_materialized_view_reverse_existing_sql(kind):
+    if kind == "drop":
+        make_op = DropClickHouseMaterializedViewOp
+        old_sql = "CREATE MATERIALIZED VIEW mv ENGINE = Memory AS SELECT 13 AS n"
+    else:
+
+        def make_op(name, **kwargs):
+            return ModifyClickHouseMaterializedViewRefreshOp(name, ClickHouseRefresh(every="2 DAYS"), **kwargs)
+
+        old_sql = "ALTER TABLE mv MODIFY REFRESH EVERY 1 DAY"
+    with pytest.raises(NotImplementedError):
+        make_op("mv").reverse()
+    reverse = make_op("mv", existing_sql=old_sql).reverse()
+    assert isinstance(reverse, ops.ExecuteSQLOp)
+    assert reverse.sqltext == old_sql
+    with pytest.raises(ValueError, match="cannot be replayed"):
+        make_op("mv", existing_sql=old_sql + r" /* \:literal */").reverse()
+
+
+@pytest.mark.parametrize("change", ["definer", "remove_refresh", "no_security_with_new_target"])
+def test_materialized_view_security_and_refresh_changes(monkeypatch, change):
+    select = "SELECT 13 AS n"
+    refresh = ClickHouseRefresh(every="1 DAY") if change == "remove_refresh" else None
+    security = "" if change == "no_security_with_new_target" else " DEFINER = owner SQL SECURITY DEFINER"
+    schedule = f" {refresh.render()}" if refresh else ""
+    row = compare._ViewRow(
+        select,
+        f"CREATE MATERIALIZED VIEW mv{schedule} TO default.target{security} AS {select}",
+        "owner" if security else "",
+        "MaterializedView",
+    )
+    mv = ClickHouseMaterializedView("mv", select, to_table="target", refresh=refresh)
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {"mv": row})
+    upgrade = ops.UpgradeOps([])
+    if change == "no_security_with_new_target":
+        with pytest.raises(EntityComparisonError, match="no security clause"):
+            compare._compare_clickhouse_entities(_context(replace(mv, to_table="other", definer="other_owner")), upgrade, {None})
+        return
+    if change == "remove_refresh":
+        compare._compare_clickhouse_entities(_context(replace(mv, refresh=None)), upgrade, {None})
+        drop, create = upgrade.ops
+        assert isinstance(drop, DropClickHouseMaterializedViewOp)
+        assert isinstance(create, CreateClickHouseMaterializedViewOp) and create.refresh is None
+    else:
+        compare._compare_clickhouse_entities(_context(replace(mv, definer="other_owner")), upgrade, {None})
+        (change_security,) = upgrade.ops
+        assert isinstance(change_security, ModifyClickHouseViewSQLSecurityOp)
+        assert change_security.definer == "other_owner" and change_security.reverse().definer == "owner"
+
+
+def test_view_and_materialized_view_conflict_across_metadata(monkeypatch):
+    select = "SELECT 13 AS n"
+    context = _context(ClickHouseView("v", select))
+    other = _context(ClickHouseMaterializedView("v", select, schema="default", engine="Memory"))
+    context.metadata = [context.metadata, other.metadata]
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    with pytest.raises(EntityComparisonError, match="share the same name"):
+        compare._compare_clickhouse_entities(context, ops.UpgradeOps([]), {None})
+
+
+@pytest.mark.parametrize("declared_kind", ["view", "materialized_view"])
+@pytest.mark.parametrize("drop", [None, False, True])
+def test_declared_kind_differs_from_stored_kind(monkeypatch, declared_kind, drop):
+    select = "SELECT 13 AS n"
+    if declared_kind == "view":
+        declared = ClickHouseView("v", select)
+        row = compare._ViewRow(select, f"CREATE MATERIALIZED VIEW default.v TO default.t (`n` UInt8) AS {select}", "", "MaterializedView")
+        option = DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT
+        expected = ["drop_clickhouse_materialized_view", "create_clickhouse_view"]
+    else:
+        declared = ClickHouseMaterializedView("v", select, to_table="t")
+        row = compare._ViewRow(select, f"CREATE VIEW default.v AS {select}", "")
+        option = DROP_UNDECLARED_VIEWS_OPT
+        expected = ["drop_clickhouse_view", "create_clickhouse_materialized_view"]
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {"v": row})
+    monkeypatch.setattr(compare, "_view_columns", lambda *args: (Column("n", types.UInt8),))
+    upgrade = ops.UpgradeOps([])
+    context = _context(declared, **{option: drop})
+    if drop is not True:
+        with pytest.raises(EntityComparisonError, match="stored object with this name is a") as error:
+            compare._compare_clickhouse_entities(context, upgrade, {None})
+        assert error.value.kind == declared_kind and error.value.name == "v"
+        return
+    compare._compare_clickhouse_entities(context, upgrade, {None})
+    assert [diff[0] for diff in upgrade.as_diffs()] == expected
+
+
+def test_managed_materialized_view_filters_inner_table_drops(monkeypatch):
+    mv = ClickHouseMaterializedView("mv", "SELECT 13 AS n", schema="reporting", engine="Memory")
+    default_inner = ops.DropTableOp(".inner_id.default")
+    reporting_inner = ops.DropTableOp(".inner_id.reporting", schema="reporting")
+    other_inner = ops.DropTableOp(".inner_id.other", schema="other")
+    ordinary = ops.DropTableOp("table", schema="reporting")
+    upgrade = ops.UpgradeOps([default_inner, reporting_inner, other_inner, ordinary])
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {})
+    compare._compare_clickhouse_entities(_context(mv), upgrade, {None})
+    assert upgrade.ops[:2] == [other_inner, ordinary]
+    assert isinstance(upgrade.ops[2], CreateClickHouseMaterializedViewOp)
+
+
+def test_refresh_modify_qualifies_session_dependencies(monkeypatch):
+    select = "SELECT 13 AS n"
+    refresh = ClickHouseRefresh(every="1 DAY", depends_on=("upstream",))
+    mv = ClickHouseMaterializedView("mv", select, schema="reporting", to_table="target", refresh=refresh)
+    row = compare._ViewRow(
+        select, f"CREATE MATERIALIZED VIEW reporting.mv REFRESH EVERY 1 DAY TO default.target AS {select}", "", "MaterializedView"
+    )
+    monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
+    monkeypatch.setattr(compare, "_view_catalog", lambda _, __, database, *args, **kwargs: {"mv": row} if database == "reporting" else {})
+    monkeypatch.setattr(compare, "_format_query", lambda _, sql: sql)
+    upgrade = ops.UpgradeOps([])
+    compare._compare_clickhouse_entities(_context(mv), upgrade, {None})
+    (change,) = upgrade.ops
+    assert isinstance(change, ModifyClickHouseMaterializedViewRefreshOp)
+    assert change.refresh.depends_on == (("default", "upstream"),)
 
 
 @pytest.mark.parametrize(
