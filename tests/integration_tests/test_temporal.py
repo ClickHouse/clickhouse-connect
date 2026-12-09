@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from clickhouse_connect.driver.exceptions import ProgrammingError
+from clickhouse_connect.driver.exceptions import DataError, ProgrammingError
 from tests.integration_tests.conftest import TestConfig
 
 
@@ -256,17 +256,18 @@ def test_nullable_time_columns(param_client, call, table_context):
 
 
 @pytest.mark.parametrize(
-    "invalid_value",
+    "invalid_value,rust_match",
     [
-        "1000:00:00",  # Out of range string
-        3600000,  # Out of range int
+        ("1000:00:00", "invalid Time literal"),
+        (3600000, "outside logical range"),
     ],
 )
-def test_time_out_of_range_values(param_client, call, table_context, invalid_value: Any):
-    """Test that out-of-range Time values raise ValueError."""
+def test_time_out_of_range_values(param_client, call, table_context, test_config: TestConfig, invalid_value: Any, rust_match: str):
+    """Test that the client rejects out-of-range Time values."""
+    expected, match = (DataError, rust_match) if test_config.native_codec != "python" else (ValueError, "out of range")
     with table_context(TABLE_NAME, STANDARD_TIME_TABLE_SCHEMA, settings={"enable_time_time64_type": 1}):
-        with pytest.raises(ValueError, match="out of range"):
-            rows = [create_test_row(0, invalid_value)]
+        rows = [create_test_row(0, invalid_value)]
+        with pytest.raises(expected, match=match):
             call(param_client.insert, TABLE_NAME, rows)
 
 
@@ -278,11 +279,12 @@ def test_time_out_of_range_values(param_client, call, table_context, invalid_val
         ("10:00:00.123.456", "10:00:00.123.456"),  # Invalid fractional format
     ],
 )
-def test_invalid_time_formats(param_client, call, table_context, time_val: str, time64_val: str):
-    """Test that invalid time formats raise ValueError."""
+def test_invalid_time_formats(param_client, call, table_context, test_config: TestConfig, time_val: str, time64_val: str):
+    """Test that the client rejects invalid time formats."""
+    expected = DataError if test_config.native_codec != "python" else ValueError
     with table_context(TABLE_NAME, STANDARD_TIME_TABLE_SCHEMA, settings={"enable_time_time64_type": 1}):
-        with pytest.raises(ValueError):
-            rows = [create_nullable_test_row(0, t=time_val, t64_us=time64_val, t64_ns=time64_val)]
+        rows = [create_nullable_test_row(0, t=time_val, t64_us=time64_val, t64_ns=time64_val)]
+        with pytest.raises(expected):
             call(param_client.insert, TABLE_NAME, rows)
 
 
@@ -552,12 +554,16 @@ def test_time64_extended_scale_insert_df(param_client, call, table_context):
 
 
 @pytest.mark.parametrize("values", [["00:00:05.12", None], [None, "00:00:05.12"], [None, None]])
-def test_time64_nat_into_non_nullable_insert_df_rejected(param_client, call, table_context, values):
+def test_time64_nat_into_non_nullable_insert_df_rejected(param_client, call, table_context, test_config: TestConfig, values):
     """NaT aimed at a non-nullable Time64 column reports the NaT rather than emitting a short block."""
     table = "temp_time64_nat_non_nullable_test"
+    if test_config.native_codec != "python":
+        expected, match = DataError, r"is NaT but Time64\(3\) is not Nullable"
+    else:
+        expected, match = ValueError, "NaT out of range"
     with table_context(table, ["id UInt32", "t Time64(3)"], settings={"enable_time_time64_type": 1}):
         df = pd.DataFrame({"id": [1, 2], "t": pd.to_timedelta(values)})
-        with pytest.raises(ValueError, match="NaT out of range"):
+        with pytest.raises(expected, match=match):
             call(param_client.insert_df, table, df)
 
 
