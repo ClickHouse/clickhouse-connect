@@ -412,5 +412,7 @@ def test_shared_nested_dynamic_depth_fallback(client_factory, call, declared_jso
     python = call(client_factory(native_codec="python").query, query).first_row[0]
     rust = call(client_factory(native_codec="rust_strict").query, query).first_row[0]
     assert python == expected
-    if declared_json or not isinstance(rust, bytes):
+    if declared_json:
         assert rust == expected
+    else:
+        assert isinstance(rust, bytes)
