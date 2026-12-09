@@ -208,7 +208,7 @@ def _server_settings(connection: Any, names: Sequence[str]) -> dict[str, tuple[s
     if connection is None or not names:
         return {}
     statement = text("SELECT name, value, type FROM system.merge_tree_settings WHERE name IN :names" + _CATALOG_LIMIT).bindparams(
-        bindparam("names", expanding=True)
+        bindparam("names", type_=String(), expanding=True)
     )
     try:
         rows = connection.execute(with_internal_query_formats(statement), {"names": list(names)}).fetchall()
