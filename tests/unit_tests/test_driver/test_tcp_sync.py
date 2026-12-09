@@ -790,6 +790,38 @@ def test_server_error_before_data_can_reuse_connection(scripted, show_error, mes
     assert _query(backend, "SELECT 79").summary == {"query_id": _QUERY_ID}
 
 
+@pytest.mark.parametrize(
+    "name,minor,retired",
+    [("limit", 6, True), ("limit", 7, False), ("value", 6, False)],
+    ids=["setting-26.6", "setting-26.7", "non-setting-26.6"],
+)
+def test_packet_read_error_connection_reuse(scripted, server_hello, name, minor, retired):
+    backend, peer = scripted
+    backend._builtin_settings = frozenset({"limit"})
+    sql = f"SELECT {{{name}:UInt32}}"
+    server_hello = server_hello.replace(b"ClickHouse\x1a\x08", b"ClickHouse\x1a" + bytes([minor]), 1)
+
+    def reject(sock, engine):
+        _request(sock, engine, sql, parameters=[(name, "13")])
+        sock.sendall(_exception(467, "Cannot parse query parameter"))
+        if not retired:
+            respond(sock, engine)
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 79")
+        sock.sendall(_END)
+
+    peer(reject, hello=server_hello)
+    with pytest.raises(DatabaseError, match="Cannot parse query parameter") as error:
+        backend.execute_query(QueryContext(sql, parameters={name: 13}), QueryRuntime(settings={"query_id": _QUERY_ID}), sql)
+    assert type(error.value) is DatabaseError
+    assert error.value.code == 467
+    if retired:
+        assert backend._connection is None
+        peer(respond)
+    assert _query(backend, "SELECT 79").summary == {"query_id": _QUERY_ID}
+
+
 @pytest.mark.parametrize("streaming,error_type", [(True, StreamFailureError), (False, DatabaseError)])
 def test_server_error_after_data_preserves_prior_blocks(scripted, streaming, error_type):
     backend, peer = scripted
@@ -1365,11 +1397,23 @@ def test_insert_is_not_retried_even_if_runtime_is_retryable(scripted):
     assert type(error.value) is OperationalError
 
 
-@pytest.mark.parametrize("failure", ["schema", "serialization", "transport", "transport-after-serialization", "interrupt"])
-def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
+@pytest.mark.parametrize(
+    "failure,pipelined",
+    [
+        ("schema", False),
+        ("serialization", False),
+        ("transport", False),
+        ("transport-after-serialization", False),
+        pytest.param("interrupt", False, id="interrupt-wait"),
+        pytest.param("interrupt", True, id="interrupt-pipelined"),
+    ],
+)
+def test_data_insert_closes_without_terminator_or_retry(scripted, failure, pipelined):
     backend, peer = scripted
     context = InsertContext("target", ["n"], [get_from_name("UInt8")], data=[(13,), (79,)])
+    context._fresh_insert_schema = pipelined
     serialized_error = DataError("Unable to write the second block")
+    interrupt = KeyboardInterrupt()
     parameters = [("value", "79")]
 
     def respond(sock, engine):
@@ -1384,7 +1428,8 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
         if failure == "transport":
             return
         header = _block(0, ("other", "UInt8", b"")) if failure == "schema" else _HEADER
-        sock.sendall(_data(header))
+        if not pipelined:
+            sock.sendall(_data(header))
         if failure in ("serialization", "transport-after-serialization", "interrupt"):
             assert _read_exact(sock, len(_ROWS) + 2) == b"\x02\x00" + _ROWS
         if failure != "transport-after-serialization":
@@ -1395,7 +1440,7 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
         yield _ROWS
         context.insert_exception = serialized_error
         if failure == "interrupt":
-            raise KeyboardInterrupt
+            raise interrupt
         if failure == "transport-after-serialization":
             closed.result(timeout=3)
             yield _ROWS
@@ -1418,6 +1463,9 @@ def test_data_insert_closes_without_terminator_or_retry(scripted, failure):
         backend.execute_data_insert(context, runtime, body(), retry_body)
     if error_type is DataError:
         assert error.value is serialized_error
+    if error_type is KeyboardInterrupt:
+        assert error.value is interrupt
+        assert backend._connection is None
     assert context.insert_exception is None
     closed.result(timeout=3)
 

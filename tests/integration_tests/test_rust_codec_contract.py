@@ -469,7 +469,10 @@ def test_async_pending_read_cancellation_releases_worker(strict_client, call, cl
             release_blocks.set()
             if not consumer_done.is_set():
                 source.close()
-                if not tcp:
+                if tcp:
+                    if source._exchange.blocks is not None:
+                        source._exchange.blocks.shutdown()
+                else:
                     source.queue.put_nowait(("eof", None))
                 await asyncio.to_thread(consumer_done.wait, 2)
 
