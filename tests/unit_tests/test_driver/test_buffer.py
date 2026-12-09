@@ -117,6 +117,31 @@ def test_compiled_buffer_closes_sync_source_inline_on_loop_thread():
     assert asyncio.run(drop()) == [True]
 
 
+def test_compiled_buffer_closes_source_when_loop_closes_first():
+    closed = threading.Event()
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+            self._loop = asyncio.get_running_loop()
+
+        def close(self):
+            closed.set()
+
+    async def drop():
+        asyncio.get_running_loop().stop()
+        buffer = CResponseBuffer(Source())
+        del buffer
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(drop())
+    finally:
+        loop.close()
+
+    assert closed.wait(5)
+
+
 def test_read_ints():
     for cls in CResponseBuffer, PyResponseBuffer:
         buff = bytes_source("05 20 00 00 00 00 00 00 68 10 83 03 77", cls=cls)

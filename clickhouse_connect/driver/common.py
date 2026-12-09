@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import struct
 import sys
+import threading
 import weakref
 from collections.abc import Callable, Generator, Iterator, MutableSequence, Sequence
 from io import IOBase
@@ -66,14 +67,44 @@ async def _close_async(source: _CloseableSource) -> None:
         await close_result
 
 
+class _AbandonedStreamClose:
+    def __init__(self, source: _CloseableSource):
+        self.source: _CloseableSource | None = source
+
+    def __call__(self) -> None:
+        source, self.source = self.source, None
+        try:
+            if source is not None:
+                source.close()
+        except Exception:
+            logger.debug("Error closing an abandoned stream", exc_info=True)
+
+    def __del__(self) -> None:
+        # A closing loop can discard the scheduled callback.
+        if self.source is not None and not sys.is_finalizing():
+            try:
+                threading.Thread(target=self, daemon=True).start()
+            except RuntimeError:
+                pass
+
+
+def _close_abandoned_stream(loop: asyncio.AbstractEventLoop, source: _CloseableSource) -> None:
+    close = _AbandonedStreamClose(source)
+    try:
+        # GC can invoke this callback while the current thread holds a queue lock.
+        if loop.is_running():
+            loop.call_soon_threadsafe(close)
+    except RuntimeError:
+        pass
+
+
 def _close_collected(source: _CloseableSource) -> None:
     """Close a source from a finalizer, on the source's event loop when it has a running one."""
     loop = getattr(source, "_loop", None)
     if loop is None or not loop.is_running():
         source.close()
         return
-    # GC can run the finalizer while this thread holds the source's queue lock.
-    loop.call_soon_threadsafe(source.close)
+    _close_abandoned_stream(loop, source)
 
 
 def array_type(size: int, signed: bool):
