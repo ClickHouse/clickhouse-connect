@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import queue
-import sys
 import threading
 import weakref
 import zlib
@@ -11,6 +10,7 @@ from typing import cast
 
 from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue
 from clickhouse_connect.driver.asyncqueue import Full as AsyncQueueFull
+from clickhouse_connect.driver.common import _close_abandoned_stream
 from clickhouse_connect.driver.compression import _lz4_decompressor, _zstd_decompressor, available_compression
 from clickhouse_connect.driver.exceptions import Error, OperationalError
 from clickhouse_connect.driver.transform import Transform
@@ -46,37 +46,6 @@ def _run_on_loop(loop: asyncio.AbstractEventLoop, callback: Callable[[], None]) 
     except RuntimeError:
         return False
     return True
-
-
-class _AbandonedStreamClose:
-    def __init__(self, source: Closable):
-        self.source: Closable | None = source
-
-    def __call__(self) -> None:
-        source, self.source = self.source, None
-        try:
-            if source is not None:
-                source.close()
-        except Exception:
-            logger.debug("Error closing an abandoned stream", exc_info=True)
-
-    def __del__(self) -> None:
-        # A closing loop can discard the scheduled callback.
-        if self.source is not None and not sys.is_finalizing():
-            try:
-                threading.Thread(target=self, daemon=True).start()
-            except RuntimeError:
-                pass
-
-
-def _close_abandoned_stream(loop: asyncio.AbstractEventLoop, source: Closable) -> None:
-    close = _AbandonedStreamClose(source)
-    try:
-        # GC can invoke this callback while the current thread holds a queue lock.
-        if loop.is_running():
-            loop.call_soon_threadsafe(close)
-    except RuntimeError:
-        pass
 
 
 def _watch_stream(owner: object, source: Closable) -> weakref.finalize:

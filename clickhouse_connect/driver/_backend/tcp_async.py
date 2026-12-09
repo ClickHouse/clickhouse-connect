@@ -45,6 +45,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     request_defaults,
     request_settings,
     response_timezone,
+    reusable_after_exception,
     select_database_target,
     server_error,
     socket_read_state,
@@ -134,6 +135,7 @@ class _Response:
     error: BaseException | None = None
     insert_write_ready: asyncio.Event | None = None
     insert_terminator_queued: bool = False
+    parameters: list[tuple[str, str]] | None = None
 
     async def next_event(self) -> _Event:
         kind, payload = await self.events.get()
@@ -323,6 +325,7 @@ class TcpAsyncBackend:
         insert_text: bool = False,
         insert_data: bool = False,
         use_target: _UseTarget | None = None,
+        parameters: list[tuple[str, str]] | None = None,
     ) -> _Response:
         if exchange.closed:
             raise OperationalError(_CLOSED)
@@ -332,7 +335,14 @@ class TcpAsyncBackend:
             raise _TransportError("The TCP connection closed before a response")
         exchange.completed = exchange.response_started = exchange.data_seen = False
         response = _Response(
-            exchange, self._io_timeout if timeout is None else timeout, query, streaming, insert_text, insert_data, use_target
+            exchange,
+            self._io_timeout if timeout is None else timeout,
+            query,
+            streaming,
+            insert_text,
+            insert_data,
+            use_target,
+            parameters=parameters,
         )
         conn.response = response
         self._arm_read_timeout(conn)
@@ -375,7 +385,9 @@ class TcpAsyncBackend:
                     elif kind == "Exception":
                         check_feed_error(error)
                         exchange = response.exchange
-                        exchange.completed = bool(conn.engine.reusable) and not response.schema_seen
+                        exchange.completed = not response.schema_seen and reusable_after_exception(
+                            conn, response.parameters, self._builtin_settings
+                        )
                         self._end_response(
                             conn, response, error=server_error(payload, self.show_clickhouse_errors, streaming=exchange.streaming)
                         )
@@ -621,7 +633,7 @@ class TcpAsyncBackend:
     async def _control_query(
         self, exchange: _AsyncExchange, conn: _Connection, sql: str, parameters: list[tuple[str, str]] | None = None
     ) -> list[bytes]:
-        response = self._begin(conn, exchange)
+        response = self._begin(conn, exchange, parameters=parameters)
         queue_query(conn.engine.query, sql, "", None, parameters)
         await self._send(conn)
         blocks: list[bytes] = []
@@ -706,7 +718,13 @@ class TcpAsyncBackend:
                     conn = await self._ensure_connection(exchange)
                     await self._select_database(exchange, conn, database)
                     response = self._begin(
-                        conn, exchange, query=True, streaming=context.streaming, insert_text=insert_text, use_target=use_target
+                        conn,
+                        exchange,
+                        query=True,
+                        streaming=context.streaming,
+                        insert_text=insert_text,
+                        use_target=use_target,
+                        parameters=parameters,
                     )
                     send_request = conn.engine.insert if insert_text else conn.engine.query
                     queue_query(send_request, sql, query_id, settings, parameters)
@@ -795,7 +813,7 @@ class TcpAsyncBackend:
         try:
             conn = await self._ensure_connection(exchange)
             await self._select_database(exchange, conn, database)
-            response = self._begin(conn, exchange, insert_data=True)
+            response = self._begin(conn, exchange, insert_data=True, parameters=parameters)
             if pipelined:
                 response.insert_write_ready = asyncio.Event()
             queue_query(conn.engine.insert, sql, query_id, settings, parameters)
