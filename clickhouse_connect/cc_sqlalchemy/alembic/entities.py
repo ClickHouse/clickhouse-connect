@@ -42,7 +42,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
     _EntityKey,
     _normalize_sql_security,
 )
-from clickhouse_connect.cc_sqlalchemy.inspector import _database_name, get_columns, with_internal_query_formats
+from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, _database_name, get_columns, with_internal_query_formats
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import find_top_level_clause, split_top_level
 from clickhouse_connect.driver.binding import (
@@ -66,7 +66,6 @@ DROP_UNDECLARED_FUNCTIONS_OPT = "clickhousedb_drop_undeclared_functions"
 ENTITY_SCRATCH_VIEWS_OPT = "clickhousedb_entity_scratch_views"
 
 _SCRATCH_PREFIX = "_cc_scratch_"
-_CATALOG_LIMIT = " LIMIT 18446744073709551615"
 _SYSTEM_DATABASES = frozenset({"system", "information_schema", "INFORMATION_SCHEMA"})
 _AST_CALL = re.compile(r"^\s*Function (.*?)(?: \(alias |\s+\(children |$)")
 _INTERNAL_EXEC_OPTIONS = with_internal_query_formats(text("")).get_execution_options()
@@ -255,7 +254,7 @@ def _ast_dump(connection: Connection, select: str, database: str) -> tuple[str, 
     # The outer LIMIT suppresses the driver's default limit. The SELECT inside EXPLAIN is unchanged.
     try:
         rows = connection.exec_driver_sql(
-            f"SELECT * FROM (EXPLAIN AST {select.replace('%', '%%')}\n) LIMIT 18446744073709551615",
+            f"SELECT * FROM (EXPLAIN AST {select.replace('%', '%%')}\n){_CATALOG_LIMIT}",
             execution_options=_INTERNAL_EXEC_OPTIONS,
         ).fetchall()
     except SQLAlchemyError as ex:
