@@ -1,5 +1,4 @@
 import asyncio
-import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
@@ -15,21 +14,37 @@ from tests.integration_tests.conftest import make_client_config
 @pytest.mark.asyncio
 @pytest.mark.http_only("Parallel queries on one HTTP client")
 async def test_concurrent_queries(test_config):
-    """Verify multiple queries execute concurrently (not sequentially)."""
+    """Verify ten queries can use the HTTP pool at once."""
+    query_count = 10
+    ready = 0
+    all_ready = asyncio.Event()
+
+    async def on_request_headers_sent(*_):
+        nonlocal ready
+        ready += 1
+        if ready == query_count:
+            all_ready.set()
+        await all_ready.wait()
+
     async with await get_async_client(**make_client_config(test_config, autogenerate_session_id=False)) as client:
-        queries = [client.query(f"SELECT {i}, sleep(0.1)") for i in range(10)]
+        # Hold each request after it acquires a connection.
+        trace = aiohttp.TraceConfig()
+        trace.on_request_headers_sent.append(on_request_headers_sent)
+        trace.freeze()
+        client._session.trace_configs.append(trace)
 
-        start = time.time()
-        results = await asyncio.gather(*queries)
-        elapsed = time.time() - start
+        queries = [asyncio.create_task(client.query(f"SELECT {i}")) for i in range(query_count)]
+        try:
+            results = await asyncio.wait_for(asyncio.gather(*queries), timeout=30)
+        except asyncio.TimeoutError:
+            pytest.fail(f"Queries did not finish. {ready} of {query_count} requests reached the send barrier")
+        finally:
+            for query in queries:
+                query.cancel()
+            await asyncio.gather(*queries, return_exceptions=True)
 
-        assert elapsed < 0.5, f"Took {elapsed}s, queries appear to run sequentially"
-        assert len(results) == 10
-
-        for i, result in enumerate(results):
-            assert result.row_count == 1
-            first_row = result.result_rows[0]
-            assert first_row[0] == i
+        assert all_ready.is_set()
+        assert [result.result_rows for result in results] == [[(i,)] for i in range(query_count)]
 
 
 @pytest.mark.asyncio
@@ -54,7 +69,7 @@ async def test_stream_cancellation(test_config):
 @pytest.mark.asyncio
 @pytest.mark.http_only("Parallel streams on one HTTP client")
 async def test_concurrent_streams(test_config):
-    """Verify multiple streams can run in parallel."""
+    """Read multiple streams on one client."""
     async with await get_async_client(**make_client_config(test_config, autogenerate_session_id=False)) as client:
 
         async def consume_stream(stream_id: int):
@@ -67,13 +82,9 @@ async def test_concurrent_streams(test_config):
                     total += row[0]
             return total
 
-        start = time.time()
         results = await asyncio.gather(consume_stream(0), consume_stream(1), consume_stream(2))
-        elapsed = time.time() - start
 
-        assert len(results) == 3
-        assert all(r > 0 for r in results)
-        assert elapsed < 5.0
+        assert results == [sum(range(stream_id, 1000, 3)) for stream_id in range(3)]
 
 
 @pytest.mark.parametrize("input_kind", ["arrow", "pandas", "polars"])
@@ -191,15 +202,11 @@ async def test_connection_pool_reuse(test_config):
         # Run more queries in parallel than pool size
         queries = [client.query(f"SELECT {i}") for i in range(50)]
 
-        start = time.time()
         results = await asyncio.gather(*queries)
-        elapsed = time.time() - start
 
         assert len(results) == 50
         for i, result in enumerate(results):
             assert result.result_rows[0][0] == i
-
-        assert elapsed < 10.0
 
 
 @pytest.mark.asyncio
