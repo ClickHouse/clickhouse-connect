@@ -800,7 +800,7 @@ def _splice_binary_binds(query: str, binary_binds: dict[str, Any], client_params
     # Markers are located after client-side formatting, by the token rules of the server, so a
     # marker inside a bound value is inside its quoted string and stays data.
     if client_params:
-        query = query % {k: format_query_value(v, server_tz) for k, v in client_params.items()}
+        query = _format_client_params(query, client_params, server_tz)
     keys = sorted(binary_binds, key=len, reverse=True)
     candidates: list[tuple[int, str]] = []
     for key in keys:
@@ -994,11 +994,69 @@ def finalize_query(query: str, parameters: Sequence | dict[str, Any] | None, ser
     query = query.rstrip(";")
     if not parameters:
         return query
-    # The Values format types a Map literal from its column, which a map() call does not
-    map_literal = _query_is_insert(query)
+    return _format_client_params(query, parameters, server_tz)
+
+
+# A %-format conversion or a %% escape
+_percent_spec_re = re.compile(r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[diouxXeEfFgGcrsa%]")
+
+
+def _insert_values_start(query: str) -> int:
+    """Where the data of a leading INSERT ... VALUES or FORMAT Values starts; -1 for any other statement."""
+    if not _query_is_insert(query):
+        return -1
+    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query)} if "$" in query else {}
+    index, depth, into, previous = 0, 0, False, ""
+    while index < len(query):
+        token, token_end = _next_sql_token(query, index, heredoc_ends)
+        if token == _SQL_TOKEN_INVALID:
+            return -1
+        if token == _SQL_TOKEN_OPEN_PAREN:
+            depth += 1
+        elif token == _SQL_TOKEN_CLOSE_PAREN:
+            depth = max(0, depth - 1)
+        elif token == _SQL_TOKEN_WORD and not depth:
+            word = query[index:token_end].upper()
+            if not into:
+                into = word == "INSERT" and _next_keyword_is_into(query, token_end, heredoc_ends)
+            elif word == "VALUES":
+                return token_end
+            elif word in ("SELECT", "WITH") or previous == "FORMAT":
+                return -1
+            previous = word
+        index = token_end
+    return -1
+
+
+def _format_client_params(query: str, parameters: Sequence | dict[str, Any], server_tz: tzinfo | None) -> str:
+    """`query % parameters` with each value formatted. In the data of an INSERT ... VALUES a dict stays
+    a Map literal, which the Values format types from its column; elsewhere it is a map() call."""
+    if not hasattr(parameters, "items"):
+        parameters = list(parameters)
+    values = parameters.values() if hasattr(parameters, "items") else parameters
+    holds_map = common.get_setting("dict_parameter_format") == "map" and any(_holds_dict(v) for v in values)
+    # Only a dict's form depends on where it lands, so other queries skip the SQL scan
+    start = _insert_values_start(query) if holds_map else -1
     if hasattr(parameters, "items"):
-        return query % {k: format_query_value(v, server_tz, map_literal) for k, v in parameters.items()}
-    return query % tuple(format_query_value(v, server_tz, map_literal) for v in parameters)
+
+        def formatted(map_literal: bool) -> dict[str, Any]:
+            return {k: format_query_value(v, server_tz, map_literal) for k, v in parameters.items()}
+
+        if start < 0:
+            return query % formatted(False)
+        return query[:start] % formatted(False) + query[start:] % formatted(True)
+    if start < 0:
+        return query % tuple(format_query_value(v, server_tz) for v in parameters)
+    head, data = query[:start], query[start:]
+    split = sum(1 for spec in _percent_spec_re.findall(head) if spec != "%%")
+    head_values = tuple(format_query_value(v, server_tz) for v in parameters[:split])
+    return head % head_values + data % tuple(format_query_value(v, server_tz, True) for v in parameters[split:])
+
+
+def _holds_dict(value: Any) -> bool:
+    if isinstance(value, dict):
+        return True
+    return isinstance(value, (list, tuple)) and any(_holds_dict(item) for item in value)
 
 
 # Cached because containers unwrap the same element type for every value

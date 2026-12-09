@@ -1523,6 +1523,40 @@ def test_finalize_query_map_in_expression_and_values():
     insert = "WITH 1 AS one INSERT INTO t VALUES (%(m)s, %(e)s, %(a)s)"
     assert finalize_query(insert, rows) == "WITH 1 AS one INSERT INTO t VALUES ({'user_1':1, 'user_2':NULL}, {}, [{'k':{'x':2}}])"
     assert finalize_query("INSERT INTO t VALUES (%s)", [{"user_1": 1}]) == "INSERT INTO t VALUES ({'user_1':1})"
+    assert finalize_query("INSERT INTO t FORMAT Values (%(m)s)", parameters) == "INSERT INTO t FORMAT Values ({'user_1':1})"
+
+
+@pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "query, parameters, expected",
+    [
+        ("INSERT INTO t SELECT %(m)s", {"m": {"a": 1}}, "INSERT INTO t SELECT map('a', 1)"),
+        (
+            "INSERT INTO t SELECT * FROM values('m Map(String, UInt8)', %(m)s)",
+            {"m": {"a": 1}},
+            "INSERT INTO t SELECT * FROM values('m Map(String, UInt8)', map('a', 1))",
+        ),
+        (
+            "WITH %(m)s AS x INSERT INTO t VALUES (x, %(n)s)",
+            {"m": {"a": 1}, "n": {"b": 2}},
+            "WITH map('a', 1) AS x INSERT INTO t VALUES (x, {'b':2})",
+        ),
+        (
+            "WITH %s AS x INSERT INTO t (k, values) VALUES (x, %s), ('%%', %s)",
+            [{"a": 1}, {"b": 2}, {}],
+            "WITH map('a', 1) AS x INSERT INTO t (k, values) VALUES (x, {'b':2}), ('%', {})",
+        ),
+    ],
+)
+def test_finalize_query_map_literal_only_in_values_data(query, parameters, expected):
+    # Only the VALUES data is read by the Values format; the rest of an INSERT is SQL text
+    assert finalize_query(query, parameters) == expected
+
+
+@pytest.mark.usefixtures("map_format")
+def test_bind_query_with_a_binary_bind_keeps_the_values_map_literal():
+    query, _ = bind_query("INSERT INTO t VALUES (%(m)s, $blob$)", {"m": {"a": 1}, "$blob$": b"13"})
+    assert query == b"INSERT INTO t VALUES ({'a':1}, $blob$13$blob$)"
 
 
 @pytest.mark.usefixtures("map_format")
