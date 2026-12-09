@@ -365,6 +365,16 @@ _JSON_CELL_79 = _JSON_DESCRIPTOR + _JSON_VALUE_79
 _ARRAY_JSON_CELL = b"\x1e" + _JSON_DESCRIPTOR + b"\x01" + _JSON_VALUE_79
 _JSON_ITEMS = b"\x01\x05items" + _ARRAY_JSON_CELL
 _JSON_ITEMS_EXPECTED = {"items": [{"value": 79}]}
+_DYNAMIC_DESCRIPTOR = b"\x2b\x20"
+_ARRAY_DYNAMIC_DESCRIPTOR = b"\x1e" + _DYNAMIC_DESCRIPTOR
+_JSON_TYPED_DYNAMIC_DESCRIPTOR = b"\x30\x00\x80\x08\x20\x01\x01a" + _DYNAMIC_DESCRIPTOR + b"\x00\x00"
+_SHARED_INT = b"\x01\x0d"
+_SHARED_STRING = b"\x15\x01x"
+_SHARED_NULL = b"\x00"
+
+
+def _nested_dynamic_cell(levels):
+    return (_ARRAY_DYNAMIC_DESCRIPTOR + b"\x01") * levels + _SHARED_INT
 
 
 def _deep_array_json_cell():
@@ -456,14 +466,81 @@ class TestDynamic:
         agg_cell = bytes([0x25, 0x00, 0x03]) + b"sum" + bytes([0x00, 0x01, 0x04]) + struct.pack("<Q", 79)
         json_cell = b"\x30\x01\x02\x03"  # JSON: unsupported descriptor
         variant_cell = b"\x2a\x02\x15\x04" + b"\x00\x01x"  # Variant value encoding is undefined here
+        array_variant_cell = b"\x1e\x2a\x02\x15\x04\x00"  # Empty Array(Variant(String, UInt64))
         # Variant(DateTime('Bad/Zone'), String): the bytes fallback must not
         # run context preparation, which would raise for the unknown zone.
         bad_tz_cell = b"\x2a\x02\x12\x08Bad/Zone\x15" + b"\x00"
         unknown_tag_cell = b"\xfe"  # tag past every descriptor ClickHouse defines
         empty_cell = b""
-        cells = [agg_cell, json_cell, variant_cell, bad_tz_cell, unknown_tag_cell, empty_cell]
+        cells = [agg_cell, json_cell, variant_cell, array_variant_cell, bad_tz_cell, unknown_tag_cell, empty_cell]
         batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block(cells))
         assert list(batch.column_data(0)) == cells
+
+    @pytest.mark.parametrize(
+        "cell, expected",
+        [
+            pytest.param(
+                _ARRAY_DYNAMIC_DESCRIPTOR + b"\x03" + _SHARED_INT + _SHARED_STRING + _SHARED_NULL,
+                [13, "x", None],
+                id="Array",
+            ),
+            pytest.param(
+                b"\x27\x15" + _DYNAMIC_DESCRIPTOR + b"\x02\x01a" + _SHARED_STRING + b"\x01b" + _SHARED_NULL,
+                {"a": "x", "b": None},
+                id="Map",
+            ),
+            pytest.param(
+                b"\x1f\x02" + _DYNAMIC_DESCRIPTOR + b"\x15" + _SHARED_INT + b"\x01x",
+                (13, "x"),
+                id="Tuple",
+            ),
+            pytest.param(_JSON_TYPED_DYNAMIC_DESCRIPTOR + b"\x01\x01a" + _SHARED_INT, {"a": 13}, id="JSON-typed"),
+            # An absent binary path gets the default. The server usually writes the path with Nothing.
+            pytest.param(_JSON_TYPED_DYNAMIC_DESCRIPTOR + b"\x00", {"a": None}, id="JSON-missing"),
+            pytest.param(
+                _JSON_DESCRIPTOR + b"\x01\x01a" + _ARRAY_DYNAMIC_DESCRIPTOR + b"\x01" + _JSON_CELL_79,
+                {"a": [{"value": 79}]},
+                id="JSON-nested",
+            ),
+        ],
+    )
+    def test_shared_cells_decode_nested_dynamic(self, cell, expected):
+        # The repeated descriptor also exercises the prepared context cache.
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell, cell]))
+        assert list(batch.to_python_rows()) == [(expected,), (expected,)]
+        assert list(batch.column_data(0)) == [expected, expected]
+
+    def test_shared_dynamic_cache_with_different_inner_types(self):
+        prefix = _ARRAY_DYNAMIC_DESCRIPTOR + b"\x01"
+        cells = [prefix + _SHARED_INT, prefix + _SHARED_STRING, prefix + _SHARED_NULL]
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block(cells))
+        assert list(batch.column_data(0)) == [[13], ["x"], [None]]
+
+    def test_shared_nested_dynamic_cumulative_depth(self):
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([_nested_dynamic_cell(50)]))
+        value = batch.column_data(0)[0]
+        assert isinstance(value, list)
+        for _ in range(50):
+            (value,) = value
+        assert value == 13
+
+        cell = _nested_dynamic_cell(51)
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell]))
+        assert list(batch.column_data(0)) == [cell]
+
+    @pytest.mark.parametrize(
+        "cell",
+        [
+            pytest.param(_ARRAY_DYNAMIC_DESCRIPTOR + b"\x01" + _deep_array_json_cell(), id="deep-json"),
+            pytest.param(_ARRAY_DYNAMIC_DESCRIPTOR + b"\x02" + _SHARED_INT + b"\x09\x01", id="truncated-element"),
+            pytest.param(_ARRAY_DYNAMIC_DESCRIPTOR + b"\x01\xfe", id="unknown-tag"),
+        ],
+    )
+    def test_undecodable_shared_dynamic_cell_stays_bytes(self, cell):
+        good = _ARRAY_DYNAMIC_DESCRIPTOR + b"\x01" + _SHARED_INT
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell, good, cell]))
+        assert list(batch.to_python_rows()) == [(cell,), ([13],), (cell,)]
+        assert list(batch.column_data(0)) == [cell, [13], cell]
 
     @pytest.mark.parametrize(
         "cell, expected",
