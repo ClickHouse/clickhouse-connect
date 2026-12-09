@@ -489,7 +489,8 @@ class StreamingInsertSource:
                     try:
                         block = next(block_gen)
                     except StopIteration:
-                        self._put(EOF_SENTINEL)
+                        error = self.insert_exception if getattr(self.context, "protocol_revision", 0) else None
+                        self._put(error if error is not None else EOF_SENTINEL)
                         return
 
                     if not self._put(block):
@@ -510,7 +511,7 @@ class StreamingInsertSource:
         self._producer_future = self.loop.run_in_executor(None, producer)
 
     async def async_generator(self):
-        """Async generator that yields blocks for aiohttp streaming."""
+        """Yield encoded insert chunks."""
         if not self._started:
             raise RuntimeError("Producer not started, call start_producer() first")
 

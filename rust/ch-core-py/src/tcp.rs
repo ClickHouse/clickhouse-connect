@@ -371,6 +371,9 @@ impl TcpConnection {
             State::AwaitingPong => "AwaitingPong",
             State::Failed(FailureKind::ServerException) => "Failed(ServerException)",
             State::Failed(FailureKind::Protocol) => "Failed(Protocol)",
+            State::Failed(FailureKind::InsertEndedBeforeSchema) => {
+                "Failed(InsertEndedBeforeSchema)"
+            }
             State::Closed => "Closed",
             _ => "Unknown",
         }

@@ -112,6 +112,9 @@ class ChdbClient(SyncBackendClient):
     def show_clickhouse_errors(self, value: ShowClickHouseErrors | str | None) -> None:
         self._backend.show_clickhouse_errors = coerce_show_clickhouse_errors(value)
 
+    def ping(self, timeout: float | None = None) -> bool:
+        return self._backend.ping()
+
     def set_client_setting(self, key: str, value: Any) -> None:
         str_value = self._validate_setting(key, value, common.get_setting("invalid_setting_action"))
         if str_value is None:

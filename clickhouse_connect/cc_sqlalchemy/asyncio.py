@@ -37,7 +37,7 @@ from clickhouse_connect import dbapi  # noqa: E402
 from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect  # noqa: E402
 from clickhouse_connect.datatypes.base import ClickHouseType  # noqa: E402
 from clickhouse_connect.dbapi.cursor import Cursor  # noqa: E402
-from clickhouse_connect.driver import create_async_client  # noqa: E402
+from clickhouse_connect.driver import _is_tcp_target, create_async_client  # noqa: E402
 from clickhouse_connect.driver.binding import _query_is_insert  # noqa: E402
 from clickhouse_connect.driver.external import ExternalData  # noqa: E402
 from clickhouse_connect.driver.query import QueryContext, QueryResult  # noqa: E402
@@ -335,6 +335,8 @@ class _AsyncDBAPI:
         if async_creator_fn is not None:
             driver_connection = await_only(async_creator_fn())
         else:
+            if _is_tcp_target(interface, dsn):
+                raise dbapi.NotSupportedError("The TCP interface is not supported by the async SQLAlchemy dialect")
             dsn_options = parse_qs(urlparse(dsn).query) if dsn else {}
             if "autogenerate_session_id" not in kwargs and "autogenerate_session_id" not in dsn_options:
                 kwargs["autogenerate_session_id"] = True

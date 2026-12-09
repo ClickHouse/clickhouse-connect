@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from inspect import signature
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, overload
 from urllib.parse import parse_qs, unquote, urlparse
 
 import clickhouse_connect.driver.ctypes  # noqa: F401 -- side-effect import
@@ -13,6 +13,7 @@ from clickhouse_connect.driver.httpclient import HttpClient
 from clickhouse_connect.driver.httputil import _normalize_tls_options
 
 if TYPE_CHECKING:
+    from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
     from clickhouse_connect.driver.asyncclient import AsyncClient
 
 __all__ = ["Client", "AsyncClient", "create_client", "create_async_client"]
@@ -258,6 +259,72 @@ def _create_chdb_client(
     return ChdbClient(path=path, database=database, settings=settings, **client_kwargs)
 
 
+def _tcp_client_args(
+    client_type: Callable[..., Client],
+    host: str,
+    port: int,
+    username: str | None,
+    password: str,
+    database: str | None,
+    interface: str,
+    settings: dict[str, Any] | None,
+    headers: dict[str, str] | None,
+    generic_args: dict[str, Any] | None,
+    access_token: str | None,
+    token_provider: Callable[[], str | Awaitable[str]] | None,
+    explicit_options: set[str],
+    kwargs: dict[str, Any],
+    extra_http_options: frozenset[str] = _NO_OPTIONS,
+) -> tuple[tuple[str, int, str, str, str | None, dict[str, Any]], dict[str, Any]]:
+    if "secure" in kwargs:
+        raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword or a tcps:// DSN.")
+    tcp_settings = dict(settings or {})
+    settings_options = set(kwargs) - explicit_options
+    if generic_args:
+        kwargs.update(generic_args)
+        settings_options.update(generic_args)
+    if "compression" in kwargs:
+        kwargs.setdefault("compress", kwargs.pop("compression"))
+    dsn_database = kwargs.pop("database", None)
+    database = database or dsn_database
+    kwargs.pop("secure", None)
+    if (
+        access_token is not None
+        or token_provider is not None
+        or any(kwargs.pop(name, None) is not None for name in ("access_token", "token_provider"))
+    ):
+        raise NotSupportedError("Token authentication is not supported by the TCP interface. Use the HTTP interface.")
+    _coerce_numeric_options(kwargs, _TCP_INT_OPTIONS, _TCP_FLOAT_OPTIONS)
+    client_params = signature(client_type).parameters
+    http_params = signature(HttpClient).parameters
+    client_kwargs = {}
+    ignored = {"headers"} if headers is not None else set()
+    for name, value in kwargs.items():
+        if name.startswith("ch_"):
+            tcp_settings[name[3:]] = value
+        elif interface == "tcp" and name in ("verify", "ca_cert", "client_cert", "client_cert_key", "server_host_name", "tls_mode"):
+            if value is not None and (name != "verify" or value is not True):
+                ignored.add(name)
+        elif name in client_params and name not in ("host", "port", "username", "password", "database", "settings"):
+            client_kwargs[name] = value
+        elif name in settings_options and name not in http_params and name not in extra_http_options:
+            tcp_settings[name] = value
+        else:
+            ignored.add(name)
+    if ignored:
+        logger.warning("Ignoring arguments with no TCP meaning: %s", ", ".join(sorted(ignored)))
+    if interface == "tcps" and client_kwargs.get("client_cert") and not username:
+        _, tls_mode = _normalize_tls_options(client_kwargs.get("verify", True), client_kwargs.get("tls_mode"))
+        if tls_mode in (None, "mutual"):
+            raise ProgrammingError("username parameter is required for Mutual TLS authentication")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return (host, port, username or "default", password or "", database, tcp_settings), {
+        "secure": interface == "tcps",
+        **client_kwargs,
+    }
+
+
 def create_client(
     *,
     host: str | None = None,
@@ -391,54 +458,25 @@ def create_client(
     )
     headers = _pop_headers_arg(headers, kwargs)
     if interface in ("tcp", "tcps"):
-        if "secure" in kwargs:
-            raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword or a tcps:// DSN.")
-        tcp_settings = dict(settings or {})
-        settings_options = set(kwargs) - explicit_options
-        if generic_args:
-            kwargs.update(generic_args)
-            settings_options.update(generic_args)
-        if "compression" in kwargs:
-            kwargs.setdefault("compress", kwargs.pop("compression"))
-        dsn_database = kwargs.pop("database", None)
-        database = database or dsn_database
-        kwargs.pop("secure", None)
-        if (
-            access_token is not None
-            or token_provider is not None
-            or any(kwargs.pop(name, None) is not None for name in ("access_token", "token_provider"))
-        ):
-            raise NotSupportedError("Token authentication is not supported by the TCP interface. Use the HTTP interface.")
         from clickhouse_connect.driver._tcpclient import TcpClient
 
-        _coerce_numeric_options(kwargs, _TCP_INT_OPTIONS, _TCP_FLOAT_OPTIONS)
-        client_params = signature(TcpClient).parameters
-        http_params = signature(HttpClient).parameters
-        client_kwargs = {}
-        ignored = {"headers"} if headers is not None else set()
-        for name, value in kwargs.items():
-            if name.startswith("ch_"):
-                tcp_settings[name[3:]] = value
-            elif interface == "tcp" and name in ("verify", "ca_cert", "client_cert", "client_cert_key", "server_host_name", "tls_mode"):
-                if value is not None and (name != "verify" or value is not True):
-                    ignored.add(name)
-            elif name in client_params and name not in ("host", "port", "username", "password", "database", "settings"):
-                client_kwargs[name] = value
-            elif name in settings_options and name not in http_params:
-                tcp_settings[name] = value
-            else:
-                ignored.add(name)
-        if ignored:
-            logger.warning("Ignoring arguments with no TCP meaning: %s", ", ".join(sorted(ignored)))
-        if interface == "tcps" and client_kwargs.get("client_cert") and not username:
-            _, tls_mode = _normalize_tls_options(client_kwargs.get("verify", True), client_kwargs.get("tls_mode"))
-            if tls_mode in (None, "mutual"):
-                raise ProgrammingError("username parameter is required for Mutual TLS authentication")
-        if host.startswith("[") and host.endswith("]"):
-            host = host[1:-1]
-        return TcpClient(
-            host, port, username or "default", password or "", database, tcp_settings, secure=interface == "tcps", **client_kwargs
+        client_args, client_kwargs = _tcp_client_args(
+            TcpClient,
+            host,
+            port,
+            username,
+            password,
+            database,
+            interface,
+            settings,
+            headers,
+            generic_args,
+            access_token,
+            token_provider,
+            explicit_options,
+            kwargs,
         )
+        return TcpClient(*client_args, **client_kwargs)
     _validate_access_token(access_token, token_provider, username, password)
 
     settings = settings or {}
@@ -483,6 +521,31 @@ def create_client(
     raise ProgrammingError(f"Unrecognized client type {interface}")
 
 
+# Keep the existing AsyncClient return type for general callers. TCP literals take priority.
+@overload
+async def create_async_client(  # type: ignore[overload-overlap]
+    *,
+    host: str | None = None,
+    username: str | None = None,
+    password: str = "",
+    access_token: str | None = None,
+    token_provider: Callable[[], str | Awaitable[str]] | None = None,
+    database: str | None = None,
+    interface: Literal["tcp", "tcps"],
+    port: int | None = None,
+    secure: bool | str = False,
+    dsn: str | None = None,
+    settings: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    generic_args: dict[str, Any] | None = None,
+    connector_limit: int | None = None,
+    connector_limit_per_host: int | None = None,
+    keepalive_timeout: float | None = None,
+    **kwargs: Any,
+) -> TcpAsyncClient: ...
+
+
+@overload
 async def create_async_client(
     *,
     host: str | None = None,
@@ -501,11 +564,34 @@ async def create_async_client(
     connector_limit: int | None = None,
     connector_limit_per_host: int | None = None,
     keepalive_timeout: float | None = None,
-    **kwargs,
-) -> AsyncClient:
+    **kwargs: Any,
+) -> AsyncClient: ...
+
+
+async def create_async_client(
+    *,
+    host: str | None = None,
+    username: str | None = None,
+    password: str = "",
+    access_token: str | None = None,
+    token_provider: Callable[[], str | Awaitable[str]] | None = None,
+    database: str | None = None,
+    interface: str | None = None,
+    port: int | None = None,
+    secure: bool | str = False,
+    dsn: str | None = None,
+    settings: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    generic_args: dict[str, Any] | None = None,
+    connector_limit: int | None = None,
+    connector_limit_per_host: int | None = None,
+    keepalive_timeout: float | None = None,
+    **kwargs: Any,
+) -> AsyncClient | TcpAsyncClient:
     """
     The preferred method to get an async ClickHouse Connect Client instance.
-    Requires the async extra: pip install clickhouse-connect[async]
+    HTTP requires the async extra: pip install clickhouse-connect[async].
+    Native TCP requires only the tcp extra: pip install clickhouse-connect[tcp].
 
     For sync version, see create_client.
 
@@ -521,10 +607,10 @@ async def create_async_client(
       Multiple requests may refresh concurrently, so the callable must be safe to invoke in parallel.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
-    :param interface: Must be http or https.  Defaults to http, or to https if port is set to 8443 or 443
-    :param port: The ClickHouse HTTP or HTTPS port. If not set will default to 8123, or to 8443 if secure=True
-      or interface=https.
-    :param secure: Use https/TLS. This overrides inferred values from the interface or port arguments.
+    :param interface: Must be http, https, tcp, or tcps. Defaults to http, or to https on port 8443 or 443.
+      The experimental tcp and tcps values select the native TCP protocol. A tcp:// or tcps:// DSN also selects it.
+    :param port: Defaults to 8123 for HTTP, 8443 for HTTPS, 9000 for plain TCP, or 9440 for TCP with TLS.
+    :param secure: Enable TLS. For native TCP, interface="tcps" also enables TLS.
     :param dsn: A string in standard DSN (Data Source Name) format. Other connection values (such as host or user)
       will be extracted from this string if not set otherwise. Pure boolean and numeric async client options in the
       DSN are converted to their declared types.
@@ -538,11 +624,13 @@ async def create_async_client(
     :param connector_limit_per_host: Maximum number of connections per host. Defaults to 20.
     :param keepalive_timeout: Time limit on idle keepalive connections. Defaults to 30 seconds. Explicit non-None
       connector arguments take precedence over DSN and generic_args values; generic_args take precedence over the DSN.
-    :param kwargs: Recognized keyword arguments (used by the async HTTP client), see below
+    :param kwargs: Recognized keyword arguments for the selected interface, see below
 
-    :param compress: Enable compression for ClickHouse HTTP inserts and query results.  True advertises every available
-      method and compresses inserts with lz4, or zstd when lz4 is not installed.  A str of 'lz4', 'zstd', 'br', or 'gzip'
-      can be used to use a specific compression type
+    :param compress: Enable compression for inserts and query results.  For HTTP, True advertises every available
+      method and compresses inserts with lz4, or zstd when lz4 is not installed.  Use 'lz4', 'zstd', 'br', or 'gzip'
+      to select a codec.  For TCP, True uses the server's configured response codec. The server defaults to LZ4
+      before ClickHouse 26.9 and ZSTD from 26.9. 'lz4' or 'zstd' requests that response codec.
+      Compressed TCP inserts always use LZ4.
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
     :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
     :param send_receive_timeout: Read timeout in seconds for http connection
@@ -591,7 +679,45 @@ async def create_async_client(
     if _is_chdb_target(interface, dsn):
         raise ProgrammingError("The chdb backend does not support the async client. Use get_client instead.")
     if _is_tcp_target(interface, dsn):
-        raise NotSupportedError("The TCP interface does not support the async client. Use get_client instead.")
+        from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+
+        if generic_args and str(generic_args.get("secure")).lower() == "true":
+            secure = True
+        connector_args = {
+            name: value
+            for name, value in (
+                ("connector_limit", connector_limit),
+                ("connector_limit_per_host", connector_limit_per_host),
+                ("keepalive_timeout", keepalive_timeout),
+            )
+            if value is not None
+        }
+        explicit_options = set(kwargs) | set(connector_args)
+        host, username, password, port, database, interface = _parse_connection_params(
+            host, username, password, port, database, interface, secure, dsn, kwargs
+        )
+        headers = _pop_headers_arg(headers, kwargs)
+        kwargs.update(connector_args)
+        client_args, client_kwargs = _tcp_client_args(
+            TcpAsyncClient,
+            host,
+            port,
+            username,
+            password,
+            database,
+            interface,
+            settings,
+            headers,
+            generic_args,
+            access_token,
+            token_provider,
+            explicit_options,
+            kwargs,
+            _ASYNC_CONNECTOR_OPTIONS,
+        )
+        tcp_client = TcpAsyncClient(*client_args, **client_kwargs)
+        await tcp_client._initialize()
+        return tcp_client
 
     try:
         from clickhouse_connect.driver.asyncclient import AsyncClient as _AsyncClient

@@ -310,7 +310,7 @@ class _RustNativeTransform:
     def __init__(self, strict: bool = False):
         self.strict = strict
 
-    def parse_response(self, source: ByteSource, context: QueryContext) -> NumpyResult | QueryResult:
+    def parse_response(self, source: ByteSource, context: QueryContext, *, read_ahead: bool = True) -> NumpyResult | QueryResult:
         if context.internal:
             # Driver-internal metadata queries pin read formats and always use the Python codec, even under strict.
             return NativeTransform.parse_response(source, context)
@@ -337,7 +337,9 @@ class _RustNativeTransform:
         # Read-ahead: a daemon thread pulls transport chunks into a bounded queue so the network read overlaps
         # decode. The consumer generator re-raises producer errors verbatim, in stream order, so the exception
         # mapping, tag scanning, and last-chunk heuristics below run unchanged on the consuming thread.
-        read_source = ReadAheadSource(source, close_source_first=True) if context.protocol_revision else ReadAheadSource(source)
+        read_source: ByteSource | ReadAheadSource = source
+        if read_ahead:
+            read_source = ReadAheadSource(source, close_source_first=True) if context.protocol_revision else ReadAheadSource(source)
         ambient_tz_name = _ambient_timezone_name(context)
         decoder_options: dict[str, Any] = {"has_block_info": context.block_info}
         if ambient_tz_name is not None:

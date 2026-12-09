@@ -12,11 +12,14 @@ Driver integration changes and core version requirements belong in the [driver c
 - Added the optional `leaf_materializer` callback to `ColBatch.column_data`. It receives each flat typed leaf before containers and Variant or Dynamic rows are assembled. Temporal leaves retain raw ticks, and shared Dynamic and JSON values retain their encoded bytes. Non-nullable primitive leaves use copied native buffers except for Bool and BFloat16. This lets the driver apply NumPy and pandas value policies without losing type metadata or timestamp precision.
 - Added the `TcpConnection` binding for the native TCP protocol. It accepts `client_version_major`, `client_version_minor`, `os_user`, and `client_hostname` to identify the client. Supply a nonzero major or minor version for distributed queries. `TCP_API_VERSION = 1` identifies this capability in core 0.3.0.
 - `TcpConnection.query` and `TcpConnection.insert` accept `"important"`, `"optional"`, or `"custom"` as the third item in a setting tuple. Pairs use `"important"`.
+- `TcpConnection.insert_data` accepts blocks before the server sends the insert schema, and `finish_insert` can then end the upload before the schema. A server Exception or EndOfStream before the schema after early data makes the connection unusable.
 - Native decoders and `encode_native_block` accept `protocol_revision` for TCP block framing. Existing calls keep their previous framing.
 - Type names with insignificant whitespace, such as `Nothing ` or `Array( Int8 )`, now parse the same way the server parses them. Before, they raised `NotImplementedError`.
 
 ### Bug Fixes
 
+- Fixed inserts of `Nullable(Tuple(...))` values with `Dynamic` fields, including through `Array`, `Map`, and `SimpleAggregateFunction` wrappers.
+- Native type parsing accepts bare keyword field names such as `values` in `Tuple(values UInt8)`. Previously they could raise `NotImplementedError`.
 - Fixed inserts of `SimpleAggregateFunction(f, Nullable(T))` values inside Array, Tuple, Map, Nested, and Variant columns. Encoding and decoding also support deeply nested `SimpleAggregateFunction` aliases.
 - Fixed `pandas.Timestamp` inserts into `DateTime64` columns. Nanoseconds were dropped, and a value in the last half microsecond of a second was stored one second late. For example, `2024-01-02 03:04:05.999999999` was stored as `2024-01-02 03:04:06.999999000`. Row inserts and object columns in `insert_df` were affected.
 - NumPy `datetime64` day scalars can now be inserted into `Date` and `Date32` columns with NumPy 2.1 or later, including inside arrays, tuples and `LowCardinality`. Before, the insert raised `DataError`. The stored values match the Python codec.
@@ -24,7 +27,7 @@ Driver integration changes and core version requirements belong in the [driver c
 ### Compatibility
 
 - Drivers can detect optional typed leaf conversion through `LEAF_MATERIALIZER_API_VERSION = 1`.
-- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.1](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.1/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged. JSON values in Dynamic and JSON shared data still reach the driver as raw bytes, so query results do not change.
+- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.3](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.3/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged. JSON values in Dynamic and JSON shared data still reach the driver as raw bytes, so query results do not change.
 - Building the wheel from source now needs a C compiler, because `ch-core-rs` builds libzstd.
 
 ## 0.2.4, 2026-12-01

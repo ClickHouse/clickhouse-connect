@@ -375,11 +375,8 @@ fn build_column(
     }
 }
 
-/// The insert-header substitution for a type containing Dynamic: Dynamic
-/// encodes as a String column the server casts back with
-/// `cast_string_to_dynamic_use_inference`, recursing into Array/Tuple/Map
-/// exactly like the python codec's `insert_name` chain. `None` when the type
-/// contains no Dynamic.
+/// Substitute String for Dynamic in the insert header, including inside
+/// Nullable, Array, Map, and Tuple. Return `None` if no substitution is needed.
 fn dynamic_insert_type(ch_type: &ChType) -> Option<ChType> {
     // Expand name-decoration aliases (Nested, geo) to the physical type first,
     // matching `build_column`'s dispatch, so the substituted header describes
@@ -389,6 +386,9 @@ fn dynamic_insert_type(ch_type: &ChType) -> Option<ChType> {
     }
     match ch_type {
         ChType::Dynamic { .. } => Some(ChType::String),
+        ChType::Nullable(inner) => {
+            dynamic_insert_type(inner).map(|inner| ChType::Nullable(Box::new(inner)))
+        }
         ChType::Array(inner) => {
             dynamic_insert_type(inner).map(|inner| ChType::Array(Box::new(inner)))
         }
