@@ -14,6 +14,17 @@ IPV4_V6_MASK = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
 V6_NULL = bytes(b"\x00" * 16)
 
 
+def _ipv4_str_to_int(value: str, column_name: str | None) -> int:
+    """Convert a dotted-quad string to its integer value, rejecting anything that is not four octets of 0 to 255."""
+    try:
+        first, second, third, fourth = map(int, value.split("."))
+    except ValueError:
+        first = second = third = fourth = -1
+    if 0 <= first <= 255 and 0 <= second <= 255 and 0 <= third <= 255 and 0 <= fourth <= 255:
+        return first << 24 | second << 16 | third << 8 | fourth
+    raise ValueError(f"Failed to parse '{value}' as a valid IPv4 address for column '{column_name}'")
+
+
 class IPv4(ClickHouseType):
     _array_type = "L" if int_size == 2 else "I"
     valid_formats = "string", "native", "int"
@@ -31,9 +42,8 @@ class IPv4(ClickHouseType):
     def _write_column_binary(self, column: Sequence | MutableSequence, dest: bytearray, ctx: InsertContext):
         first = first_value(column, self.nullable)
         if isinstance(first, str):
-            fixed = 24, 16, 8, 0
-
-            column = [(sum([int(b) << fixed[ix] for ix, b in enumerate(x.split("."))])) if x else 0 for x in column]
+            column_name = ctx.column_name
+            column = [_ipv4_str_to_int(x, column_name) if x else 0 for x in column]
         else:
             if self.nullable:
                 column = [x._ip if x else 0 for x in column]

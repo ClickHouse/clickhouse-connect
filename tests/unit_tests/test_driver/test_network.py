@@ -1,9 +1,14 @@
+import re
 import unittest
 from ipaddress import IPv4Address, IPv6Address
 from unittest.mock import MagicMock, Mock, patch
 
+import pytest
+
 from clickhouse_connect.datatypes.base import TypeDef
 from clickhouse_connect.datatypes.network import IPV4_V6_MASK, V6_NULL, IPv6
+from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.driver.insert import InsertContext
 
 
 class TestIPv6DataType(unittest.TestCase):
@@ -151,6 +156,54 @@ class TestIPv6DataType(unittest.TestCase):
 
         self.assertIn("Failed to parse", str(e.exception))
         self.assertIn("test_ipv6_col", str(e.exception))
+
+
+IPV4_TYPE_SHAPES = ["IPv4", "Nullable(IPv4)", "Array(IPv4)", "Tuple(IPv4, UInt8)"]
+
+
+def _write_ipv4(type_name, values):
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("table", ["ip_col"], [ch_type])
+    ctx.column_name = "ip_col"
+    if type_name.startswith("Array"):
+        column = [values]
+    elif type_name.startswith("Tuple"):
+        column = [(value, 13) for value in values]
+    else:
+        column = values
+    dest = bytearray()
+    ch_type.write_column(column, dest, ctx)
+    return bytes(dest)
+
+
+def _packed_ipv4(*addresses):
+    return b"".join(int(IPv4Address(address)).to_bytes(4, "little") for address in addresses)
+
+
+@pytest.mark.parametrize("type_name", IPV4_TYPE_SHAPES)
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("10.0.0.13", "10.0.0.13"),
+        ("255.255.255.255", "255.255.255.255"),
+        ("010.0.0.79", "10.0.0.79"),
+        ("", "0.0.0.0"),
+    ],
+    ids=["plain", "max", "leading-zero", "empty"],
+)
+def test_ipv4_write_str(type_name, value, expected):
+    assert _packed_ipv4("192.168.1.13", expected) in _write_ipv4(type_name, ["192.168.1.13", value])
+
+
+@pytest.mark.parametrize("type_name", IPV4_TYPE_SHAPES)
+@pytest.mark.parametrize(
+    "value",
+    ["1.300.0.1", "0.0.0.256", "256.0.0.0", "1.2.3.-4", "1.2.3", "7", "1.2.3.4.5", "1.2.3.", "1.2.3.x", "::1"],
+)
+def test_ipv4_write_rejects_invalid_str(type_name, value):
+    """An octet outside 0 to 255 used to carry into its neighbor, and a short address was padded with zeros."""
+    with pytest.raises(ValueError, match=re.escape(f"Failed to parse '{value}' as a valid IPv4 address for column 'ip_col'")):
+        _write_ipv4(type_name, ["192.168.1.13", value])
 
 
 if __name__ == "__main__":
