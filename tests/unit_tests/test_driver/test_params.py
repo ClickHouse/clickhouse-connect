@@ -1554,6 +1554,33 @@ def test_finalize_query_map_literal_only_in_values_data(query, parameters, expec
 
 
 @pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("INSERT INTO select VALUES (%(m)s)", "INSERT INTO select VALUES ({'a':1})"),
+        ("INSERT INTO with (m) VALUES (%(m)s)", "INSERT INTO with (m) VALUES ({'a':1})"),
+        ("INSERT INTO format.t VALUES (%(m)s)", "INSERT INTO format.t VALUES ({'a':1})"),
+        ("INSERT INTO TABLE format FORMAT Values (%(m)s)", "INSERT INTO TABLE format FORMAT Values ({'a':1})"),
+        ("INSERT INTO db . select VALUES (%(m)s)", "INSERT INTO db . select VALUES ({'a':1})"),
+        ("INSERT INTO values SELECT %(m)s", "INSERT INTO values SELECT map('a', 1)"),
+        ("INSERT INTO select.values (m) WITH %(m)s AS x SELECT x", "INSERT INTO select.values (m) WITH map('a', 1) AS x SELECT x"),
+        (
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') SELECT %(m)s",
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') SELECT map('a', 1)",
+        ),
+        (
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') VALUES (%(m)s)",
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') VALUES ({'a':1})",
+        ),
+        ("INSERT INTO t FROM values('m Map(String, UInt8)', %(m)s)", "INSERT INTO t FROM values('m Map(String, UInt8)', map('a', 1))"),
+    ],
+)
+def test_finalize_query_reads_the_insert_target_as_a_name(query, expected):
+    # Keywords are not reserved, so a table or database can be named select, with, values or format
+    assert finalize_query(query, {"m": {"a": 1}}) == expected
+
+
+@pytest.mark.usefixtures("map_format")
 def test_bind_query_with_a_binary_bind_keeps_the_values_map_literal():
     query, _ = bind_query("INSERT INTO t VALUES (%(m)s, $blob$)", {"m": {"a": 1}, "$blob$": b"13"})
     assert query == b"INSERT INTO t VALUES ({'a':1}, $blob$13$blob$)"

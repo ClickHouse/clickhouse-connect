@@ -1001,6 +1001,35 @@ def finalize_query(query: str, parameters: Sequence | dict[str, Any] | None, ser
 _percent_spec_re = re.compile(r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[diouxXeEfFgGcrsa%]")
 
 
+def _next_significant_token(query: str, index: int, heredoc_ends: dict[str, int]) -> tuple[int, int, int]:
+    """The kind, start and end of the next token that is not trivia; INVALID at the end of the query."""
+    while index < len(query):
+        token, token_end = _next_sql_token(query, index, heredoc_ends)
+        if token != _SQL_TOKEN_TRIVIA:
+            return token, index, token_end
+        index = token_end
+    return _SQL_TOKEN_INVALID, index, index
+
+
+def _insert_target_end(query: str, index: int, heredoc_ends: dict[str, int]) -> int:
+    """The end of the target after INSERT INTO, read as the server reads it: an optional TABLE, then FUNCTION and
+    the function name, or [db.]table. Keywords are not reserved, so the names may be SELECT, VALUES or FORMAT."""
+    token, start, end = _next_significant_token(query, index, heredoc_ends)
+    if token == _SQL_TOKEN_WORD and query[start:end].upper() == "TABLE":
+        token, start, end = _next_significant_token(query, end, heredoc_ends)
+    if token == _SQL_TOKEN_WORD and query[start:end].upper() == "FUNCTION":
+        token, start, end = _next_significant_token(query, end, heredoc_ends)
+        return end if token == _SQL_TOKEN_WORD else -1
+    if token not in (_SQL_TOKEN_WORD, _SQL_TOKEN_OTHER):
+        return -1
+    dot, dot_start, dot_end = _next_significant_token(query, end, heredoc_ends)
+    if dot == _SQL_TOKEN_OTHER and query[dot_start:dot_end] == ".":
+        token, start, end = _next_significant_token(query, dot_end, heredoc_ends)
+        if token not in (_SQL_TOKEN_WORD, _SQL_TOKEN_OTHER):
+            return -1
+    return end
+
+
 def _insert_values_start(query: str) -> int:
     """Where the data of a leading INSERT ... VALUES or FORMAT Values starts; -1 for any other statement."""
     if not _query_is_insert(query):
@@ -1018,10 +1047,15 @@ def _insert_values_start(query: str) -> int:
         elif token == _SQL_TOKEN_WORD and not depth:
             word = query[index:token_end].upper()
             if not into:
-                into = word == "INSERT" and _next_keyword_is_into(query, token_end, heredoc_ends)
+                if word == "INSERT" and _next_keyword_is_into(query, token_end, heredoc_ends):
+                    into = True
+                    _, _, into_end = _next_significant_token(query, token_end, heredoc_ends)
+                    token_end = _insert_target_end(query, into_end, heredoc_ends)
+                    if token_end < 0:
+                        return -1
             elif word == "VALUES":
                 return token_end
-            elif word in ("SELECT", "WITH") or previous == "FORMAT":
+            elif word in ("SELECT", "WITH", "FROM") or previous == "FORMAT":
                 return -1
             previous = word
         index = token_end
