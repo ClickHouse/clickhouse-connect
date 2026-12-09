@@ -20,6 +20,27 @@ PROJECT_ROOT_DIR = Path(__file__).parent.parent
 TCP_UINT8_BLOCK = b"\x01\x00\x02\xff\xff\xff\xff\x00\x01\x02\x01n\x05UInt8\x00\x0d\x4f"
 
 
+class InsertAbort(BaseException):
+    pass
+
+
+def failing_insert_context(error: BaseException) -> InsertContext:
+    rows = [(13,), (79,), (13,)]
+
+    class FailingRows:
+        def __len__(self):
+            return len(rows)
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                return [self[i] for i in range(*index.indices(len(self)))]
+            if index == 2:
+                raise error
+            return rows[index]
+
+    return InsertContext("target", ["n"], [get_from_name("UInt8")], data=FailingRows(), block_size=2)
+
+
 def exact_cells(value):
     np, pd = options.np, options.pd
     if isinstance(value, dict):

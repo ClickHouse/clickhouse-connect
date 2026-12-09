@@ -1,8 +1,10 @@
 import asyncio
 import builtins
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
@@ -14,6 +16,7 @@ from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.models import SettingDef
 from clickhouse_connect.driver.streaming import StreamingInsertSource
 from clickhouse_connect.driver.transform import NativeTransform
+from tests.helpers import failing_insert_context
 
 
 class InsertControlFlow(BaseException):
@@ -246,29 +249,65 @@ async def test_data_insert_success_surfaces_falsey_serializer_error(monkeypatch)
     assert context.empty
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codec", ["python", "rust_strict"])
+async def test_http_insert_producer_abort_prevents_retry(codec):
+    if codec == "rust_strict":
+        pytest.importorskip("_ch_core")
+    error = InsertControlFlow()
+    client = AsyncClient(interface="http", host="localhost", port=8123, native_codec=codec)
+    context = failing_insert_context(error)
+    blocks = []
+    seen = []
+
+    async def request(**kwargs):
+        try:
+            async for block in kwargs["data"]:
+                blocks.append(block)
+        except Exception as ex:
+            seen.append(ex)
+            raise aiohttp.ServerDisconnectedError() from ex
+        return SimpleNamespace(headers={}, status=200, read=AsyncMock(return_value=b""), close=lambda: None)
+
+    sender = AsyncMock(side_effect=request)
+    client._backend.session = SimpleNamespace(closed=False, request=sender)
+    with pytest.raises(InsertControlFlow) as caught:
+        await asyncio.wait_for(client.data_insert(context), timeout=5)
+
+    assert caught.value is error
+    assert len(seen) == 1
+    assert type(seen[0]) is RuntimeError
+    assert seen[0].__cause__ is error
+    sender.assert_awaited_once()
+    assert len(blocks) == 1
+    assert context.empty
+    assert context.insert_exception is None
+
+
 @pytest.mark.parametrize(
-    ("first_fails", "second_fails", "expected_source"),
-    [(True, False, 0), (False, True, 1), (True, True, 0)],
+    ("first_fails", "second_error_type", "expected_source"),
+    [(True, None, 0), (False, ValueError, 1), (True, ValueError, 0), (True, InsertControlFlow, 1)],
 )
 @pytest.mark.asyncio
-async def test_data_insert_retry_aggregates_first_serializer_error(monkeypatch, first_fails, second_fails, expected_source):
+async def test_data_insert_retry_aggregates_serializer_errors(monkeypatch, first_fails, second_error_type, expected_source):
     client, context, sources = make_client_context(monkeypatch)
-    errors = [ValueError("first serializer failed"), ValueError("second serializer failed")]
+    errors = [ValueError("first serializer failed"), second_error_type("second serializer failed") if second_error_type else None]
 
     async def execute_data_insert(_context, _runtime, _body, rebuild_body):
         if first_fails:
             sources[0].insert_exception = errors[0]
         await rebuild_body()
-        if second_fails:
+        if second_error_type is not None:
             sources[1].insert_exception = errors[1]
         return {}
 
     client._backend.execute_data_insert = AsyncMock(side_effect=execute_data_insert)
 
-    with pytest.raises(ValueError) as caught:
-        await client.data_insert(context)
+    expected = errors[expected_source]
+    with pytest.raises(type(expected)) as caught:
+        await asyncio.wait_for(client.data_insert(context), timeout=5)
 
-    assert caught.value is errors[expected_source]
+    assert caught.value is expected
     assert context.insert_exception is None
     assert context.empty
 

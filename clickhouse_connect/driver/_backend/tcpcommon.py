@@ -490,6 +490,16 @@ def apply_server_hello(conn: ConnectionState, payload: Mapping[str, Any]) -> Non
     conn.timezone = payload["timezone"] or None
 
 
+def reusable_after_exception(conn: ConnectionState, parameters: list[tuple[str, str]] | None, builtin_settings: frozenset[str]) -> bool:
+    if not conn.engine.reusable:
+        return False
+    if not parameters or not any(name in builtin_settings for name, _ in parameters):
+        return True
+    # Before 26.7, parsing a parameter as a setting can leave the terminator unread.
+    hello = conn.engine.server_hello
+    return (hello["version_major"], hello["version_minor"]) >= (26, 7)
+
+
 def server_error(payload: Any, show_clickhouse_errors: ShowClickHouseErrors, *, streaming: bool = False) -> DatabaseError:
     code, _, message, *_ = payload
     cls = StreamFailureError if streaming else DatabaseError

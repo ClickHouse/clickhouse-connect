@@ -44,6 +44,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     request_defaults,
     request_settings,
     response_timezone,
+    reusable_after_exception,
     select_database_target,
     server_error,
     socket_read_state,
@@ -384,12 +385,18 @@ class TcpSyncBackend:
             self._release(exchange)
 
     def _events(
-        self, exchange: _Exchange, conn: _Connection, *, insert_text: bool = False, use_target: _UseTarget | None = None
+        self,
+        exchange: _Exchange,
+        conn: _Connection,
+        *,
+        insert_text: bool = False,
+        use_target: _UseTarget | None = None,
+        parameters: list[tuple[str, str]] | None = None,
     ) -> Iterator[_DataBlock]:
         for kind, payload in self._read_packets(exchange, conn):
             if kind == "Exception":
                 with self._state:
-                    exchange.completed = bool(conn.engine.reusable)
+                    exchange.completed = reusable_after_exception(conn, parameters, self._builtin_settings)
                 raise self._server_error(payload, streaming=exchange.data_seen and exchange.streaming)
             elif kind == "EndOfStream":
                 with self._state:
@@ -451,7 +458,7 @@ class TcpSyncBackend:
         queue_query(conn.engine.query, f"USE {target.identifier}", "", None, parameters)
         exchange.completed = exchange.response_started = False
         self._send(conn)
-        for _ in self._events(exchange, conn):
+        for _ in self._events(exchange, conn, parameters=parameters):
             pass
         conn.database = target
 
@@ -503,7 +510,7 @@ class TcpSyncBackend:
                 exchange.summary["query_id"] = query_id
                 sent = True
                 self._send(conn)
-                blocks = self._events(exchange, conn, insert_text=insert_text, use_target=use_target)
+                blocks = self._events(exchange, conn, insert_text=insert_text, use_target=use_target, parameters=parameters)
                 first = next(blocks, None)
                 return conn, blocks, first
             except _TransportError as ex:
@@ -633,7 +640,7 @@ class TcpSyncBackend:
                 self._send(conn)
                 schema = None
                 while schema is None:
-                    for kind, payload in self._insert_events(exchange, conn, once=True):
+                    for kind, payload in self._insert_events(exchange, conn, once=True, parameters=parameters):
                         if kind == "InsertSchema":
                             schema = payload[1]
                         elif kind == "EndOfStream":
@@ -746,12 +753,18 @@ class TcpSyncBackend:
         return False
 
     def _insert_events(
-        self, exchange: _InsertExchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False
+        self,
+        exchange: _InsertExchange,
+        conn: _Connection,
+        *,
+        nonblocking: bool = False,
+        once: bool = False,
+        parameters: list[tuple[str, str]] | None = None,
     ) -> Iterator[tuple[str, Any]]:
         for kind, payload in self._read_packets(exchange, conn, nonblocking=nonblocking, once=once):
             if kind == "Exception":
                 with self._state:
-                    exchange.completed = bool(conn.engine.reusable)
+                    exchange.completed = reusable_after_exception(conn, parameters, self._builtin_settings)
                 raise self._server_error(payload)
             if kind == "InsertSchema":
                 exchange.schema_seen = True
