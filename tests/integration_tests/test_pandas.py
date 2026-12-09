@@ -730,6 +730,7 @@ def test_pandas_datetime64_scale_resolution(param_client: Client, call, table_co
         assert _dtype_unit(result_df["dt9"].dtype) == "ns"
 
 
+@pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP")
 def test_pandas_query_df_arrow(param_client: Client, call, table_context: Callable):
     """Test Arrow dtype backend for query results."""
     if arrow is None:
@@ -755,6 +756,7 @@ def test_pandas_query_df_arrow(param_client: Client, call, table_context: Callab
             assert isinstance(dt, pd.ArrowDtype)
 
 
+@pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP")
 def test_pandas_insert_df_arrow(param_client: Client, call, table_context: Callable):
     """Test Arrow dtype insert."""
     if arrow is None:

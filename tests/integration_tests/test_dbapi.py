@@ -6,6 +6,7 @@ import pytest
 from pytest import fixture
 
 from clickhouse_connect import dbapi
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.exceptions import DatabaseError, ProgrammingError
 from tests.integration_tests.conftest import TestConfig
 
@@ -19,7 +20,7 @@ def dbapi_connection_fixture(test_config: TestConfig, test_db: str):
         settings["select_sequential_consistency"] = 1
     connection = dbapi.connect(
         host=test_config.host,
-        port=test_config.port,
+        **test_config.endpoint(test_config.interface),
         username=test_config.username,
         password=test_config.password,
         database=test_db,
@@ -241,12 +242,16 @@ def test_description_null_ok_reflects_result_type(dbapi_connection):
     ]
 
 
-def test_description_metadata_requery_with_leading_and_trailing_comments(dbapi_connection):
+def test_description_metadata_requery_with_leading_and_trailing_comments(dbapi_connection, test_config):
     cursor = dbapi_connection.cursor()
     cursor.execute("/* leading /* nested */ comment */ SELECT 13 AS value_1 WHERE 0 -- trailing")
 
     assert cursor.fetchall() == []
-    assert cursor.description == []
+    if test_config.interface == "tcp":
+        assert isinstance(dbapi_connection.client, TcpClient)
+        assert cursor.description == [("value_1", "UInt8", None, None, None, None, False)]
+    else:
+        assert cursor.description == []
 
 
 def test_cursor_context_manager(dbapi_connection):
@@ -272,7 +277,7 @@ def test_cursor_context_manager_closes_on_exception(dbapi_connection):
 def test_connection_context_manager(test_config: TestConfig, test_db: str, raise_error: bool):
     connection = dbapi.connect(
         host=test_config.host,
-        port=test_config.port,
+        **test_config.endpoint(test_config.interface),
         username=test_config.username,
         password=test_config.password,
         database=test_db,

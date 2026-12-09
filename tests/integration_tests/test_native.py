@@ -12,6 +12,11 @@ from clickhouse_connect.driver.exceptions import DatabaseError, DataError
 from tests.integration_tests.conftest import nullable_tuple_settings
 
 
+def test_tuple_keyword_field(param_client: Client, call):
+    result = call(param_client.query, "SELECT CAST(tuple(13), 'Tuple(values UInt8)')")
+    assert result.result_rows == [({"values": 13},)]
+
+
 def test_low_card(param_client: Client, call, table_context: Callable):
     with table_context("native_test", ["key LowCardinality(Int32)", "value_1 LowCardinality(String)"]):
         call(param_client.insert, "native_test", [[55, "TV1"], [-578328, "TV38882"], [57372, "Kabc/defXX"]])

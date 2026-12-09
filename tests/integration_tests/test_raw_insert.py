@@ -1,7 +1,11 @@
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from clickhouse_connect.driver import Client
+
+pytestmark = pytest.mark.http_only("Raw inserts are unavailable over TCP")
 
 
 def test_raw_insert(param_client: Client, call, table_context: Callable):

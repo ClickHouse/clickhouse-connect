@@ -33,7 +33,12 @@ from typing import TYPE_CHECKING, Any
 from clickhouse_connect import common
 from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver._backend.tcp_sync import TcpSyncBackend
-from clickhouse_connect.driver._backend.tcpcommon import TCP_TRANSPORT_SETTINGS, _unsupported, negotiate_tcp_compression
+from clickhouse_connect.driver._backend.tcpcommon import (
+    TCP_TRANSPORT_SETTINGS,
+    _unsupported,
+    negotiate_tcp_compression,
+    pin_tcp_response_method,
+)
 from clickhouse_connect.driver._backendclient import SyncBackendClient
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, coerce_show_clickhouse_errors, format_uri_host
@@ -53,7 +58,6 @@ if TYPE_CHECKING:
     from clickhouse_connect.driver.types import Matrix
 
 logger = logging.getLogger(__name__)
-_NETWORK_COMPRESSION_METHOD = "network_compression_method"
 
 
 class TcpClient(SyncBackendClient):
@@ -127,16 +131,7 @@ class TcpClient(SyncBackendClient):
         try:
             self.protocol_version = self._backend.connect()
             self._init_common_settings(self.tz_source)
-            setting = self.server_settings.get(_NETWORK_COMPRESSION_METHOD)
-            if (
-                response_method
-                and _NETWORK_COMPRESSION_METHOD not in (settings or {})
-                and (setting is None or setting.value.upper() != response_method)
-            ):
-                if self._setting_status(_NETWORK_COMPRESSION_METHOD).is_writable:
-                    self.set_client_setting(_NETWORK_COMPRESSION_METHOD, response_method)
-                else:
-                    logger.warning("Cannot select %s for TCP responses. The server controls network_compression_method.", response_method)
+            pin_tcp_response_method(self, response_method, logger)
             for key, value in (settings or {}).items():
                 self.set_client_setting(key, value)
             # Apply the validated settings before returning the client.

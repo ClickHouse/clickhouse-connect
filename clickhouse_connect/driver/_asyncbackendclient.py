@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 from contextvars import copy_context
 from datetime import tzinfo
 from threading import Lock
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, TypeVar, cast
 
 from clickhouse_connect import common
 from clickhouse_connect.datatypes.base import ClickHouseType
@@ -24,11 +25,12 @@ from clickhouse_connect.driver.binding import _qualified_table, _query_is_read_o
 from clickhouse_connect.driver.client import _INTERNAL_QUERY_FORMATS, Client, _apply_arrow_tz_policy
 from clickhouse_connect.driver.common import StreamContext, _close_async
 from clickhouse_connect.driver.ctypes import RespBuffCls
-from clickhouse_connect.driver.exceptions import DataError, Error, NotSupportedError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DataError, Error, NotSupportedError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.options import check_arrow, check_numpy, check_pandas, check_polars
 from clickhouse_connect.driver.query import QueryContext, QueryResult, TzMode, TzSource, arrow_buffer
+from clickhouse_connect.driver.rustcodec import _RustNativeTransform
 from clickhouse_connect.driver.streaming import (
     QueuedStreamSource,
     ReadAheadSource,
@@ -39,6 +41,7 @@ from clickhouse_connect.driver.streaming import (
 )
 from clickhouse_connect.driver.summary import QuerySummary
 from clickhouse_connect.driver.transform import Transform
+from clickhouse_connect.driver.types import Closable
 
 if TYPE_CHECKING:
     import numpy
@@ -50,6 +53,13 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 
 logger = logging.getLogger("clickhouse_connect.driver.asyncclient")
+
+
+class _QuerySource(Protocol):
+    @property
+    def gen(self) -> Iterator[bytes]: ...
+
+    def close(self) -> None: ...
 
 
 def _serializer_error_takes_precedence(caught: BaseException) -> bool:
@@ -64,6 +74,7 @@ def _serializer_error_takes_precedence(caught: BaseException) -> bool:
 
 class AsyncBackendClient(Client):
     _backend: AsyncBackend
+    _response_read_ahead = True
 
     def __init__(
         self,
@@ -118,7 +129,12 @@ class AsyncBackendClient(Client):
                 self._initialized = True
 
     async def _initialize_common(self) -> None:
-        config = ClientConfig(settings=self._initial_settings or {}, timezone_policy=self._deferred_tz_source)
+        config = ClientConfig(
+            settings=self._initial_settings or {},
+            timezone_policy=self._deferred_tz_source,
+            probe_http_protocol=self._probe_http_protocol,
+            include_setting_types=self._include_setting_types,
+        )
         init_result = await run_async(init_sequence(config), self._execute_operation)
         self._apply_init_result(init_result)
         if self._initial_settings:
@@ -173,7 +189,7 @@ class AsyncBackendClient(Client):
         if str_value is not None:
             self._client_settings[key] = str_value
 
-    def get_client_setting(self, key) -> str | None:
+    def get_client_setting(self, key: str) -> str | None:
         return self._client_settings.get(key)
 
     def set_access_token(self, access_token: str) -> None:
@@ -192,18 +208,23 @@ class AsyncBackendClient(Client):
         )
         execution = await self._backend.execute_query(context, runtime, self._prep_query(context))
         if execution.columns is not None:
-            return self._columns_only_result(context, execution.columns)
+            result = self._columns_only_result(context, execution.columns)
+            result.summary = execution.summary
+            return result
 
-        streaming_source = cast(StreamingResponseSource, execution.source)
+        streaming_source = cast(_QuerySource, execution.source)
         loop = asyncio.get_running_loop()
 
         def parse_streaming():
             """Parse response from streaming queue (runs in executor)."""
             # Wrap streaming source with ResponseBuffer. The streaming source provides a
-            #  .gen property that yields decompressed chunks.
+            # .gen property that yields decompressed chunks.
             byte_source = RespBuffCls(streaming_source)
             context.set_response_tz(self._check_tz_change(execution.response_tz_name))
-            result = self._transform.parse_response(byte_source, context)
+            if not self._response_read_ahead and isinstance(self._transform, _RustNativeTransform):
+                result = self._transform.parse_response(byte_source, context, read_ahead=False)
+            else:
+                result = self._transform.parse_response(byte_source, context)
 
             # For Pandas/Numpy, we must materialize in the executor because the resulting objects
             # (DataFrame, Array) are fully in-memory structures.
@@ -231,15 +252,20 @@ class AsyncBackendClient(Client):
                 logger.warning("Failed to close streaming response after AsyncClient query error", exc_info=True)
             raise
         query_result.summary = execution.summary
+        if context.streaming and context.protocol_revision:
+            query_result._interrupt_on_close = True
 
         # Attach streaming_source to query_result.source to ensure it gets closed
         #  when the query result is closed (e.g. by StreamContext.__exit__). The rust codec wraps the
         #  byte source in a ReadAheadSource whose close() stops the read-ahead thread and chains through
         #  to streaming_source, so do not clobber it.
-        if not isinstance(query_result.source, ReadAheadSource):
-            query_result.source = streaming_source
-            if context.streaming and isinstance(streaming_source, StreamingResponseSource):
-                streaming_source._watch_owner(query_result)
+        read_ahead = isinstance(query_result.source, ReadAheadSource)
+        if not read_ahead:
+            query_result.source = cast(Closable, streaming_source)
+        if context.streaming and not read_ahead:
+            watch_owner = getattr(streaming_source, "_watch_owner", None)
+            if watch_owner is not None:
+                watch_owner(query_result)
 
         return query_result
 
@@ -484,6 +510,7 @@ class AsyncBackendClient(Client):
         runtime = QueryRuntime(
             database=self.database if use_database else None,
             settings=self._validate_settings(settings or {}),
+            retries=self.query_retries,
             retryable=_request_is_read_only(data, {"query": bound_cmd}),
         )
         execution = await self._backend.execute_command(bound_cmd, bind_params, data, external_data, runtime, transport_settings)
@@ -574,6 +601,7 @@ class AsyncBackendClient(Client):
         """
         if (context is None or context.empty) and data is None:
             raise ProgrammingError("No data specified for insert") from None
+        fresh_schema = context is None and column_types is None and column_type_names is None
         if context is None:
             if table is None:
                 raise ProgrammingError("No table specified for insert") from None
@@ -591,7 +619,13 @@ class AsyncBackendClient(Client):
             if not context.empty:
                 raise ProgrammingError("Attempting to insert new data with non-empty insert context") from None
             context.data = data
-        return await self.data_insert(context)
+        if not fresh_schema:
+            return await self.data_insert(context)
+        context._fresh_insert_schema = True
+        try:
+            return await self.data_insert(context)
+        finally:
+            context._fresh_insert_schema = False
 
     async def query_arrow(
         self,
@@ -949,6 +983,11 @@ class AsyncBackendClient(Client):
             self._execute_operation,
         )
 
+    def _prepare_insert_context(self, context: InsertContext) -> None:
+        context.protocol_revision = 0
+        if context.compression is None:
+            context.compression = self.write_compression
+
     async def data_insert(self, context: InsertContext) -> QuerySummary:  # type: ignore[override]
         """
         See BaseClient doc_string for this method.
@@ -962,16 +1001,23 @@ class AsyncBackendClient(Client):
             logger.debug("No data included in insert, skipping")
             return QuerySummary()
 
-        context.protocol_revision = 0
+        self._prepare_insert_context(context)
         context.insert_exception = None
-        if context.compression is None:
-            context.compression = self.write_compression
+        native = bool(context.protocol_revision)
+        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
 
         loop = asyncio.get_running_loop()
         serializer_error: Exception | None = None
 
         active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop, maxsize=10)
-        active_source.start_producer()
+        if not native:
+            active_source.start_producer()
+
+        async def native_body() -> AsyncGenerator[bytes, None]:
+            active_source.start_producer()
+            async with aclosing(active_source.async_generator()) as blocks:
+                async for block in blocks:
+                    yield block
 
         async def rebuild_body():
             nonlocal active_source, serializer_error
@@ -987,11 +1033,14 @@ class AsyncBackendClient(Client):
             active_source.start_producer()
             return active_source.async_generator()
 
-        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         caught: BaseException | None = None
         try:
             try:
-                summary = await self._backend.execute_data_insert(context, runtime, active_source.async_generator(), rebuild_body)
+                if native:
+                    async with aclosing(native_body()) as body:
+                        summary = await self._backend.execute_data_insert(context, runtime, body, rebuild_body)
+                else:
+                    summary = await self._backend.execute_data_insert(context, runtime, active_source.async_generator(), rebuild_body)
             except BaseException as ex:
                 caught = ex
                 await active_source.close()
@@ -1005,10 +1054,14 @@ class AsyncBackendClient(Client):
                 context.insert_exception = None
 
         if caught is not None:
-            if serializer_error is not None and _serializer_error_takes_precedence(caught):
-                raise serializer_error from None
-            if serializer_error is not None and isinstance(caught, asyncio.CancelledError):
-                raise caught from serializer_error
+            if serializer_error is not None:
+                if native:
+                    if isinstance(caught, OperationalError) and caught is not serializer_error:
+                        raise serializer_error from None
+                elif _serializer_error_takes_precedence(caught):
+                    raise serializer_error from None
+                if isinstance(caught, asyncio.CancelledError):
+                    raise caught from serializer_error
             raise caught
         if serializer_error is not None:
             raise serializer_error from None

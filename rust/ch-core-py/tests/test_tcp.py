@@ -264,6 +264,26 @@ def test_multi_block_insert():
     assert connection.reusable is True
 
 
+def test_finish_insert_before_schema_after_early_data():
+    connection = _ready()
+    connection.insert(_INSERT_SQL)
+    connection.take_output()
+    block = _ch_core.encode_native_block(["n", "s"], ["UInt64", "String"], [[13], ["user_1"]], 1, protocol_revision=54460)
+    assert connection.insert_data(block) is None
+    assert connection.take_output() == b"\x02\x00" + block
+    assert connection.state == "AwaitingInsertSchema"
+
+    assert connection.finish_insert() is None
+    assert connection.take_output() == _capture("tcp_insert_multi_finish_rev54460.bytes")
+    assert connection.reusable is False
+
+    schema = _capture("tcp_insert_multi_schema_rev54460.bytes")
+    assert connection.feed(schema) == ([("InsertSchema", (schema[395:425], [("n", "UInt64"), ("s", "String")]))], None)
+    assert connection.state == "FinishingInsert"
+    assert connection.feed(_capture("tcp_insert_multi_completion_rev54460.bytes")) == ([("EndOfStream", None)], None)
+    assert connection.reusable is True
+
+
 def test_exception_before_insert_schema():
     connection = _ready("ch-core-insert-fixture", "", **_INSERT_IDENTITY)
     connection.insert(
@@ -276,6 +296,25 @@ def test_exception_before_insert_schema():
     assert connection.feed(data) == ([("Exception", _missing_table_exception(data))], None)
     assert connection.state == "Ready"
     assert connection.reusable is True
+
+
+@pytest.mark.parametrize("end", ["exception", "end-of-stream"])
+def test_terminal_packet_after_early_insert_data(end):
+    connection = _ready()
+    connection.insert("INSERT INTO target (n) FORMAT Native")
+    block = _ch_core.encode_native_block(["n"], ["UInt64"], [[13]], 1, protocol_revision=54460)
+    assert connection.insert_data(block) is None
+    assert connection.state == "AwaitingInsertSchema"
+    connection.take_output()
+
+    if end == "exception":
+        data = _capture("tcp_insert_before_schema_schema_rev54460.bytes")
+        assert connection.feed(data) == ([("Exception", _missing_table_exception(data))], None)
+        assert connection.state == "Failed(ServerException)"
+    else:
+        assert connection.feed(b"\x05") == ([("EndOfStream", None)], None)
+        assert connection.state == "Failed(InsertEndedBeforeSchema)"
+    assert connection.reusable is False
 
 
 def test_events_survive_later_parse_error_in_same_feed():
@@ -400,7 +439,7 @@ def test_terminal_exception_at_eof(stage, trailing):
         events, error = connection.finish()
         assert events == []
         assert type(error) is RuntimeError
-        assert str(error) == "1 bytes followed the server Exception"
+        assert str(error) == "1 bytes followed the terminal server packet"
 
 
 @pytest.mark.parametrize("command", ["query", "insert"])

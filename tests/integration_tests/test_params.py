@@ -9,6 +9,8 @@ import pytest
 
 from clickhouse_connect import common
 from clickhouse_connect.driver import Client
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.binding import DT64Param
 from clickhouse_connect.driver.exceptions import ProgrammingError
 
@@ -403,6 +405,8 @@ def test_decoy_placeholder_with_escaped_percent_literal(param_client: Client, ca
 )
 @pytest.mark.parametrize("method", ["query", "command", "raw_query"])
 def test_decoy_placeholder_with_client_side_binding(param_client: Client, call, query, method):
+    if method == "raw_query" and isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        pytest.skip("Raw queries are unavailable over TCP")
     kwargs = {"fmt": "TabSeparated"} if method == "raw_query" else {}
     result = call(getattr(param_client, method), query, parameters={"a": 13}, **kwargs)
     if method == "query":

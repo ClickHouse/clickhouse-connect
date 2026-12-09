@@ -115,6 +115,17 @@ class TestHttpClientHeaders:
         assert request_headers["Host"] == "clickhouse.example.com"
         assert pool_mgr.request.call_args.kwargs["assert_same_host"] is False
 
+    @pytest.mark.parametrize("timeout", [0, -0.5, float("nan")])
+    def test_ping_rejects_nonpositive_timeout(self, timeout):
+        pool_mgr = Mock()
+        with patch.object(Client, "_init_common_settings", autospec=True):
+            client = create_client(interface="http", pool_mgr=pool_mgr)
+
+        with pytest.raises(ProgrammingError, match="timeout must be greater than zero"):
+            client.ping(timeout)
+
+        pool_mgr.request.assert_not_called()
+
     def test_dsn_headers_query_param_must_be_dict(self):
         with pytest.raises(ProgrammingError, match="headers must be a dictionary"):
             create_client(dsn="http://localhost:8123/default?headers=not_a_dict")

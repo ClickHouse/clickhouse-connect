@@ -542,7 +542,7 @@ def test_json_escaped_dots_roundtrip(param_client: Client, call, table_context: 
         pytest.skip("json_type_escape_dots_in_keys setting unavailable on this server version")
 
     # Sent per request. A session SET only reaches one Cloud replica.
-    param_client.set_client_setting("json_type_escape_dots_in_keys", 1)
+    call(param_client.set_client_setting, "json_type_escape_dots_in_keys", 1)
     with table_context("json_dots_escape", ["value JSON"], order_by="()"):
         payload = {"a.b": 123, "c": {"d.e": 456}}
         call(param_client.insert, "json_dots_escape", [[payload]])
@@ -556,7 +556,7 @@ def test_json_escaped_dots_roundtrip(param_client: Client, call, table_context: 
         assert returned["c"]["d.e"] == 456
 
     # with escaping disabled dots create nested structure
-    param_client.set_client_setting("json_type_escape_dots_in_keys", 0)
+    call(param_client.set_client_setting, "json_type_escape_dots_in_keys", 0)
     with table_context("json_dots_no_escape", ["value JSON"], order_by="()"):
         payload = {"a.b": 789}
         call(param_client.insert, "json_dots_no_escape", [[payload]])
@@ -663,6 +663,19 @@ def test_typed_variant_name_normalization(param_client: Client, call, table_cont
         call(param_client.insert, "variant_norm", data)
         result = call(param_client.query, "SELECT * FROM variant_norm ORDER BY key").result_set
         assert result[0][1] == Decimal("1.50")
+
+
+@pytest.mark.local_only
+def test_insert_described_variant_named_tuple(param_client, call, table_context):
+    table = "test_insert_described_variant_named_tuple"
+    named_type = "Map(String, Tuple(a UInt8))"
+    unnamed_type = "Map(String, Tuple(UInt8))"
+    variant_type = f"Variant({named_type}, {unnamed_type})"
+    with table_context(table, ["key UInt8", f"v {variant_type}"], settings={"allow_suspicious_variant_types": 1}):
+        rows = [(13, typed_variant({"key": {"a": 13}}, named_type)), (79, typed_variant({"key": (79,)}, unnamed_type))]
+        call(param_client.insert, table, rows)
+        result = call(param_client.query, f"SELECT key, v, variantType(v) FROM {table} ORDER BY key")
+        assert result.result_rows == [(key, tagged.value, tagged.type_name) for key, tagged in rows]
 
 
 @pytest.mark.parametrize(
