@@ -1,8 +1,29 @@
 import pytest
 from sqlalchemy import exc as sqlalchemy_exc
+from sqlalchemy.engine import make_url
 
 from clickhouse_connect import dbapi
+from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
 from clickhouse_connect.driver import exceptions as driver_exc
+from clickhouse_connect.driver.httpclient import HttpClient
+
+
+@pytest.mark.parametrize(
+    "query,invalid_flag", [("secure=1&verify=on", None), ("secure=on&secure=off", "secure"), ("secure=1&verify=on&verify=off", "verify")]
+)
+def test_sqlalchemy_url_tls_flags(monkeypatch, query, invalid_flag):
+    monkeypatch.setattr(HttpClient, "_init_common_settings", lambda *_: None)
+    args, kwargs = ClickHouseDialect().create_connect_args(make_url(f"clickhousedb://localhost?{query}&server_host_name=localhost"))
+    if invalid_flag:
+        with pytest.raises(dbapi.ProgrammingError, match=invalid_flag):
+            dbapi.connect(*args, **kwargs)
+    else:
+        connection = dbapi.connect(*args, **kwargs)
+        try:
+            assert connection.client.url == "https://localhost:8443"
+            assert connection.client.http.connection_pool_kw["cert_reqs"] == "CERT_REQUIRED"
+        finally:
+            connection.close()
 
 
 @pytest.mark.parametrize(

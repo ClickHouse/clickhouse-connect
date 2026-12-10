@@ -9,6 +9,7 @@ import threading
 import weakref
 from collections.abc import Callable, Generator, Iterator, MutableSequence, Sequence
 from io import IOBase
+from numbers import Integral
 from typing import Any, Literal, Protocol
 from weakref import ReferenceType, ref
 
@@ -16,6 +17,9 @@ from clickhouse_connect.driver.exceptions import DataError, ProgrammingError, St
 from clickhouse_connect.driver.types import Closable
 
 logger = logging.getLogger(__name__)
+
+_TRUE_BOOL_VALUES = frozenset({"1", "on", "true", "y", "yes"})
+_FALSE_BOOL_VALUES = frozenset({"0", "false", "n", "no", "off"})
 
 
 def format_uri_host(host: str) -> str:
@@ -261,6 +265,24 @@ def coerce_bool(val: str | bool | None) -> bool:
     if not val:
         return False
     return val is True or (isinstance(val, str) and val.lower() in ("true", "1", "y", "yes"))
+
+
+def _parse_bool_option(name: str, value: object, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Integral):
+        number = int(value)
+        if number in (0, 1):
+            return bool(number)
+    elif isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_BOOL_VALUES:
+            return True
+        if normalized in _FALSE_BOOL_VALUES:
+            return False
+    raise ProgrammingError(f"Invalid value {value!r} for option {name}")
 
 
 def coerce_show_clickhouse_errors(val: ShowClickHouseErrors | str | None) -> ShowClickHouseErrors:

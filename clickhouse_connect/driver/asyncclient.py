@@ -118,7 +118,7 @@ class AsyncClient(AsyncBackendClient):
         connect_timeout: float = 10,
         send_receive_timeout: float = 300,
         client_name: str | None = None,
-        verify: bool | str = True,
+        verify: bool | int | str | None = True,
         ca_cert: str | None = None,
         client_cert: str | None = None,
         client_cert_key: str | None = None,
