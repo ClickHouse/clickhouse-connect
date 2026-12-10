@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import clickhouse_connect.driver.ctypes  # noqa: F401 -- side-effect import
 from clickhouse_connect.driver.client import Client
+from clickhouse_connect.driver.common import _parse_bool_option
 from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.httpclient import HttpClient
 from clickhouse_connect.driver.httputil import _normalize_tls_options
@@ -48,8 +49,6 @@ _ASYNC_FLOAT_OPTIONS = frozenset({"connect_timeout", "send_receive_timeout"})
 _ASYNC_CONNECTOR_OPTIONS = frozenset({"connector_limit", "connector_limit_per_host", "keepalive_timeout"})
 _ASYNC_CONNECTOR_INT_OPTIONS = frozenset({"connector_limit", "connector_limit_per_host"})
 _ASYNC_CONNECTOR_FLOAT_OPTIONS = frozenset({"keepalive_timeout"})
-_TRUE_BOOL_VALUES = frozenset({"1", "on", "true", "y", "yes"})
-_FALSE_BOOL_VALUES = frozenset({"0", "false", "n", "no", "off"})
 _NO_OPTIONS: frozenset[str] = frozenset()
 
 
@@ -86,9 +85,10 @@ def _parse_connection_params(
     port: int | None,
     database: str | None,
     interface: str | None,
-    secure: bool | str,
+    secure: bool | int | str | None,
     dsn: str | None,
     kwargs: dict[str, Any],
+    generic_args: dict[str, Any] | None = None,
 ) -> tuple[str, str | None, str, int, str | None, str]:
     """Parse and normalize connection parameters including DSN parsing."""
     if database == "__default__":  # legacy sentinel for "not specified"
@@ -105,9 +105,16 @@ def _parse_connection_params(
         port = port or parsed.port
         if not database and parsed.path:
             database = unquote(parsed.path[1:].split("/")[0]) or None
-        for k, v in parse_qs(parsed.query).items():
+        query = parse_qs(parsed.query)
+        if "secure" in query:
+            raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword instead.")
+        for k, v in query.items():
             kwargs[k] = v[0]
-    use_tls = str(secure).lower() == "true" or interface == "https" or (not interface and str(port) in ("443", "8443"))
+    use_tls = _parse_bool_option("secure", secure, default=False)
+    if interface in ("tcp", "tcps") and generic_args and "secure" in generic_args:
+        generic_secure = _parse_bool_option("secure", generic_args["secure"], default=False)
+        use_tls = use_tls or generic_secure
+    use_tls = use_tls or interface == "https" or (not interface and str(port) in ("443", "8443"))
     if interface == "tcp" and (use_tls or str(port) == "9440"):
         interface = "tcps"
     if not host:
@@ -152,15 +159,8 @@ def _pop_headers_arg(headers: Any | None, kwargs: dict[str, Any]) -> Any | None:
 def _coerce_bool_options(kwargs: dict[str, Any]) -> None:
     """Normalize pure boolean options from DSNs and generic arguments."""
     for name, value in kwargs.items():
-        if name not in _BOOL_OPTIONS or not isinstance(value, str):
-            continue
-        normalized = value.strip().lower()
-        if normalized in _TRUE_BOOL_VALUES:
-            kwargs[name] = True
-        elif normalized in _FALSE_BOOL_VALUES:
-            kwargs[name] = False
-        else:
-            raise ProgrammingError(f"Invalid value {value!r} for option {name}")
+        if name in _BOOL_OPTIONS and isinstance(value, str):
+            kwargs[name] = _parse_bool_option(name, value, default=False)
 
 
 def _coerce_numeric_options(
@@ -271,8 +271,6 @@ def _tcp_client_args(
     kwargs: dict[str, Any],
     extra_http_options: frozenset[str] = _NO_OPTIONS,
 ) -> tuple[tuple[str, int, str, str, str | None, dict[str, Any]], dict[str, Any]]:
-    if "secure" in kwargs:
-        raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword or a tcps:// DSN.")
     tcp_settings = dict(settings or {})
     settings_options = set(kwargs) - explicit_options
     if generic_args:
@@ -330,7 +328,7 @@ def create_client(
     database: str | None = None,
     interface: str | None = None,
     port: int | None = None,
-    secure: bool | str = False,
+    secure: bool | int | str | None = False,
     dsn: str | None = None,
     settings: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
@@ -445,11 +443,9 @@ def create_client(
             if value not in (None, "", False)
         }
         return _create_chdb_client(database, dict(settings or {}), dsn, kwargs, generic_args, ignored_args)
-    if generic_args and _is_tcp_target(interface, dsn) and str(generic_args.get("secure")).lower() == "true":
-        secure = True
     explicit_options = set(kwargs)
     host, username, password, port, database, interface = _parse_connection_params(
-        host, username, password, port, database, interface, secure, dsn, kwargs
+        host, username, password, port, database, interface, secure, dsn, kwargs, generic_args
     )
     headers = _pop_headers_arg(headers, kwargs)
     if interface in ("tcp", "tcps"):
@@ -528,7 +524,7 @@ async def create_async_client(  # type: ignore[overload-overlap]
     database: str | None = None,
     interface: Literal["tcp", "tcps"],
     port: int | None = None,
-    secure: bool | str = False,
+    secure: bool | int | str | None = False,
     dsn: str | None = None,
     settings: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
@@ -551,7 +547,7 @@ async def create_async_client(
     database: str | None = None,
     interface: str | None = None,
     port: int | None = None,
-    secure: bool | str = False,
+    secure: bool | int | str | None = False,
     dsn: str | None = None,
     settings: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
@@ -573,7 +569,7 @@ async def create_async_client(
     database: str | None = None,
     interface: str | None = None,
     port: int | None = None,
-    secure: bool | str = False,
+    secure: bool | int | str | None = False,
     dsn: str | None = None,
     settings: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
@@ -676,8 +672,6 @@ async def create_async_client(
     if _is_tcp_target(interface, dsn):
         from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
 
-        if generic_args and str(generic_args.get("secure")).lower() == "true":
-            secure = True
         connector_args = {
             name: value
             for name, value in (
@@ -689,7 +683,7 @@ async def create_async_client(
         }
         explicit_options = set(kwargs) | set(connector_args)
         host, username, password, port, database, interface = _parse_connection_params(
-            host, username, password, port, database, interface, secure, dsn, kwargs
+            host, username, password, port, database, interface, secure, dsn, kwargs, generic_args
         )
         headers = _pop_headers_arg(headers, kwargs)
         kwargs.update(connector_args)

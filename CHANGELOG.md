@@ -12,6 +12,8 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Importing `clickhouse-connect` no longer disables urllib3's `InsecureRequestWarning` for the whole process. Synchronous HTTPS clients with `verify=False` now show it by default. To hide it, use `warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)`.
+- `verify` and `secure` accept booleans, integers `0` and `1`, and the strings `1`, `on`, `true`, `y`, `yes`, `0`, `off`, `false`, `n`, and `no`, ignoring case and surrounding spaces. Before, `verify=None`, `verify=1`, and `verify="on"` turned certificate checks off, and `secure=1`, `secure="1"`, and `secure="yes"` did not enable TLS. These values now enable certificate checks or TLS. `secure=None` still defaults to false. `verify="proxy"` still enables verification and defaults to proxy TLS mode. Other `secure` values and other `verify` values on TLS connections raise `ProgrammingError` instead of being treated as false. A `secure` DSN query parameter now raises a `TypeError` that points to the `secure` keyword, instead of an unexpected keyword argument error.
 - Alembic autogenerate drops tables and dictionaries in dependency order, and the downgrade recreates them in reverse order. Before, a source table could drop before its dictionary and the migration stopped partway with code 630.
 - Alembic autogenerate defers table drops until after ordinary and materialized view creates and edits. Tables whose names a new view reuses are dropped after the other view edits and before the new view is created.
 - Alembic checks the database before a downgrade that replays a stored view definition referring to the database where the revision was generated.

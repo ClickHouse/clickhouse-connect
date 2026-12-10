@@ -20,7 +20,7 @@ class Connection:
         database: str | None = None,
         interface: str | None = None,
         port: int | None = None,
-        secure: bool | str = False,
+        secure: bool | int | str | None = False,
         **kwargs: Any,
     ):
         self.client = create_client(
