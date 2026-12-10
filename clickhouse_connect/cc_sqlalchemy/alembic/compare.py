@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import heapq
 import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from graphlib import TopologicalSorter
 from typing import Any
 
 from alembic.autogenerate.api import AutogenContext
 from alembic.autogenerate.compare import comparators
 from alembic.operations import ops
-from alembic.util import CommandError
+from alembic.util import CommandError, DispatchPriority
 from sqlalchemy import String, Table, bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -23,7 +25,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
     _render_setting_value,
     _render_summing_columns,
 )
-from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, with_internal_query_formats
+from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, _database_name, with_internal_query_formats
 from clickhouse_connect.cc_sqlalchemy.sql import full_table
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import split_top_level, walk_sql
@@ -409,3 +411,38 @@ def _compare_table_options(
     if changed:
         logger.info("Detected changed table settings on %r", table_name)
         modify_table_ops.ops.append(_ModifyClickHouseTableSettingsOp(table_name, changed, schema=schema, existing_settings=existing))
+
+
+@comparators.dispatch_for("schema", qualifier="clickhousedb", priority=DispatchPriority.LAST)
+def _order_table_drops(context: AutogenContext, upgrade_ops: ops.UpgradeOps, _schemas: set[str | None]) -> None:
+    drops = {index: op for index, op in enumerate(upgrade_ops.ops) if isinstance(op, ops.DropTableOp)}
+    if len(drops) < 2:
+        return
+    connection = context.connection
+    assert connection is not None
+    default_database = _database_name(connection, None)
+    positions = {(drop.schema or default_database, drop.table_name): index for index, drop in drops.items()}
+    statement = text(
+        "SELECT database, name, loading_dependent_database, loading_dependent_table "
+        "FROM system.tables WHERE database IN :databases AND notEmpty(loading_dependent_table)" + _CATALOG_LIMIT
+    ).bindparams(bindparam("databases", type_=String(), expanding=True))
+    databases = sorted({database for database, _ in positions})
+    dependencies: dict[int, set[int]] = {index: set() for index in drops}
+    for row in connection.execute(with_internal_query_formats(statement), {"databases": databases}):
+        source = positions.get((row.database, row.name))
+        if source is None:
+            continue
+        for dependent in zip(row.loading_dependent_database, row.loading_dependent_table):
+            if dependent in positions:
+                dependencies[source].add(positions[dependent])
+
+    sorter = TopologicalSorter(dependencies)
+    sorter.prepare()
+    ready = list(sorter.get_ready())
+    heapq.heapify(ready)
+    for slot in drops:
+        index = heapq.heappop(ready)
+        upgrade_ops.ops[slot] = drops[index]
+        sorter.done(index)
+        for index in sorter.get_ready():
+            heapq.heappush(ready, index)
