@@ -96,6 +96,12 @@ decoder uses revision 1 for `has_block_info=True` and 0 otherwise.
 to encode a TCP block with BlockInfo and the per-column serialization byte.
 Only revision 0 accepts a SQL prefix.
 
+`VARIANT_WIRE_ORDER_API_VERSION = 1` advertises the optional keyword
+`type_names_from_server` on `encode_native_block`. It takes one boolean per
+column type name. `True` keeps the printed `Variant` member order for that
+column. `False` and the default use the current ClickHouse rules for
+explicit type declarations.
+
 Schema uniformity across blocks is enforced in the core for every surface.
 A mid-stream schema change raises `ValueError` rather than producing a
 result that would corrupt row materialization. `from_batches` validates
@@ -410,11 +416,13 @@ Each event is a `(kind, payload)` tuple.
 |---|---|
 | `ServerHello` | Dict with `server_name`, `version_major`, `version_minor`, `revision`, `effective_revision`, `timezone`, `display_name`, `version_patch` |
 | `Data`, `Totals`, `Extremes` | Decompressed Native block as `bytes` |
-| `InsertSchema` | `(block_bytes, [(name, type_name), ...])`, or `(block_bytes, None)` with a returned schema decode error |
+| `InsertSchema` | `(block_bytes, [(name, raw_type_name), ...])`, or `(block_bytes, None)` with a returned schema decode error |
 | `Progress` | `(read_rows, read_bytes, total_rows_to_read, written_rows, written_bytes, elapsed_ns)` |
 | `ProfileInfo` | `(rows, blocks, bytes, applied_limit, rows_before_limit, unused_obsolete_field)` |
 | `Exception` | `(code, name, message, stack_trace, has_nested, truncated)` |
 | `Pong`, `EndOfStream` | `None` |
+
+`InsertSchema` type names keep the exact text from the server.
 
 The binding drops `Log`, `ProfileEvents`, and `TableColumns`. A server
 `Exception` carries the class name from the wire. Check the connection state
@@ -424,7 +432,8 @@ the connection failed, so the caller reconnects. The engine has no Cancel
 packet. To stop a query early, close the socket and reconnect.
 
 Commands raise `ValueError` for caller and state errors, including a short
-`insert_data` block. `feed` and `finish` return engine errors with the events.
+`insert_data` block or a block whose `Variant` member order differs from the
+received insert schema. `feed` and `finish` return engine errors with the events.
 `feed` after protocol failure or closure returns `ValueError`. `finish` after
 a failure returns the stored error again, and after closure returns no error.
 A truncated exchange produces `EOFError`. Other wire errors produce

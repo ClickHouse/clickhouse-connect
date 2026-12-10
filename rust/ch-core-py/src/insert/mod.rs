@@ -24,7 +24,7 @@ use ch_core_rs::column::{
     FixedBinaryColumn, JsonColumn, MapColumn, NothingColumn, PrimitiveColumn, QBitColumn,
     TupleColumn, Utf8Column, VariantColumn,
 };
-use ch_core_rs::native::decode::{low_cardinality_dict_value_type, parse_ch_type};
+use ch_core_rs::native::decode::{low_cardinality_dict_value_type, parse_ch_type, parse_wire_type};
 use ch_core_rs::native::encode::{encode_block, EncodeError, EncodeOptions};
 use ch_core_rs::schema::{ChType, Field, QBitElementType, Schema};
 
@@ -191,8 +191,11 @@ impl Drop for RawBuffer<'_> {
     }
 }
 
+/// Encode a Native block. True entries in `type_names_from_server` preserve
+/// the Variant member order for the corresponding column type name.
 #[pyfunction]
-#[pyo3(signature = (column_names, column_type_names, column_data, row_count, prefix=None, protocol_revision=0))]
+#[pyo3(signature = (column_names, column_type_names, column_data, row_count, prefix=None, protocol_revision=0, *, type_names_from_server=None))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_native_block(
     py: Python<'_>,
     column_names: Vec<String>,
@@ -201,6 +204,7 @@ pub(crate) fn encode_native_block(
     row_count: usize,
     prefix: Option<&Bound<'_, PyAny>>,
     protocol_revision: u64,
+    type_names_from_server: Option<Vec<bool>>,
 ) -> PyResult<Vec<u8>> {
     let prefix = prefix.filter(|obj| !obj.is_none());
     if protocol_revision != 0 && prefix.is_some() {
@@ -222,6 +226,15 @@ pub(crate) fn encode_native_block(
             column_type_names.len()
         )));
     }
+    if let Some(origins) = &type_names_from_server {
+        if origins.len() != column_type_names.len() {
+            return Err(PyValueError::new_err(format!(
+                "type_names_from_server has {} entries but column_type_names has {}",
+                origins.len(),
+                column_type_names.len()
+            )));
+        }
+    }
 
     let data_seq = Indexable::new(column_data, "column_data")?;
     if data_seq.len != column_names.len() {
@@ -235,7 +248,15 @@ pub(crate) fn encode_native_block(
     let mut fields = Vec::with_capacity(column_names.len());
     let mut columns = Vec::with_capacity(column_names.len());
     for (index, (name, type_name)) in column_names.iter().zip(&column_type_names).enumerate() {
-        let ch_type = parse_ch_type(type_name).ok_or_else(|| {
+        let parsed = if type_names_from_server
+            .as_ref()
+            .is_some_and(|origins| origins[index])
+        {
+            parse_wire_type(type_name)
+        } else {
+            parse_ch_type(type_name)
+        };
+        let ch_type = parsed.ok_or_else(|| {
             PyNotImplementedError::new_err(format!(
                 "unsupported ClickHouse type {type_name:?} for column {name:?}"
             ))

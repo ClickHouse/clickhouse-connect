@@ -264,6 +264,17 @@ def test_multi_block_insert():
     assert connection.reusable is True
 
 
+def test_insert_schema_preserves_type_name_text():
+    connection = _ready()
+    connection.insert(_INSERT_SQL)
+    connection.take_output()
+    captured = _capture("tcp_insert_multi_schema_rev54460.bytes")
+    type_name = "Variant(Tuple(a UInt8), Tuple(values UInt8))"
+    block = captured[395:].replace(_encode_varint_string("UInt64"), _encode_varint_string(type_name), 1)
+
+    assert connection.feed(captured[:395] + block) == ([("InsertSchema", (block, [("n", type_name), ("s", "String")]))], None)
+
+
 def test_finish_insert_before_schema_after_early_data():
     connection = _ready()
     connection.insert(_INSERT_SQL)

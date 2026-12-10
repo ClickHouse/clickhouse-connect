@@ -18,6 +18,9 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Bug Fixes
 
+- Native decoding preserves the server's Variant member order. `TcpConnection` returns the original insert schema type names and raises `ValueError` when an insert block orders the same Variant members differently.
+- `encode_native_block` accepts `type_names_from_server` to preserve the member order in server type names. The binding advertises this capability as `VARIANT_WIRE_ORDER_API_VERSION = 1`.
+- When used with an older driver, the Native encoder raises `ValueError` if the driver's Variant dispatch order differs from the block type.
 - Fixed Python object output for values in Dynamic shared storage whose type contains Dynamic, such as `Array(Dynamic)`, `Map`, `Tuple`, and JSON typed paths. Before, these values returned encoded bytes.
 - Fixed Python object output for JSON inside Dynamic columns, including JSON in shared storage and containers that hold JSON. Before, these values returned encoded bytes.
 - Fixed inserts of `Nullable(Tuple(...))` values with `Dynamic` fields, including through `Array`, `Map`, and `SimpleAggregateFunction` wrappers.
@@ -29,7 +32,7 @@ Driver integration changes and core version requirements belong in the [driver c
 ### Compatibility
 
 - Drivers can detect optional typed leaf conversion through `LEAF_MATERIALIZER_API_VERSION = 1`.
-- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.4](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.4/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged.
+- Bumped bundled `ch-core-rs` from 0.2.0 to [0.3.5](https://github.com/ClickHouse/ch-core-rs/blob/v0.3.5/CHANGELOG.md). Binding API 3 and column-buffer API 1 are unchanged.
 - Building the wheel from source now needs a C compiler, because `ch-core-rs` builds libzstd.
 
 ## 0.2.4, 2026-12-01

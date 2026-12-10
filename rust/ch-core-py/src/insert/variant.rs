@@ -120,11 +120,9 @@ struct VariantDispatch<'py> {
     typed_variant_type: Bound<'py, PyAny>,
 }
 
-/// Per-column Variant dispatch state. The Python driver's Variant instance is
-/// cached by canonical type name; snapshotting its `_python_map` and borrowing
-/// its `_name_index` keeps this binding's exact-type inference and
-/// `typed_variant` policy identical to the established Python encoder,
-/// including collision removal.
+/// Per-column Variant dispatch state. The driver's `_python_map` and
+/// `_name_index` provide exact-type inference and explicit `typed_variant`
+/// dispatch in the encoded member order.
 struct VariantBuilder<'a, 'py> {
     py: Python<'py>,
     name: &'a str,
@@ -152,12 +150,17 @@ impl<'a, 'py> VariantBuilder<'a, 'py> {
         let type_name = dispatch_type_name
             .map(str::to_owned)
             .unwrap_or_else(|| ChType::Variant(alternatives.to_vec()).to_string());
-        // Any driver-interop failure becomes NotImplementedError so the
-        // insert probe falls back to the Python codec.
-        let dispatch =
-            Self::driver_dispatch(py, &type_name, alternatives.len()).map_err(|err: PyErr| {
+        // Driver lookup errors allow codec fallback. An order mismatch
+        // must fail the insert.
+        let dispatch = Self::driver_dispatch(py, &type_name, alternatives)
+            .map_err(|err| {
                 PyNotImplementedError::new_err(format!(
                     "Variant type {type_name} is not supported by the native encoder: {err}"
+                ))
+            })?
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "the installed clickhouse-connect driver cannot preserve the Variant member order for {type_name}"
                 ))
             })?;
         Ok(Self {
@@ -177,12 +180,19 @@ impl<'a, 'py> VariantBuilder<'a, 'py> {
     fn driver_dispatch(
         py: Python<'py>,
         type_name: &str,
-        alternative_count: usize,
-    ) -> PyResult<VariantDispatch<'py>> {
-        let py_variant = py
-            .import("clickhouse_connect.datatypes.registry")?
-            .getattr("get_from_name")?
-            .call1((type_name,))?;
+        alternatives: &[ChType],
+    ) -> PyResult<Option<VariantDispatch<'py>>> {
+        let registry = py.import("clickhouse_connect.datatypes.registry")?;
+        let py_variant = if let Some(get_type) = registry.getattr_opt("_get_from_server_name")? {
+            get_type.call1((type_name,))?
+        } else {
+            let get_type = registry.getattr("get_from_name")?;
+            let py_variant = get_type.call1((type_name,))?;
+            if !Self::legacy_dispatch_matches(&py_variant, &get_type, alternatives)? {
+                return Ok(None);
+            }
+            py_variant
+        };
         let python_map = py_variant.getattr("_python_map")?.cast_into::<PyDict>()?;
         #[cfg(Py_GIL_DISABLED)]
         let python_map = python_map.copy()?;
@@ -203,15 +213,36 @@ impl<'a, 'py> VariantBuilder<'a, 'py> {
             }
             let discriminator = u8::try_from(index)
                 .ok()
-                .filter(|&d| usize::from(d) < alternative_count)
+                .filter(|&d| usize::from(d) < alternatives.len())
                 .ok_or_else(|| PyValueError::new_err("Variant dispatch index is out of range"))?;
             types.push((key.unbind(), discriminator));
         }
-        Ok(VariantDispatch {
+        Ok(Some(VariantDispatch {
             types,
             name_index,
             typed_variant_type,
-        })
+        }))
+    }
+
+    fn legacy_dispatch_matches(
+        py_variant: &Bound<'py, PyAny>,
+        get_type: &Bound<'py, PyAny>,
+        alternatives: &[ChType],
+    ) -> PyResult<bool> {
+        let members = py_variant.getattr("element_types")?.cast_into::<PyList>()?;
+        if members.len() != alternatives.len() {
+            return Ok(false);
+        }
+        for (index, alternative) in alternatives.iter().enumerate() {
+            let expected_name = get_type
+                .call1((alternative.to_string(),))?
+                .getattr("name")?;
+            let actual_name = members.get_item(index)?.getattr("name")?;
+            if !actual_name.eq(expected_name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Select and retain one row. The boolean reports whether successful

@@ -145,7 +145,7 @@ pub(crate) struct ColumnCtx<'py> {
     /// Recursively-prepared per-field contexts. For a Tuple column, one per
     /// element in declaration order; for a Map column, exactly two (the key
     /// context then the value context); for a Variant column, one per dense
-    /// alternative in the server's canonical discriminator order. JSON uses
+    /// alternative in wire discriminator order. JSON uses
     /// one entry per declared typed path. Dynamic children are block-local, so
     /// their contexts are prepared once per child in `fill_dynamic` instead of
     /// being stored here. `None` for any other type.

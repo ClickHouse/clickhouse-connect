@@ -17,6 +17,7 @@ on:
       - 'tests/integration_tests/conftest.py'
       - 'tests/integration_tests/test_inserts.py'
       - 'tests/integration_tests/test_rust_codec*.py'
+      - 'tests/integration_tests/test_dynamic.py'
       - 'tests/integration_tests/test_tcp.py'
       - 'tests/unit_tests/test_driver/test_rust*.py'
       - 'tests/unit_tests/test_driver/test_tcp*.py'
@@ -49,6 +50,7 @@ on:
       - 'tests/integration_tests/conftest.py'
       - 'tests/integration_tests/test_inserts.py'
       - 'tests/integration_tests/test_rust_codec*.py'
+      - 'tests/integration_tests/test_dynamic.py'
       - 'tests/integration_tests/test_tcp.py'
       - 'tests/unit_tests/test_driver/test_rust*.py'
       - 'tests/unit_tests/test_driver/test_tcp*.py'
@@ -134,7 +136,7 @@ jobs:
           maturin build --release --locked -m rust/ch-core-py/Cargo.toml -o core-wheelhouse
           pip install core-wheelhouse/*.whl
       - name: Extension smoke check
-        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
+        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1; assert _ch_core.VARIANT_WIRE_ORDER_API_VERSION >= 1; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
       - name: Run binding tests
         run: pytest rust/ch-core-py/tests -n 4
       - name: Run unit tests
@@ -197,11 +199,20 @@ jobs:
       - name: Install the clickhouse-connect-core wheel
         run: pip install core-wheelhouse/*.whl
       - name: Extension smoke check
-        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
+        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1; assert _ch_core.VARIANT_WIRE_ORDER_API_VERSION >= 1; print(_ch_core.__version__, _ch_core.BINDING_API_VERSION, _ch_core.COLUMN_BUFFER_API_VERSION)"
       - name: Run rust codec integration tests
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
         run: pytest tests/integration_tests/test_rust_codec*.py -n 4
+      - name: Run Variant order integration tests over HTTP
+        env:
+          CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
+        run: pytest tests/integration_tests/test_dynamic.py -k variant_tuple
+      - name: Run Variant order integration tests over TCP
+        env:
+          CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
+          CLICKHOUSE_CONNECT_TEST_INTERFACE: tcp
+        run: pytest tests/integration_tests/test_dynamic.py -k variant_tuple
       - name: Run Rust insert integration tests
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
