@@ -62,7 +62,7 @@ class TcpAsyncClient(AsyncBackendClient):
         quota_key: str = "",
         compress: bool | str | None = True,
         secure: bool = False,
-        verify: bool | str = True,
+        verify: bool | int | str | None = True,
         ca_cert: str | None = None,
         client_cert: str | None = None,
         client_cert_key: str | None = None,

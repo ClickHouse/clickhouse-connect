@@ -46,17 +46,6 @@ def test_tcp_selection(monkeypatch, options, expected):
     assert create_client(**options).args[:5] == expected
 
 
-def test_tcp_rejects_secure_dsn_query_parameter(monkeypatch):
-    from clickhouse_connect.driver import _tcpclient
-
-    def unexpected_client(*_args, **_kwargs):
-        pytest.fail("Unexpected TCP client construction")
-
-    monkeypatch.setattr(_tcpclient, "TcpClient", unexpected_client)
-    with pytest.raises(TypeError, match="secure DSN query parameter"):
-        create_client(dsn="tcp://host?secure=true", secure=False)
-
-
 @pytest.mark.parametrize(
     "options,port",
     [
@@ -125,6 +114,8 @@ def test_tcp_tls_options(monkeypatch, caplog):
         ({"tls_mode": "mutual"}, True),
         ({"tls_mode": "proxy"}, False),
         ({"verify": "proxy"}, False),
+        ({"verify": " PrOxY "}, False),
+        ({"verify": " PrOxY ", "tls_mode": "mutual"}, True),
         ({"dsn": "tcps://user_1@localhost"}, False),
     ],
 )
@@ -312,7 +303,7 @@ def test_tcp_compression_mapping(compress, expected):
 
 
 @pytest.fixture(params=["sync", "async"])
-def tcp_compression_engine(monkeypatch, request):
+def tcp_engine(monkeypatch, request):
     engine_args = []
 
     def create_engine(**kwargs):
@@ -355,8 +346,8 @@ def tcp_compression_engine(monkeypatch, request):
         ({"compress": "gzip"}, None),
     ],
 )
-def test_tcp_compression_reaches_engine(options, enabled, tcp_compression_engine):
-    factory, engine_args, _ = tcp_compression_engine
+def test_tcp_compression_reaches_engine(options, enabled, tcp_engine):
+    factory, engine_args, _ = tcp_engine
     if enabled is None:
         with pytest.raises(ProgrammingError, match="lz4.*zstd"):
             factory(interface="tcp", native_codec="python", **options)
@@ -366,14 +357,51 @@ def test_tcp_compression_reaches_engine(options, enabled, tcp_compression_engine
         assert engine_args[0].get("compression") is enabled
 
 
+@pytest.mark.parametrize(
+    "options,expected_context",
+    [
+        ({"secure": 1, "verify": "off"}, ssl.CERT_NONE),
+        ({"generic_args": {"secure": " On ", "verify": "yes"}}, ssl.CERT_REQUIRED),
+        ({"secure": "yes", "generic_args": {"secure": False}, "verify": None}, ssl.CERT_REQUIRED),
+        ({"secure": None, "generic_args": {"secure": "no"}}, None),
+    ],
+)
+def test_tcp_tls_flags(options, expected_context, tcp_engine):
+    factory, _, _ = tcp_engine
+    client = factory(interface="tcp", native_codec="python", **options)
+    context = client._backend._ssl_context
+    if expected_context is None:
+        assert client.uri == "tcp://localhost:9000"
+        assert context is None
+    else:
+        assert client.uri == "tcps://localhost:9440"
+        assert context.verify_mode == expected_context
+        assert context.check_hostname is (expected_context == ssl.CERT_REQUIRED)
+
+
+@pytest.mark.parametrize(
+    "generic_args,flag",
+    [
+        ({"secure": ("on", "off")}, "secure"),
+        ({"verify": "required"}, "verify"),
+        ({"verify": "required", "client_cert": "test-cert"}, "verify"),
+    ],
+)
+def test_tcp_rejects_invalid_tls_flags(generic_args, flag, tcp_engine):
+    factory, engine_args, _ = tcp_engine
+    with pytest.raises(ProgrammingError, match=flag):
+        factory(interface="tcp", secure=True, native_codec="python", generic_args=generic_args)
+    assert not engine_args
+
+
 @pytest.mark.parametrize("timeout", [0, -0.5, float("nan")])
-def test_tcp_ping_rejects_nonpositive_timeout(timeout, tcp_compression_engine, monkeypatch):
+def test_tcp_ping_rejects_nonpositive_timeout(timeout, tcp_engine, monkeypatch):
     def unexpected_connection(*_args):
         pytest.fail("Ping tried to acquire a connection for an invalid timeout")
 
     monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_acquire", unexpected_connection)
     monkeypatch.setattr(tcp_async.TcpAsyncBackend, "_acquire", unexpected_connection)
-    factory, _, _ = tcp_compression_engine
+    factory, _, _ = tcp_engine
     client = factory(interface="tcp", native_codec="python")
     with pytest.raises(ProgrammingError, match="ping timeout must be greater than zero"):
         if isinstance(client, TcpAsyncClient):
@@ -397,9 +425,9 @@ def test_tcp_ping_rejects_nonpositive_timeout(timeout, tcp_compression_engine, m
         ("true", "ZSTD", 0, {}, None, False),
     ],
 )
-def test_tcp_response_method_setting(compress, current, readonly, settings, expected, warns, tcp_compression_engine, caplog):
+def test_tcp_response_method_setting(compress, current, readonly, settings, expected, warns, tcp_engine, caplog):
     name = "network_compression_method"
-    factory, engine_args, server_settings = tcp_compression_engine
+    factory, engine_args, server_settings = tcp_engine
     server_settings[name] = SettingDef(name, current, readonly)
     client = factory(dsn=f"tcp://localhost?compress={compress}", native_codec="python", settings=settings)
     assert client.get_client_setting(name) == expected

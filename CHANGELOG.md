@@ -14,6 +14,8 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 - Alembic autogenerate raises `UnsupportedTableChangeError` when a column's `CODEC`, `TTL`, `ALIAS`, or `MATERIALIZED` option differs from the server. This includes options the model omits, and models without a declared engine. Before, autogenerate reported no change. Declare the server value or pass `clickhousedb_compare_table_options=False` to skip the check. If the server cannot normalize an option, for example under `readonly = 1` or without the `CREATE TEMPORARY TABLE` grant, the error marks it as unverified and names the server error.
 - `make_include_name` and `make_include_object` accept `exclude_mv_pattern=None` to disable suffix filtering. The worked example uses it so regular tables whose names end in `_mv` are compared.
+- Importing `clickhouse-connect` no longer disables urllib3's `InsecureRequestWarning` for the whole process. Synchronous HTTPS clients with `verify=False` now show it by default. To hide it, use `warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)`.
+- `verify` and `secure` accept booleans, integers `0` and `1`, and the strings `1`, `on`, `true`, `y`, `yes`, `0`, `off`, `false`, `n`, and `no`, ignoring case and surrounding spaces. Before, `verify=None`, `verify=1`, and `verify="on"` turned certificate checks off, and `secure=1`, `secure="1"`, and `secure="yes"` did not enable TLS. These values now enable certificate checks or TLS. `secure=None` still defaults to false. `verify="proxy"` still enables verification and defaults to proxy TLS mode. Other `secure` values and other `verify` values on TLS connections raise `ProgrammingError` instead of being treated as false. A `secure` DSN query parameter now raises a `TypeError` that points to the `secure` keyword, instead of an unexpected keyword argument error.
 - Alembic autogenerate drops tables and dictionaries in dependency order, and the downgrade recreates them in reverse order. Before, a source table could drop before its dictionary and the migration stopped partway with code 630.
 - Alembic autogenerate defers table drops until after ordinary and materialized view creates and edits. Tables whose names a new view reuses are dropped after the other view edits and before the new view is created.
 - Alembic checks the database before a downgrade that replays a stored view definition referring to the database where the revision was generated.
@@ -55,6 +57,10 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 ### Compatibility
 
 - The `rust` extra now allows `clickhouse-connect-core` 0.3. The new `tcp` extra requires `clickhouse-connect-core>=0.3.0,<0.4`.
+
+### Deprecations
+
+- Python 3.10 support is deprecated and will be removed in a future release. Python 3.10 reached end of life in October 2026. Importing `clickhouse_connect` on Python 3.10 now emits a `FutureWarning`. Upgrade to Python 3.11 or later.
 
 ## 1.14.0, 2026-12-01
 
