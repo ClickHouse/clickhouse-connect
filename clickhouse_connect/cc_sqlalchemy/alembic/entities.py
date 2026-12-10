@@ -1024,12 +1024,24 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
     deferred_drops: list[ops.DropTableOp] = []
     for op in table_drops:
         (early_drops if (op.schema or database, op.table_name) in created_names else deferred_drops).append(op)
+    reused_names = {(op.schema or database, op.table_name) for op in early_drops}
+    after_drop = {key for key in created if (key[1] or database, key[2]) in reused_names}
+    for key in ordered:
+        if dependencies[key] & after_drop:
+            after_drop.add(key)
+    after_drop_names = {(schema or database, name) for _, schema, name in after_drop}
+    before_drop_creates: list[ops.MigrateOperation] = []
+    after_drop_creates: list[ops.MigrateOperation] = []
+    for create in view_creates:
+        create_name = (create.schema or database, create.name)  # type: ignore[attr-defined]
+        (after_drop_creates if create_name in after_drop_names else before_drop_creates).append(create)
     upgrade_ops.ops[:] = [
         *(view_drops[key] for key in _ordered(drop_dependencies)),
         *function_creates,
         *(op for op in tables if not isinstance(op, ops.DropTableOp)),
+        *before_drop_creates,
         *early_drops,
-        *view_creates,
+        *after_drop_creates,
         *deferred_drops,
         *function_drops,
     ]

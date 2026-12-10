@@ -36,6 +36,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic import (
     make_include_name,
     make_include_object,
 )
+from clickhouse_connect.cc_sqlalchemy.alembic.entities import _ReplayDatabaseCheck
 from clickhouse_connect.driver.binding import quote_identifier
 
 # ruff: noqa: F811
@@ -160,6 +161,9 @@ def test_cross_database_entity_replay(test_engine, ch_name, change):
                 initial = produce_migrations(context, _metadata(old))
                 _run_revision(origin, context, initial.upgrade_ops)
                 before = stored(origin)
+                if change == "merge":
+                    # ClickHouse 26.3 keeps currentDatabase() in stored table function arguments.
+                    needs_guard = "currentDatabase()" not in before
                 metadata = _metadata() if drops_view else _metadata(new)
                 if change == "view":
                     sa.Table("unrelated", metadata, Column("n", types.UInt8), engines.MergeTree(order_by="n"))
@@ -986,7 +990,7 @@ def test_defer_lookup_source_drop_until_after_materialized_view_edit(reflection_
 @pytest.mark.parametrize("reuse_kind", ["view", "materialized_view"])
 def test_defer_unrelated_table_drops_but_free_reused_names_first(reflection_connection, ch_name, reuse_kind):
     name, reused, first, second = (ch_name(f"cc_defer_{kind}") for kind in ("view", "reused", "first", "second"))
-    old = ClickHouseView(name, "SELECT toUInt8(number) AS n FROM numbers(13)")
+    old = ClickHouseView(name, f"SELECT n FROM {reused}")
     new = replace(old, select="SELECT toUInt8(number) AS n FROM numbers(79)")
     reused_view = (
         ClickHouseView(reused, "SELECT 13 AS n")
@@ -999,12 +1003,15 @@ def test_defer_unrelated_table_drops_but_free_reused_names_first(reflection_conn
 
     def check(connection):
         context = _context(connection, {name, reused, first, second, "n"})
+        connection.exec_driver_sql("SET check_referential_table_dependencies = 1")
         try:
             _run_revision(connection, context, produce_migrations(context, old_metadata).upgrade_ops)
             edit = produce_migrations(context, _metadata(new, reused_view))
-            collision_drop, *views, drop_first, drop_second = edit.upgrade_ops.ops
+            edit_view, collision_drop, create_reused, drop_first, drop_second, guard = edit.upgrade_ops.ops
+            assert isinstance(guard, _ReplayDatabaseCheck)
+            assert edit_view.name == name
             assert isinstance(collision_drop, DropTableOp) and collision_drop.table_name == reused
-            assert {view.name for view in views} == {name, reused}
+            assert create_reused.name == reused
             assert {drop_first.table_name, drop_second.table_name} == {first, second}
             _run_revision(connection, context, edit.upgrade_ops)
             assert connection.exec_driver_sql(f"SELECT count() FROM {name}").scalar_one() == 79
