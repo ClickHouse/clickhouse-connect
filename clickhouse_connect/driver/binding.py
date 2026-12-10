@@ -1378,7 +1378,9 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     if isinstance(value, list):
         return f"[{', '.join(str_query_value(x, server_tz) for x in value)}]"
     if isinstance(value, tuple):
-        return f"({', '.join(str_query_value(x, server_tz) for x in value)})"
+        # A one-element tuple needs a trailing comma. Without it, the server reads (x) as x.
+        trailing = "," if len(value) == 1 else ""
+        return f"({', '.join(str_query_value(x, server_tz) for x in value)}{trailing})"
     if isinstance(value, dict):
         if common.get_setting("dict_parameter_format") == "json":
             return format_str(any_to_json(value).decode())

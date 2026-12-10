@@ -12,6 +12,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Client-side query parameters now bind a one-element tuple such as `("user_1",)` as a tuple literal with a trailing comma. Previously the client wrote `('user_1')`, which the server reads as the bare value, so the result had the element type instead of `Tuple` and casts to `Tuple` failed. This also applies to one-element tuples inside lists, tuples and maps, and to SQLAlchemy literal rendering. Queries that relied on a one-element tuple collapsing to its element, such as `x IN tuple(%(v)s)`, now receive a tuple and need `x IN %(v)s` instead.
 - With `server_side_params=True`, SQLAlchemy can now reflect view definitions, and Alembic autogenerate can read MergeTree setting defaults. Previously, view reflection raised a compile error, and Alembic could report changes for settings already at their defaults.
 - With `clickhouse-connect-core` 0.3.0 or later, the Rust codec decodes values in Dynamic shared storage whose type contains Dynamic, such as `Array(Dynamic)`, `Map` and `Tuple` values, mixed-type JSON arrays, and JSON typed paths. Before, row and column results could contain encoded bytes.
 - With `clickhouse-connect-core` 0.3.0 or later, the Rust codec decodes JSON inside Dynamic columns into dictionaries in row and column results, including JSON held in shared storage. Before, it could return the encoded bytes.

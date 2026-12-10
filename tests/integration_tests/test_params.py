@@ -436,6 +436,19 @@ def test_dollar_delimited_substring_does_not_conflict(param_client: Client, call
     assert row == (79, 13)
 
 
+@pytest.mark.parametrize(
+    "value, type_name",
+    [
+        (("user_1",), "Tuple(String)"),
+        ([(13,), (79,)], "Array(Tuple(UInt8))"),
+        (((13, "user_1"),), "Tuple(Tuple(UInt8, String))"),
+    ],
+)
+def test_client_side_single_element_tuple(param_client: Client, call, value, type_name):
+    result = call(param_client.query, "SELECT %(v)s, toTypeName(%(v)s)", parameters={"v": value}).first_row
+    assert result == (value, type_name)
+
+
 def test_null_in_containers(param_client: Client, call):
     result = call(
         param_client.query,

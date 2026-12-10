@@ -65,7 +65,7 @@ def test_generic_array_named_tuples(dimensions):
         ("Array(UInt8)", [13], "[13]"),
         ("Map(String, UInt8)", {"user_1": 13}, "{'user_1':13}"),
         ("Nullable(Tuple(key UInt8))", None, "NULL"),
-        ("Map(String, Tuple(key UInt8))", {"user_1": {"key": 13}}, "{'user_1':(13)}"),
+        ("Map(String, Tuple(key UInt8))", {"user_1": {"key": 13}}, "{'user_1':(13,)}"),
     ],
 )
 def test_generic_array_named_tuple_keeps_container_shape(named, value_as_dict, sibling_type, sibling, literal):
