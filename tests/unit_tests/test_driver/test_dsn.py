@@ -1,4 +1,6 @@
-from clickhouse_connect.driver import _parse_connection_params
+import pytest
+
+from clickhouse_connect.driver import _parse_connection_params, create_async_client, create_client
 
 
 def parse(dsn, *, host=None, username=None, password="", port=None, database=None, interface=None, secure=False):
@@ -69,3 +71,16 @@ def test_legacy_zero_port_resolves_to_default():
     # 0 was the old default value for port and must keep resolving to the interface default.
     _, _, _, port, _, _ = parse(None, port=0)
     assert port == 8123
+
+
+@pytest.mark.parametrize("dsn", ["http://host?secure=1", "https://host?secure=true", "tcp://host?secure=true"])
+def test_secure_dsn_query_parameter_raises(dsn):
+    with pytest.raises(TypeError, match="secure DSN query parameter"):
+        create_client(dsn=dsn, secure=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dsn", ["http://host?secure=1", "tcp://host?secure=true"])
+async def test_async_secure_dsn_query_parameter_raises(dsn):
+    with pytest.raises(TypeError, match="secure DSN query parameter"):
+        await create_async_client(dsn=dsn)

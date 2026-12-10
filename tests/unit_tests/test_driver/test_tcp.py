@@ -46,17 +46,6 @@ def test_tcp_selection(monkeypatch, options, expected):
     assert create_client(**options).args[:5] == expected
 
 
-def test_tcp_rejects_secure_dsn_query_parameter(monkeypatch):
-    from clickhouse_connect.driver import _tcpclient
-
-    def unexpected_client(*_args, **_kwargs):
-        pytest.fail("Unexpected TCP client construction")
-
-    monkeypatch.setattr(_tcpclient, "TcpClient", unexpected_client)
-    with pytest.raises(TypeError, match="secure DSN query parameter"):
-        create_client(dsn="tcp://host?secure=true", secure=False)
-
-
 @pytest.mark.parametrize(
     "options,port",
     [

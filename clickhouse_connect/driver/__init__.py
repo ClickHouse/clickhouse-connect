@@ -105,7 +105,10 @@ def _parse_connection_params(
         port = port or parsed.port
         if not database and parsed.path:
             database = unquote(parsed.path[1:].split("/")[0]) or None
-        for k, v in parse_qs(parsed.query).items():
+        query = parse_qs(parsed.query)
+        if "secure" in query:
+            raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword instead.")
+        for k, v in query.items():
             kwargs[k] = v[0]
     use_tls = _parse_bool_option("secure", secure, default=False)
     if interface in ("tcp", "tcps") and generic_args and "secure" in generic_args:
@@ -268,8 +271,6 @@ def _tcp_client_args(
     kwargs: dict[str, Any],
     extra_http_options: frozenset[str] = _NO_OPTIONS,
 ) -> tuple[tuple[str, int, str, str, str | None, dict[str, Any]], dict[str, Any]]:
-    if "secure" in kwargs:
-        raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword or a tcps:// DSN.")
     tcp_settings = dict(settings or {})
     settings_options = set(kwargs) - explicit_options
     if generic_args:
