@@ -139,6 +139,7 @@ class _Exchange:
     response_started: bool = False
     data_seen: bool = False
     summary: dict[str, str] = field(default_factory=dict)
+    retire: bool = False
 
 
 def _unsupported(feature: str) -> NotSupportedError:

@@ -102,6 +102,80 @@ def _run_revision(connection, context, revision, *, offline=False):
     return out.getvalue()
 
 
+def test_table_drop_dependency_order(reflection_connection, test_db, ch_name):
+    tables = {ch_name(f"cc_drop_order_{index}") for index in range(4)}
+    view = ch_name("cc_drop_view")
+    names = tables | {view}
+
+    def check(connection):
+        context = _context(connection, names, **{DROP_UNDECLARED_VIEWS_OPT: True})
+        metadata = _metadata()
+        for name in tables:
+            connection.exec_driver_sql(f"CREATE TABLE {name} (id UInt64, label String) ENGINE = MergeTree ORDER BY id")
+        connection.exec_driver_sql(f"CREATE VIEW {view} AS SELECT toUInt64(13) AS id")
+        # Assign roles in Alembic's original order so the source comes before the lookup with any hash seed.
+        _, *original_tables = produce_migrations(context, metadata).upgrade_ops.ops
+        _, source, lookup, consumer = [op.table_name for op in original_tables]
+        connection.exec_driver_sql(f"DROP TABLE {lookup} SYNC")
+        connection.exec_driver_sql(f"DROP TABLE {consumer} SYNC")
+        try:
+            connection.exec_driver_sql(
+                f"CREATE DICTIONARY {lookup} (id UInt64, label String) PRIMARY KEY id "
+                f"SOURCE(CLICKHOUSE(DB '{test_db}' TABLE '{source}')) LAYOUT(HASHED()) LIFETIME(0)"
+            )
+            connection.exec_driver_sql(
+                f"CREATE TABLE {consumer} (id UInt64, label String DEFAULT dictGet('{test_db}.{lookup}', 'label', id)) "
+                "ENGINE = MergeTree ORDER BY id"
+            )
+            connection.exec_driver_sql(f"CREATE OR REPLACE VIEW {view} AS SELECT id FROM {lookup}")
+            revision = produce_migrations(context, metadata)
+            drop_view, *drop_tables = [op for op in revision.upgrade_ops.ops if not isinstance(op, _ReplayDatabaseCheck)]
+            assert isinstance(drop_view, DropClickHouseViewOp)
+            assert drop_view.name == view
+            order = [op.table_name for op in drop_tables]
+            assert order.index(consumer) < order.index(lookup) < order.index(source)
+
+            _run_revision(connection, context, revision.upgrade_ops)
+            assert names.isdisjoint(sa.inspect(connection).get_table_names())
+            _run_revision(connection, context, revision.downgrade_ops)
+            assert names <= set(sa.inspect(connection).get_table_names())
+        finally:
+            connection.exec_driver_sql(f"DROP VIEW IF EXISTS {view} SYNC")
+            connection.exec_driver_sql(f"DROP TABLE IF EXISTS {consumer} SYNC")
+            connection.exec_driver_sql(f"DROP DICTIONARY IF EXISTS {lookup} SYNC")
+
+    reflection_connection(check)
+
+
+@pytest.mark.http_only("Connection-level database override")
+def test_table_drop_checks_active_database(reflection_connection):
+    database = f"cc_drop_database_{uuid4().hex}"
+
+    def check(connection):
+        connection.exec_driver_sql(f"CREATE DATABASE {database}")
+        settings = connection.get_execution_options().get("settings", {})
+        try:
+            active = connection.execution_options(settings={**settings, "database": database})
+            names = {"relation_a", "relation_b"}
+            for name in names:
+                active.exec_driver_sql(f"CREATE TABLE {name} (id UInt64) ENGINE = MergeTree ORDER BY id")
+            context = _context(active, names)
+            metadata = MetaData()
+            source, lookup = [op.table_name for op in produce_migrations(context, metadata).upgrade_ops.ops]
+            active.exec_driver_sql(f"DROP TABLE {lookup} SYNC")
+            active.exec_driver_sql(
+                f"CREATE DICTIONARY {lookup} (id UInt64) PRIMARY KEY id "
+                f"SOURCE(CLICKHOUSE(DB '{database}' TABLE '{source}')) LAYOUT(FLAT()) LIFETIME(0)"
+            )
+            order = [op.table_name for op in produce_migrations(context, metadata).upgrade_ops.ops]
+            assert order.index(lookup) < order.index(source)
+        finally:
+            connection.execution_options(settings=settings)
+            connection.exec_driver_sql(f"DROP DATABASE {database} SYNC")
+
+    reflection_connection(check)
+
+
 @pytest.mark.parametrize(
     "change",
     ["view", "explicit_schema", "merge", "view_drop", "view_columns", "mv_query", "mv_target", "mv_refresh", "external_target"],

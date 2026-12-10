@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfoNotFoundError
 from clickhouse_connect import common
 from clickhouse_connect.common import version
 from clickhouse_connect.datatypes.base import ClickHouseType
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.dynamic import _validate_variant_order
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
 from clickhouse_connect.driver import options, tzutil
 from clickhouse_connect.driver._backend.models import ClientConfig, QueryRuntime
 from clickhouse_connect.driver._backend.operations import CommandOp, Operation, QueryOp, RawQueryOp
@@ -167,6 +168,7 @@ class Client(ABC):
     max_error_message: int = 0
     _tz_source: TzSource = "auto"
     _apply_server_tz = False
+    _legacy_variant_names = False
     tz_mode: TzMode = "naive_utc"
     show_clickhouse_errors: ShowClickHouseErrors = True
 
@@ -270,6 +272,7 @@ class Client(ABC):
     def _apply_init_result(self, result: InitializationResult) -> None:
         server_info = result.server_info
         self.server_version = server_info.version
+        self._legacy_variant_names = not self.min_version("26.5")
         self.server_tz = server_info.timezone
         self._dst_safe = result.timezone_dst_safe
         self._apply_server_tz = result.apply_server_timezone
@@ -366,6 +369,11 @@ class Client(ABC):
             return context.final_query + limit
         return context.final_query
 
+    def _validate_insert_variant_order(self, context: InsertContext) -> None:
+        if self._legacy_variant_names:
+            for column_type in context.column_types:
+                _validate_variant_order(column_type)
+
     def _columns_only_result(self, context: QueryContext, columns_meta: Sequence[dict[str, Any]]) -> QueryResult:
         """Build the empty result for a columns-only (LIMIT 0) metadata probe."""
         names: list[str] = []
@@ -379,7 +387,7 @@ class Client(ABC):
                 except Exception as e:
                     logger.debug("Failed to rename col '%s'. Skipping rename. Error: %s", name, e)
             names.append(name)
-            types.append(get_from_name(col["type"]))
+            types.append(_get_from_server_name(col["type"]))
         if context.use_numpy:
             return cast(QueryResult, NumpyResult(None, tuple(names), tuple(types)))
         return QueryResult([], None, tuple(names), tuple(types))  # type: ignore[arg-type]
@@ -1370,9 +1378,7 @@ class Client(ABC):
 
     @abstractmethod
     def close_connections(self) -> None:
-        """
-        Subclass implementation to disconnect all "re-used" client connections
-        """
+        """Close idle network connections. Active TCP connections close after the operation or stream finishes."""
 
     def _context_query(self, lcls: dict, **overrides):
         kwargs = lcls.copy()

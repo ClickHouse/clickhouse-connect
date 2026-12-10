@@ -1144,6 +1144,22 @@ def test_async_tcp_close_connections_retires_active_stream(tcp_client_factory, c
 
 
 @pytest.mark.local_only
+def test_sync_tcp_close_connections_retires_active_stream(tcp_factory):
+    tcp = tcp_factory()
+    tcp.command("CREATE TEMPORARY TABLE tcp_retire_data ENGINE = Memory AS SELECT 13 AS n")
+    sql = "SELECT number FROM numbers(79) SETTINGS max_block_size=13, max_threads=1"
+    with ThreadPoolExecutor() as threads, tcp.query_rows_stream(sql) as stream:
+        assert next(stream) == (0,)
+        assert not tcp.ping()
+        threads.submit(tcp.close_connections).result(timeout=10)
+        assert list(stream) == [(n,) for n in range(1, 79)]
+    assert tcp.ping()
+    with pytest.raises(DatabaseError) as error:
+        tcp.command("SELECT n FROM tcp_retire_data")
+    assert error.value.code == 60
+
+
+@pytest.mark.local_only
 @pytest.mark.parametrize("client_mode", ["async"], indirect=True)
 def test_async_tcp_slow_consumer_bounds_queued_bytes(tcp_client_factory, call):
     tcp = tcp_client_factory(native_codec="rust")

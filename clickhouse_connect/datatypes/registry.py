@@ -1,4 +1,6 @@
 import logging
+from contextvars import ContextVar
+from functools import cache
 from typing import Any
 
 from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs, type_map
@@ -7,6 +9,7 @@ from clickhouse_connect.driver.parser import parse_callable, parse_columns, pars
 
 logger = logging.getLogger(__name__)
 type_cache: dict[str, ClickHouseType] = {}
+_building_server_type_name: ContextVar[str | None] = ContextVar("_building_server_type_name", default=None)
 _WRAPPER_TYPE_ARGS = {
     "LowCardinality": _TypeArgs(1, 1, nested=(0,)),
     "Nullable": _TypeArgs(1, 1, nested=(0,)),
@@ -15,6 +18,12 @@ _WRAPPER_TYPE_ARGS = {
 
 def _canonicalize_variant_name(type_name: str, ch_type: ClickHouseType) -> str:
     """Use the parsed name when a descendant Variant needs canonical ordering."""
+    return ch_type.name if _contains_variant_name(type_name) else type_name
+
+
+def _contains_variant_name(type_name: str) -> bool:
+    if "Variant" not in type_name:
+        return False
     quote: str | None = None
     pos = 0
     while pos < len(type_name):
@@ -42,11 +51,11 @@ def _canonicalize_variant_name(type_name: str, ch_type: ClickHouseType) -> str:
             while next_pos < len(type_name) and type_name[next_pos].isspace():
                 next_pos += 1
             if type_name[pos:end] == "Variant" and next_pos < len(type_name) and type_name[next_pos] == "(":
-                return ch_type.name
+                return True
             pos = end
             continue
         pos += 1
-    return type_name
+    return False
 
 
 def parse_name(name: str) -> tuple[str, str, TypeDef]:
@@ -112,18 +121,55 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
 
 def get_from_name(name: str) -> ClickHouseType:
     """
-    Returns the ClickHouseType instance parsed from the ClickHouse type name.  Instances are cached
-    :param name: ClickHouse type name as returned by ClickHouse in WithNamesAndTypes FORMAT or the Native protocol
-    :return: The instance of the ClickHouse Type
+    Parse and cache a ClickHouse type name.
+    :param name: ClickHouse type name
     """
+    if "Variant" in name and _building_server_type_name.get() is not None:
+        return _build_server_type(name)
+    return _get_client_type(name)
+
+
+def _get_client_type(name: str) -> ClickHouseType:
     ch_type = type_cache.get(name, None)
     if not ch_type:
-        base, name, type_def = parse_name(name)
-        try:
-            ch_type = type_map[base].build(type_def)
-        except KeyError:
-            err_str = f"Unrecognized ClickHouse type base: {base} name: {name}"
-            logger.error(err_str)
-            raise InternalError(err_str) from None
+        if "Variant" in name and _building_server_type_name.get() is not None:
+            token = _building_server_type_name.set(None)
+            try:
+                ch_type = _build_type(name)
+            finally:
+                _building_server_type_name.reset(token)
+        else:
+            ch_type = _build_type(name)
         type_cache[name] = ch_type
     return ch_type
+
+
+def _build_type(name: str) -> ClickHouseType:
+    base, name, type_def = parse_name(name)
+    try:
+        return type_map[base].build(type_def)
+    except KeyError:
+        err_str = f"Unrecognized ClickHouse type base: {base} name: {name}"
+        logger.error(err_str)
+        raise InternalError(err_str) from None
+
+
+def _get_from_server_name(name: str) -> ClickHouseType:
+    # The core binding calls this helper to preserve the printed Variant order.
+    if "Variant" in name:
+        return _build_server_type(name)
+    return _get_client_type(name)
+
+
+@cache
+def _build_server_type(name: str) -> ClickHouseType:
+    if not _contains_variant_name(name):
+        return _get_client_type(name)
+    # Constructors use the same origin when they parse their children.
+    token = _building_server_type_name.set(name)
+    try:
+        ch_type = _build_type(name)
+        ch_type._server_type_name = name
+        return ch_type
+    finally:
+        _building_server_type_name.reset(token)

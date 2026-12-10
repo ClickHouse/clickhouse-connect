@@ -3,11 +3,14 @@
 Reconnects restore the last successful USE as the fallback database and lose
 SQL SET state and temporary tables. close() clears the fallback. A server
 error while restoring the fallback also clears it and is raised to the caller.
+close() interrupts the active operation. Later calls reconnect, and ping can return True.
+close_connections() closes an idle connection. An active connection closes after the operation or stream finishes.
 USE placeholders require per-call query parameters.
 A first-response query error with wire settings retires the connection.
 Client readonly is sent with each query. For other client settings applied by
 SET, SQL SET wins until reconnect or a client update to the same setting.
-SQL SET session_timezone is invisible to the driver at revision 54460.
+SQL SET statements and SETTINGS clauses that set session_timezone are invisible
+to the driver at revision 54460. Pass session_timezone in client or per-call settings.
 Client run_query_in_background is unsupported.
 A client quota_key setting is sent in the handshake and a change reconnects.
 A per-call quota_key setting is unsupported.
@@ -20,6 +23,8 @@ when returning to the user's default database.
 Command values use client-side TSV rendering. Dynamic and Time values can
 have different spelling. DateTime64 fractions always print six digits, so
 DateTime64(3) prints .120000. Rendering ignores output_format_* settings.
+QBit values print as Python lists and float digits can differ from HTTP.
+AggregateFunction values raise NotSupportedError. HTTP returns server text.
 Command rejects FORMAT and INTO OUTFILE clauses and drops totals and extremes rows.
 Raw, Arrow and file inserts, and external data are unsupported.
 """

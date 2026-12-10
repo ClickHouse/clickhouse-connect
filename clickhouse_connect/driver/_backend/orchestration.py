@@ -187,6 +187,8 @@ def insert_context_sequence(
             for row in _named_rows(describe_result, "DESCRIBE TABLE")
             if row["default_type"] not in ("ALIAS", "MATERIALIZED")
         ]
+    elif column_types is not None:
+        column_types = [get_from_name(ch_type._server_type_name) if ch_type._server_type_name else ch_type for ch_type in column_types]
     if column_names is None or isinstance(column_names, str) and column_names == "*":
         column_names = [cd.name for cd in column_defs]
         column_types = [cd.ch_type for cd in column_defs]

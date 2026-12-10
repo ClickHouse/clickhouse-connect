@@ -110,7 +110,11 @@ Measurements used persistent workers on an M4 Max with macOS 27.2.1, Python 3.12
 
 Fallback decisions are made before any bytes are read or sent, so there is never a mid-stream codec switch. For queries the choice happens before the response body is consumed. For inserts the Rust encoder is only selected when every column type is supported, otherwise the whole insert runs on the Python codec.
 
+If the Rust and Python codecs order the members of an explicit `Variant` type differently, `rust_strict` raises `NotSupportedError`, and `rust` falls back to Python or raises `NotSupportedError` when the declared types are unsafe for the Python codec.
+
 When `naive_datetime_insert="server"` is active, `rust` routes an insert containing any `DateTime` or `DateTime64` column to the Python codec so the declared column timezone or server timezone is applied. `rust_strict` rejects that combination. The default `naive_datetime_insert="local"` mode continues to use the Rust encoder.
+
+Inserts that take column types from the server, such as inserts without `column_types` or `column_type_names`, keep the server's `Variant` member order. When the installed core lacks the Variant wire order capability and the server order differs from the client's order, `rust` routes the insert to the Python codec and `rust_strict` raises `NotSupportedError`.
 
 Python row and column queries (`query`, `query_row_block_stream`, `query_column_block_stream`, and `query_rows_stream`) whose timezone-less `DateTime` or `DateTime64` columns render in a non-UTC ambient timezone, the server timezone or the local timezone, use the Rust codec when the installed core supports it. The values match the Python codec. The local timezone qualifies only when it resolves to an IANA name, meaning `TZ` is set or `tzlocal` is installed. Otherwise it is a fixed offset without an IANA name and routes to the Python codec. NumPy and Pandas queries (`query_np`, `query_df`, and their streaming variants) with a non-UTC ambient timezone, as well as queries that set `query_tz`, `column_tzs`, a non-default `tz_mode`, or receive a server timezone header, still route to the Python codec. `rust_strict` rejects those cases.
 
@@ -127,6 +131,8 @@ pip install --upgrade clickhouse-connect-core
 ```
 
 NumPy and pandas queries and their streams use the leaf-materializer capability from `clickhouse-connect-core` 0.3.0. With an older compatible core, `rust` routes these queries to Python and `rust_strict` raises `NotSupportedError` when the query runs. Plain queries and inserts continue to work.
+
+Rust inserts that keep the server's `Variant` member order use the Variant wire order capability, `VARIANT_WIRE_ORDER_API_VERSION`, from `clickhouse-connect-core` 0.3.0. With an older compatible core, `rust` routes these inserts to Python when the server and client orders differ, and `rust_strict` raises `NotSupportedError`.
 
 Fixes and performance improvements in the compiled codec ship as `clickhouse-connect-core` releases and can be picked up with a compatible core wheel upgrade. Changes to the driver's Rust integration require a `clickhouse-connect` upgrade.
 

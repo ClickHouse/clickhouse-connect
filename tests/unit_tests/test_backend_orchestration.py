@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from clickhouse_connect import common
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
 from clickhouse_connect.driver._backend.models import ClientConfig, ServerInfo
 from clickhouse_connect.driver._backend.operations import CommandOp, Operation, QueryOp, RawQueryOp
 from clickhouse_connect.driver._backend.orchestration import (
@@ -345,6 +345,19 @@ def test_insert_context_sequence_skips_describe_with_explicit_types():
     assert backend.operations == []
     assert context.table == "`db2`.`target_table`"
     assert [t.name for t in context.column_types] == ["UInt32"]
+
+
+def test_insert_context_sequence_treats_supplied_variant_as_explicit():
+    backend = FakeSyncExecutor([])
+    type_name = "Variant(Tuple(a UInt8), Tuple(values String))"
+    server_type = _get_from_server_name(type_name)
+    context = run_sync(
+        insert_context_sequence("target_table", column_names=["v"], column_types=[server_type]),
+        backend.execute,
+    )
+
+    assert backend.operations == []
+    assert context.column_types[0] is get_from_name(type_name)
 
 
 def test_insert_context_sequence_rejects_unknown_column():
