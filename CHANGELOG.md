@@ -12,6 +12,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Alembic autogenerate drops tables and dictionaries in dependency order, and the downgrade recreates them in reverse order. Before, a source table could drop before its dictionary and the migration stopped partway with code 630.
 - With `server_side_params=True`, SQLAlchemy can now reflect view definitions, and Alembic autogenerate can read MergeTree setting defaults. Previously, view reflection raised a compile error, and Alembic could report changes for settings already at their defaults.
 - Inserts could silently store a value under the wrong `Variant` member, and reads with the Python codec could return swapped members. Reads and inserts without explicit types now use the member order sent by the server. On ClickHouse before 26.5, inserts with explicit types raise `NotSupportedError` if `from` or `values` tuple field names change the member order. Over TCP, an insert block whose `Variant` member order differs from the server's insert schema raises `ProgrammingError`. Preserving server order with the Rust codec requires `clickhouse-connect-core` 0.3.0 or later. With an older core, `rust` routes these inserts to the Python codec and `rust_strict` raises `NotSupportedError`.
   For explicit `Variant` types whose member order differs between the Rust and Python codecs, `rust_strict` raises `NotSupportedError`. `rust` falls back to the Python codec, or raises `NotSupportedError` when the declared types are unsafe for it.
