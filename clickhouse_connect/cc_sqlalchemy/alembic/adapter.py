@@ -183,7 +183,9 @@ def _render_create_table(autogen_context: AutogenContext, op: ops.CreateTableOp)
         args_sql = ",\n".join(args)
 
     prefix = render._alembic_autogenerate_prefix(autogen_context)
-    rendered = f"{prefix}create_table({render._ident(op.table_name)!r},\n{args_sql}"
+    rendered = f"{prefix}create_table({render._ident(op.table_name)!r}"
+    if args_sql:
+        rendered += f",\n{args_sql}"
     if op.schema:
         rendered += f",\nschema={render._ident(op.schema)!r}"
 
