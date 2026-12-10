@@ -182,6 +182,7 @@ def run_migrations_online() -> None:
             include_schemas=True,
             include_name=ch_alembic.make_include_name(
                 include_schemas=frozenset({default_schema}),
+                exclude_mv_pattern=None,
                 default_schema=default_schema,
             ),
             compare_server_default=True,
@@ -206,6 +207,12 @@ For ClickHouse specifically, this version of `env.py`:
 - `make_include_name(...)` limits autogenerate to the active database
 - `clickhouse_writer(...)` ensures generated revisions include required ClickHouse imports
 - `version_table="alembic_version"` configures a compatible version table
+
+The default suffix filter hides tables whose names end in `_mv`. This example turns it off.
+
+Changes to a column's `CODEC`, `TTL`, `ALIAS`, or `MATERIALIZED` expression require
+an explicit migration. Autogenerate raises `UnsupportedTableChangeError`.
+Pass `clickhousedb_compare_table_options=False` to skip the table and column option checks.
 
 On ClickHouse Cloud, add `alter_sync=2` to the migration engine URL so schema
 changes finish across replicas before reflection. This matters if a connection is

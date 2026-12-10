@@ -5,7 +5,7 @@ import pytest
 from alembic.autogenerate.api import AutogenContext
 from alembic.operations import ops
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Column, MetaData, Table
+from sqlalchemy import Column, MetaData, Table, text
 from sqlalchemy.exc import OperationalError
 
 from clickhouse_connect.cc_sqlalchemy.alembic import TableOptionDrift, UnsupportedTableChangeError, include_object
@@ -31,6 +31,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
     build_engine,
 )
 from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
+from clickhouse_connect.driver.exceptions import DatabaseError as DriverDatabaseError
 
 
 @pytest.mark.parametrize(
@@ -250,8 +251,9 @@ def test_multiple_drifts_are_reported_together():
     assert [drift.option for drift in excinfo.value.drifts] == ["order_by", "partition_by", "primary_key", "ttl"]
 
 
-def test_unknown_reflected_engine_is_drift():
-    reflected = Table("events", MetaData(), Column("a", UInt32))
+@pytest.mark.parametrize("table_type", [None, "materialized_view"])
+def test_unknown_reflected_engine_is_drift(table_type):
+    reflected = Table("events", MetaData(), Column("a", UInt32), clickhousedb_table_type=table_type)
     with pytest.raises(UnsupportedTableChangeError) as excinfo:
         _compare(reflected, _declared(MergeTree(order_by="a")))
     assert excinfo.value.drifts == (TableOptionDrift("events", None, "engine", None, "MergeTree"),)
@@ -259,6 +261,7 @@ def test_unknown_reflected_engine_is_drift():
 
 def test_opt_out_skips_comparison():
     declared = _declared(MergeTree(order_by="ts"))
+    declared.c.a.dialect_kwargs["clickhousedb_codec"] = "ZSTD"
     assert _compare(_reflected(_SERVER_ENGINE), declared, **{COMPARE_TABLE_OPTIONS_OPT: False}).is_empty()
 
 
@@ -270,6 +273,107 @@ def test_added_or_dropped_tables_are_not_compared():
 def test_metadata_without_engine_is_not_compared():
     declared = Table("events", MetaData(), Column("a", UInt32))
     assert _compare(_reflected(_SERVER_ENGINE), declared).is_empty()
+
+
+@pytest.mark.parametrize(
+    ("engine", "table_drift"),
+    [(None, None), (MergeTree(order_by="ts"), "order_by"), (ReplacingMergeTree(order_by="a"), "engine")],
+)
+def test_column_and_engine_drifts_are_reported_together(engine, table_drift):
+    reflected = _reflected("MergeTree ORDER BY a")
+    reflected.c.a.dialect_kwargs["clickhousedb_codec"] = "ZSTD(1)"
+    declared = Table(
+        "events",
+        MetaData(),
+        Column("a", UInt32, key="model_a"),
+        Column("ts", DateTime, clickhousedb_ttl=text("ts + toIntervalDay(2)")),
+        *([engine] if engine is not None else []),
+    )
+    with pytest.raises(UnsupportedTableChangeError, match="declares table or column options") as excinfo:
+        _compare(reflected, declared)
+    drifts = {drift.option: drift for drift in excinfo.value.drifts}
+    expected_table_options = {table_drift, "primary_key"} if table_drift == "order_by" else {table_drift} - {None}
+    assert set(drifts) == expected_table_options | {"column `a` codec", "column `ts` ttl"}
+    assert drifts["column `a` codec"] == TableOptionDrift("events", None, "column `a` codec", "ZSTD(1)", None)
+    assert drifts["column `ts` ttl"] == TableOptionDrift("events", None, "column `ts` ttl", None, "ts + toIntervalDay(2)")
+
+
+def test_column_options_skip_unmatched_columns_and_defaults():
+    reflected = Table("events", MetaData(), Column("a", UInt32, server_default=text("13")))
+    declared = Table("events", MetaData(), Column("a", UInt32, server_default=text("79")), Column("new", UInt32, clickhousedb_codec="ZSTD"))
+    assert _compare(reflected, declared).is_empty()
+    assert _compare(declared, reflected).is_empty()
+
+
+def test_column_options_skip_reflected_materialized_view():
+    reflected = Table(
+        "events",
+        MetaData(),
+        Column("a", UInt32, clickhousedb_codec="ZSTD(1)"),
+        clickhousedb_table_type="materialized_view",
+    )
+    declared = Table("events", MetaData(), Column("a", UInt32))
+    assert _compare(reflected, declared).is_empty()
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"include_name": lambda name, kind, _: kind != "column" or name != "a"},
+        {"include_object": lambda obj, name, kind, reflected, other: kind != "column" or name != "a"},
+    ],
+    ids=["name", "object"],
+)
+def test_column_options_respect_filters(filters):
+    reflected = _reflected("MergeTree ORDER BY a")
+    declared = _declared(MergeTree(order_by="a"))
+    declared.c.a.dialect_kwargs["clickhousedb_codec"] = "ZSTD"
+    assert _compare(reflected, declared, **filters).is_empty()
+
+
+def test_column_materialized_takes_precedence_over_alias():
+    reflected = _reflected("MergeTree ORDER BY a")
+    declared = _declared(MergeTree(order_by="a"))
+    for table in (reflected, declared):
+        table.c.ts.dialect_kwargs["clickhousedb_materialized"] = text("toDateTime(a)")
+    declared.c.ts.dialect_kwargs["clickhousedb_alias"] = text("now()")
+    assert _compare(reflected, declared).is_empty()
+
+
+def test_equivalent_column_text_skips_server_normalization():
+    reflected = _reflected("MergeTree ORDER BY a")
+    reflected.c.a.dialect_kwargs["clickhousedb_codec"] = "Delta(4), ZSTD(1)"
+    reflected.c.ts.dialect_kwargs["clickhousedb_ttl"] = text("ts + toIntervalDay(1)")
+    declared = _declared(MergeTree(order_by="a"))
+    declared.c.a.dialect_kwargs["clickhousedb_codec"] = ("Delta(4)", " ZSTD(1)")
+    declared.c.ts.dialect_kwargs["clickhousedb_ttl"] = text("( `ts`+toIntervalDay(1) )")
+    connection = _StubConnection()
+    assert _compare_with(connection, reflected, declared).is_empty()
+    assert not connection.statements
+
+
+def test_column_normalization_failure_reports_unverified_drift(caplog):
+    reflected = _reflected("MergeTree ORDER BY a")
+    reflected.c.a.dialect_kwargs["clickhousedb_codec"] = "ZSTD(1)"
+    declared = _declared(MergeTree(order_by="a"))
+    declared.c.a.dialect_kwargs["clickhousedb_codec"] = "ZSTD"
+    declared.c.ts.dialect_kwargs["clickhousedb_ttl"] = text("ts + toIntervalDay(1)")
+    error = DriverDatabaseError("Cannot execute query in readonly mode", code=164, name="READONLY")
+    with pytest.raises(UnsupportedTableChangeError) as excinfo:
+        _compare_with(_StubConnection(fail=error), reflected, declared)
+    assert excinfo.value.drifts == (
+        TableOptionDrift("events", None, "column `a` codec", "ZSTD(1)", "ZSTD", "READONLY, code 164"),
+        TableOptionDrift("events", None, "column `ts` ttl", None, "ts + toIntervalDay(1)"),
+    )
+    message = str(excinfo.value)
+    assert "differ from the server or could not be verified" in message
+    assert "column `ts` ttl: server None, model 'ts + toIntervalDay(1)'\n" in message
+    assert "column `a` codec: server 'ZSTD(1)', model 'ZSTD' (unverified)" in message
+    assert "could not normalize the unverified options (READONLY, code 164)" in message
+    assert "readonly=2 and the CREATE TEMPORARY TABLE grant" in message
+    assert "exactly as the server stores it" in message
+    assert "clickhousedb_compare_table_options=False" in message
+    assert "could not normalize" in caplog.text
 
 
 def test_settings_change_emits_reversible_modify_op():
@@ -350,7 +454,7 @@ class _StubConnection:
         self,
         formatted: dict[str, str] | None = None,
         defaults: dict[str, str] | None = None,
-        fail: bool = False,
+        fail: bool | Exception = False,
         types: dict[str, str] | None = None,
     ):
         self.formatted = formatted or {}
@@ -362,7 +466,7 @@ class _StubConnection:
     def execute(self, statement, parameters):
         self.statements.append(str(statement))
         if self.fail:
-            raise OperationalError("SELECT", parameters, Exception("server gone"))
+            raise OperationalError("SELECT", parameters, self.fail if isinstance(self.fail, Exception) else Exception("server gone"))
         if "merge_tree_settings" in str(statement):
             rows = [
                 SimpleNamespace(
