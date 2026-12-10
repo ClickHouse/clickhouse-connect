@@ -182,7 +182,7 @@ def test_datetime64_adaptation_leaves_ddl_parameters_unchanged(parameters):
         (sa.ARRAY(Tuple(DateTime64(6), DateTime()), dimensions=1), [(STAMP, STAMP)], f"[({LITERAL}, {SECONDS})]"),
         (sa.ARRAY(Tuple(DateTime64(6), DateTime())), [(STAMP, STAMP)], f"[({LITERAL}, {SECONDS})]"),
         (sa.ARRAY(Tuple(DateTime64(6), DateTime())), [[(STAMP, STAMP)]], f"[[({LITERAL}, {SECONDS})]]"),
-        (sa.ARRAY(Tuple(DateTime64(6), DateTime())), [(STAMP,)], f"[({SECONDS})]"),
+        (sa.ARRAY(Tuple(DateTime64(6), DateTime())), [(STAMP,)], f"[({SECONDS},)]"),
         (sa.ARRAY(Tuple(DateTime64(6), DateTime())), [[STAMP, STAMP]], f"[[{SECONDS}, {SECONDS}]]"),
         (sa.ARRAY(Tuple(DateTime64(6), DateTime())), [None, (STAMP, STAMP)], f"[NULL, ({LITERAL}, {SECONDS})]"),
         (
@@ -198,7 +198,7 @@ def test_datetime64_adaptation_leaves_ddl_parameters_unchanged(parameters):
         (sa.ARRAY(Tuple(Array(UInt32), DateTime64(6))), [([13], STAMP)], f"[([13], {LITERAL})]"),
         (sa.ARRAY(Tuple(Tuple(UInt32, UInt32), DateTime64(6))), [((13, 79), STAMP)], f"[((13, 79), {LITERAL})]"),
         (sa.ARRAY(Tuple(Tuple(DateTime(), UInt32), DateTime64(6))), [((STAMP, 13), STAMP)], f"[(({SECONDS}, 13), {LITERAL})]"),
-        (sa.ARRAY(DateTime64(6)), ((STAMP, STAMP),), f"(({LITERAL}, {LITERAL}))"),
+        (sa.ARRAY(DateTime64(6)), ((STAMP, STAMP),), f"(({LITERAL}, {LITERAL}),)"),
         (WrappedDateTime64Array(), [[STAMP]], f"[[{LITERAL}]]"),
         (sa.ARRAY(sa.DateTime().with_variant(DateTime64(6), "clickhousedb")), [STAMP], f"[{LITERAL}]"),
         (sa.ARRAY(DateTime64(6)), [], "[]"),

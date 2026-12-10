@@ -161,6 +161,23 @@ def test_format_query_value_bytes(value, expected):
     assert format_query_value(value) == expected
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (("user_1",), "('user_1',)"),
+        ((13,), "(13,)"),
+        ((None,), "(NULL,)"),
+        (((13, 79),), "((13, 79),)"),
+        ([("user_1",), ("user_2",)], "[('user_1',), ('user_2',)]"),
+        (((13,), 79), "((13,), 79)"),
+        ((), "()"),
+        ((13, 79), "(13, 79)"),
+    ],
+)
+def test_format_query_value_tuple(value, expected):
+    assert format_query_value(value) == expected
+
+
 def test_finalize_bytes():
     query = finalize_query("INSERT INTO t (id) VALUES (%(id)s)", {"id": b"j!lUA\xf8\x93q;ky\x00"})
     assert query == r"INSERT INTO t (id) VALUES ('\x6a\x21\x6c\x55\x41\xf8\x93\x71\x3b\x6b\x79\x00')"
