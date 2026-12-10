@@ -300,6 +300,57 @@ def test_variant_tuple_insert_order(
 
 
 @pytest.mark.local_only
+@pytest.mark.parametrize(
+    "native_codec, aliases",
+    [("rust", False), ("rust_strict", False), ("rust", True)],
+)
+def test_variant_json_skip_insert_order(client_factory, call, table_context, native_codec, aliases):
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
+        pytest.skip("Requires Rust Variant wire order support")
+    client = client_factory(native_codec=native_codec)
+    type_available(client, "json")
+    table = "variant_json_skip_insert_order"
+    first, second = "JSON(SKIP a)", "JSON(SKIP skip)"
+    members = [first, second]
+    if aliases:
+        members.extend(("Tuple(a Bool, b Int8)", "Tuple(a Boolean)"))
+    declaration = f"Variant({', '.join(members)})"
+    with table_context(table, ["id UInt8", f"v {declaration}"], settings={"allow_suspicious_variant_types": 1}):
+        observer = client_factory(interface="http", native_codec="python")
+        data = [[1, typed_variant({"x": 13}, first)], [2, typed_variant({"y": 79}, second)]]
+        options = {"column_names": ["id", "v"], "column_type_names": ["UInt8", declaration]}
+        if native_codec == "rust_strict" or aliases:
+            with pytest.raises(NotSupportedError, match="Variant member order"):
+                call(client.insert, table, data, **options)
+            assert call(observer.query, f"SELECT count() FROM {table}").first_row == (0,)
+            return
+        call(client.insert, table, data, **options)
+        result = call(observer.query, f"SELECT toString(variantType(v)) FROM {table} ORDER BY id")
+        assert result.result_rows == [(first,), (second,)]
+
+
+@pytest.mark.local_only
+def test_variant_json_skip_guard_keeps_consistent_aliases(client_factory, call, table_context):
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
+        pytest.skip("Requires Rust Variant wire order support")
+    client = client_factory(native_codec="rust_strict")
+    table = "variant_guard_consistent_aliases"
+    declaration = "Variant(Bool, Boolean, String)"
+    with table_context(table, ["id UInt8", f"v {declaration}"]):
+        call(
+            client.insert,
+            table,
+            [[1, typed_variant(True, "Bool")], [2, "user_1"]],
+            column_names=["id", "v"],
+            column_type_names=["UInt8", declaration],
+        )
+        result = call(client.query, f"SELECT v, toString(variantType(v)) FROM {table} ORDER BY id")
+        assert result.result_rows == [(True, "Bool"), ("user_1", "String")]
+
+
+@pytest.mark.local_only
 def test_variant_tuple_json_path_insert_on_legacy_http(param_client, call, table_context, test_config):
     if test_config.interface != "http" or param_client.min_version("26.5"):
         pytest.skip("Checks inserts with explicit JSON typed paths over HTTP before ClickHouse 26.5")

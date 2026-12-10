@@ -245,13 +245,27 @@ pub(crate) fn encode_native_block(
         )));
     }
 
+    let origins = type_names_from_server.as_deref();
+    let from_server = |index| origins.is_some_and(|flags| flags[index]);
+    let mut declared_variants = Vec::new();
+    // Check declared orders before any unsupported column can trigger fallback.
+    for (index, (name, type_name)) in column_names.iter().zip(&column_type_names).enumerate() {
+        if type_name.contains("Variant") && !from_server(index) {
+            let parsed = parse_ch_type(type_name);
+            if let Some(ch_type) = &parsed {
+                validate_declared_variant_order(py, name, ch_type, &column_type_names, origins)?;
+            }
+            declared_variants.push((index, parsed));
+        }
+    }
+    let mut declared_variants = declared_variants.into_iter().peekable();
+
     let mut fields = Vec::with_capacity(column_names.len());
     let mut columns = Vec::with_capacity(column_names.len());
     for (index, (name, type_name)) in column_names.iter().zip(&column_type_names).enumerate() {
-        let parsed = if type_names_from_server
-            .as_ref()
-            .is_some_and(|origins| origins[index])
-        {
+        let parsed = if let Some((_, parsed)) = declared_variants.next_if(|(i, _)| *i == index) {
+            parsed
+        } else if from_server(index) {
             parse_wire_type(type_name)
         } else {
             parse_ch_type(type_name)

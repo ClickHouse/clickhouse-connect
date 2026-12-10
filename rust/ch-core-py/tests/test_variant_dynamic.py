@@ -88,6 +88,44 @@ class TestVariant:
         with pytest.raises(ValueError, match="type_names_from_server has 0 entries but column_type_names has 1"):
             _ch_core.encode_native_block(["v"], ["UInt8"], [[13]], 1, type_names_from_server=[])
 
+    @pytest.mark.parametrize(
+        "container, member",
+        [
+            ("{}", "JSON(SKIP {})"),
+            ("Array(Tuple({}))", "JSON(SKIP {})"),
+            ("Map(String, {})", "JSON(SKIP {})"),
+            ("Nested(v {})", "JSON(SKIP {})"),
+            ("Nullable(Tuple({}))", "JSON(SKIP {})"),
+            ("SimpleAggregateFunction(anyLast, Tuple({}))", "JSON(SKIP {})"),
+            ("JSON(p {})", "JSON(SKIP {})"),
+            ("{}", "Tuple(x JSON(SKIP {}))"),
+            ("{}", "Map(String, JSON(SKIP {}))"),
+        ],
+    )
+    def test_encode_declared_variant_order_mismatch(self, container, member):
+        first, second = member.format("a"), member.format("skip")
+        type_name = container.format(f"Variant({first}, {second})")
+        with pytest.raises(NotImplementedError, match="Variant member order"):
+            _ch_core.encode_native_block(["v"], [type_name], [[]], 0)
+        assert _ch_core.encode_native_block(["v"], [type_name], [[]], 0, type_names_from_server=[True])
+
+    def test_encode_consistent_variant_aliases(self):
+        encoded = _ch_core.encode_native_block(["v"], ["Variant(Bool, Boolean, String)"], [[True, "user_1"]], 2)
+        batch = _ch_core.ColBatch.decode_native(encoded)
+        assert batch.column_type_names == ["Variant(Bool, String)"]
+        assert list(batch.column_data(0)) == [True, "user_1"]
+
+    def test_encode_variant_order_mismatch_checks_other_declarations_before_fallback(self):
+        from clickhouse_connect.driver.exceptions import NotSupportedError
+
+        with pytest.raises(NotSupportedError, match="Variant member order"):
+            _ch_core.encode_native_block(
+                ["unsupported", "json", "aliases"],
+                ["Object('json')", "Variant(JSON(SKIP a), JSON(SKIP skip))", "Variant(Bool, Boolean, String)"],
+                [[], [], []],
+                0,
+            )
+
     def test_older_driver_rejects_variant_dispatch_in_a_different_order(self, monkeypatch):
         from clickhouse_connect.datatypes import registry
         from clickhouse_connect.datatypes.dynamic import typed_variant

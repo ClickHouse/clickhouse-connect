@@ -350,11 +350,12 @@ One shared mapping from core errors:
 | Native codec error | Python exception |
 |---|---|
 | unsupported type or serialization | `NotImplementedError`, named column where known |
+| declared Variant member order mismatch with unsafe Python fallback | `clickhouse_connect.driver.exceptions.NotSupportedError` |
 | invalid block layout or schema mismatch | `ValueError`, named column where known |
 | unexpected EOF | `EOFError`, truncation is distinct and retryable |
 | other IO | `RuntimeError` |
 
-The driver layer translates these into `DataError` for its public surface.
+The driver translates encoding and decoding errors into `DataError` where applicable. It passes through the driver's `NotSupportedError`.
 
 ## Native TCP
 

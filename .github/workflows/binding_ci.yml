@@ -207,12 +207,12 @@ jobs:
       - name: Run Variant order integration tests over HTTP
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
-        run: pytest tests/integration_tests/test_dynamic.py -k variant_tuple
+        run: pytest tests/integration_tests/test_dynamic.py -k 'variant_tuple or variant_json_skip'
       - name: Run Variant order integration tests over TCP
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
           CLICKHOUSE_CONNECT_TEST_INTERFACE: tcp
-        run: pytest tests/integration_tests/test_dynamic.py -k variant_tuple
+        run: pytest tests/integration_tests/test_dynamic.py -k 'variant_tuple or variant_json_skip'
       - name: Run Rust insert integration tests
         env:
           CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'

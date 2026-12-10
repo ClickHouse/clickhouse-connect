@@ -1,4 +1,111 @@
+use pyo3::types::PyType;
+
 use super::*;
+
+pub(super) fn validate_declared_variant_order(
+    py: Python<'_>,
+    name: &str,
+    ch_type: &ChType,
+    declaration_names: &[String],
+    origins: Option<&[bool]>,
+) -> PyResult<()> {
+    if declared_variant_order_matches(py, ch_type).map_err(|err| {
+        PyNotImplementedError::new_err(format!(
+            "Variant type {ch_type} is not supported by the native encoder: {err}"
+        ))
+    })? {
+        return Ok(());
+    }
+
+    // Python fallback encodes the whole block using the original declarations.
+    let can_fallback = || -> PyResult<bool> {
+        let get_type = py
+            .import("clickhouse_connect.datatypes.registry")?
+            .getattr("get_from_name")?;
+        for (index, declaration) in declaration_names.iter().enumerate() {
+            if origins.is_some_and(|flags| flags[index]) || !declaration.contains("Variant") {
+                continue;
+            }
+            let Some(normalized) = parse_ch_type(declaration) else {
+                return Ok(false);
+            };
+            let declared = get_type.call1((declaration,))?.getattr("insert_name")?;
+            let normalized = get_type
+                .call1((normalized.to_string(),))?
+                .getattr("insert_name")?;
+            if !declared.eq(normalized)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let message = format!(
+        "Rust codec Variant member order differs from the Python codec order for column {name:?}"
+    );
+    if can_fallback()? {
+        return Err(PyNotImplementedError::new_err(message));
+    }
+    let error_type = py
+        .import("clickhouse_connect.driver.exceptions")?
+        .getattr("NotSupportedError")?
+        .cast_into::<PyType>()?;
+    Err(PyErr::from_type(
+        error_type,
+        (format!(
+            "{message}; omit column_types and column_type_names"
+        ),),
+    ))
+}
+
+fn declared_variant_order_matches(py: Python<'_>, ch_type: &ChType) -> PyResult<bool> {
+    match ch_type {
+        ChType::Variant(alternatives) => {
+            let registry = py.import("clickhouse_connect.datatypes.registry")?;
+            if registry.getattr_opt("_get_from_server_name")?.is_none() {
+                return Ok(true);
+            }
+            let get_type = registry.getattr("get_from_name")?;
+            let py_variant = get_type.call1((ch_type.to_string(),))?;
+            if !VariantBuilder::dispatch_matches(&py_variant, &get_type, alternatives)? {
+                return Ok(false);
+            }
+            declared_variant_children_match(py, alternatives)
+        }
+        ChType::Nullable(inner)
+        | ChType::LowCardinality(inner)
+        | ChType::Array(inner)
+        | ChType::SimpleAggregateFunction { inner, .. } => {
+            declared_variant_order_matches(py, inner)
+        }
+        ChType::Map(key, value) => {
+            declared_variant_children_match(py, [key.as_ref(), value.as_ref()])
+        }
+        ChType::Tuple(members) => {
+            declared_variant_children_match(py, members.iter().map(|(_, ty)| ty))
+        }
+        ChType::Nested(members)
+        | ChType::Json {
+            typed_paths: members,
+            ..
+        } => declared_variant_children_match(py, members.iter().map(|(_, ty)| ty)),
+        ChType::AggregateFunction { arguments, .. } => {
+            declared_variant_children_match(py, arguments)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn declared_variant_children_match<'a>(
+    py: Python<'_>,
+    members: impl IntoIterator<Item = &'a ChType>,
+) -> PyResult<bool> {
+    for member in members {
+        if !declared_variant_order_matches(py, member)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Build a Variant column in one row scan: one discriminator byte per logical
 /// row and one strong-reference run per dense alternative. Each alternative is
@@ -188,7 +295,7 @@ impl<'a, 'py> VariantBuilder<'a, 'py> {
         } else {
             let get_type = registry.getattr("get_from_name")?;
             let py_variant = get_type.call1((type_name,))?;
-            if !Self::legacy_dispatch_matches(&py_variant, &get_type, alternatives)? {
+            if !Self::dispatch_matches(&py_variant, &get_type, alternatives)? {
                 return Ok(None);
             }
             py_variant
@@ -224,7 +331,7 @@ impl<'a, 'py> VariantBuilder<'a, 'py> {
         }))
     }
 
-    fn legacy_dispatch_matches(
+    fn dispatch_matches(
         py_variant: &Bound<'py, PyAny>,
         get_type: &Bound<'py, PyAny>,
         alternatives: &[ChType],
