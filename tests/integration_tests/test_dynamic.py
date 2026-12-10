@@ -9,9 +9,9 @@ import pytest
 
 from clickhouse_connect.datatypes.dynamic import TypedVariant, typed_variant
 from clickhouse_connect.datatypes.format import set_write_format
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
 from clickhouse_connect.driver import Client
-from clickhouse_connect.driver.exceptions import DataError
+from clickhouse_connect.driver.exceptions import DataError, NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
 from tests.integration_tests.conftest import TestConfig, nullable_tuple_settings, type_available
 
@@ -224,6 +224,182 @@ def test_variant_non_canonical_type_names(param_client: Client, call, table_cont
         assert result[2][2] == "Array(UInt32)"
         assert result[3][1] is None
         assert result[3][2] == "None"
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("native_codec", ["python", "rust_strict"])
+@pytest.mark.parametrize("explicit_types", [False, True], ids=["inferred", "explicit"])
+@pytest.mark.parametrize(
+    "member_types, legacy_member_types, insert_method, first_value, expected_rows",
+    [
+        pytest.param(("Tuple(A UInt8)", "Tuple(UInt8)"), None, "insert", 13, [({"A": 13},), ((79,),)], id="named-unnamed"),
+        pytest.param(
+            ("Tuple(`values` String)", "Tuple(a UInt8)"),
+            ("Tuple(values String)", "Tuple(a UInt8)"),
+            "insert_df",
+            "user_1",
+            [({"values": "user_1"},), ({"a": 79},)],
+            id="values",
+        ),
+        pytest.param(
+            ("Tuple(`from` UInt8)", "Tuple(b UInt8)"),
+            ("Tuple(from UInt8)", "Tuple(b UInt8)"),
+            "insert",
+            13,
+            [({"from": 13},), ({"b": 79},)],
+            id="from",
+        ),
+    ],
+)
+def test_variant_tuple_insert_order(
+    client_factory,
+    call,
+    table_context,
+    native_codec,
+    explicit_types,
+    member_types,
+    legacy_member_types,
+    insert_method,
+    first_value,
+    expected_rows,
+):
+    if native_codec == "rust_strict":
+        core = pytest.importorskip("_ch_core")
+        if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
+            pytest.skip("Requires Rust Variant wire order support")
+    client = client_factory(native_codec=native_codec)
+    legacy_order = legacy_member_types is not None and not client.min_version("26.5")
+    table = "variant_tuple_insert_order"
+    first, second = member_types
+    declaration = f"Variant({second}, {first})"
+    with table_context(table, ["id UInt8", f"v {declaration}"], settings={"allow_suspicious_variant_types": 1}):
+        rows = [[1, typed_variant((first_value,), first)], [2, typed_variant((79,), second)]]
+        options = {"column_names": ["id", "v"], "column_type_names": ["UInt8", declaration]} if explicit_types else {}
+        observer = client_factory(interface="http", native_codec="python")
+        if insert_method == "insert_df":
+            pd = pytest.importorskip("pandas")
+            write = client.insert_df
+            data = pd.DataFrame(rows, columns=["id", "v"])
+        else:
+            write = client.insert
+            data = rows
+        if legacy_order and explicit_types:
+            with pytest.raises(NotSupportedError, match="Variant member order differs"):
+                call(write, table, data, **options)
+            assert call(observer.query, f"SELECT count() FROM {table}").first_row == (0,)
+            return
+        call(write, table, data, **options)
+        server_types = legacy_member_types if legacy_order else member_types
+        result = call(observer.query, f"SELECT toString(variantType(v)) FROM {table} ORDER BY id")
+        assert result.result_rows == [(name,) for name in server_types]
+        result = call(client.query, f"SELECT v FROM {table} ORDER BY id")
+        assert result.result_rows == expected_rows
+        assert [member.name for member in result.column_types[0].element_types] == [
+            get_from_name(name).name for name in sorted(server_types)
+        ]
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize(
+    "native_codec, aliases",
+    [("rust", False), ("rust_strict", False), ("rust", True)],
+)
+def test_variant_json_skip_insert_order(client_factory, call, table_context, native_codec, aliases):
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
+        pytest.skip("Requires Rust Variant wire order support")
+    client = client_factory(native_codec=native_codec)
+    type_available(client, "json")
+    table = "variant_json_skip_insert_order"
+    first, second = "JSON(SKIP a)", "JSON(SKIP skip)"
+    members = [first, second]
+    if aliases:
+        members.extend(("Tuple(a Bool, b Int8)", "Tuple(a Boolean)"))
+    declaration = f"Variant({', '.join(members)})"
+    with table_context(table, ["id UInt8", f"v {declaration}"], settings={"allow_suspicious_variant_types": 1}):
+        observer = client_factory(interface="http", native_codec="python")
+        data = [[1, typed_variant({"x": 13}, first)], [2, typed_variant({"y": 79}, second)]]
+        options = {"column_names": ["id", "v"], "column_type_names": ["UInt8", declaration]}
+        if native_codec == "rust_strict" or aliases:
+            with pytest.raises(NotSupportedError, match="Variant member order"):
+                call(client.insert, table, data, **options)
+            assert call(observer.query, f"SELECT count() FROM {table}").first_row == (0,)
+            return
+        call(client.insert, table, data, **options)
+        result = call(observer.query, f"SELECT toString(variantType(v)) FROM {table} ORDER BY id")
+        assert result.result_rows == [(first,), (second,)]
+
+
+@pytest.mark.local_only
+def test_variant_json_skip_guard_keeps_consistent_aliases(client_factory, call, table_context):
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
+        pytest.skip("Requires Rust Variant wire order support")
+    client = client_factory(native_codec="rust_strict")
+    table = "variant_guard_consistent_aliases"
+    declaration = "Variant(Bool, Boolean, String)"
+    with table_context(table, ["id UInt8", f"v {declaration}"]):
+        call(
+            client.insert,
+            table,
+            [[1, typed_variant(True, "Bool")], [2, "user_1"]],
+            column_names=["id", "v"],
+            column_type_names=["UInt8", declaration],
+        )
+        result = call(client.query, f"SELECT v, toString(variantType(v)) FROM {table} ORDER BY id")
+        assert result.result_rows == [(True, "Bool"), ("user_1", "String")]
+
+
+@pytest.mark.local_only
+def test_variant_tuple_json_path_insert_on_legacy_http(param_client, call, table_context, test_config):
+    if test_config.interface != "http" or param_client.min_version("26.5"):
+        pytest.skip("Checks inserts with explicit JSON typed paths over HTTP before ClickHouse 26.5")
+    table = "variant_tuple_json_path"
+    type_name = "JSON(p Variant(Tuple(a UInt8), Tuple(`values` UInt8)))"
+    with table_context(table, ["id UInt8", f"j {type_name}"], settings={"allow_suspicious_variant_types": 1}):
+        call(
+            param_client.insert,
+            table,
+            [[1, {"p": {"a": 13}}], [2, {"p": {"values": 79}}]],
+            column_names=["id", "j"],
+            column_type_names=["UInt8", type_name],
+        )
+        result = call(param_client.query, f"SELECT toString(variantType(j.p)) FROM {table} ORDER BY id")
+        assert result.result_rows == [("Tuple(a UInt8)",), ("Tuple(values UInt8)",)]
+
+
+@pytest.mark.local_only
+def test_variant_tuple_tcp_rejects_mismatched_wire_order(client_factory, call, table_context, test_config):
+    if test_config.interface != "tcp":
+        pytest.skip("Checks the TCP insert schema")
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
+        pytest.skip("Requires Rust Variant wire order support")
+    table = "variant_tuple_tcp_mismatched_order"
+    type_name = "Variant(Tuple(UInt8), Tuple(A UInt8))"
+    with table_context(table, [f"v {type_name}"], order_by="()", settings={"allow_suspicious_variant_types": 1}):
+        client = client_factory(native_codec="python")
+        wrong_order = _get_from_server_name(type_name)
+        context = InsertContext(table, ["v"], [wrong_order], [[typed_variant((13,), "Tuple(UInt8)")]])
+        with pytest.raises(ProgrammingError, match="Variant.*order"):
+            call(client.insert, context=context)
+        observer = client_factory(interface="http", native_codec="python")
+        assert call(observer.query, f"SELECT count() FROM {table}").first_row == (0,)
+
+
+@pytest.mark.parametrize("named_field, second_type", [("A", "Tuple(UInt8)"), ("values", "Tuple(a UInt8)")])
+def test_variant_tuple_python_read_order(client_factory, call, named_field, second_type):
+    client = client_factory(native_codec="python")
+    first_type = f"Tuple(`{named_field}` UInt8)"
+    sql = (
+        f"WITH 'Variant({first_type}, {second_type})' AS variant_name "
+        f"SELECT if(number = 0, CAST(CAST(tuple(toUInt8(13)), '{first_type}'), variant_name), "
+        f"CAST(CAST(tuple(toUInt8(79)), '{second_type}'), variant_name)) AS v FROM numbers(2) ORDER BY number"
+    )
+    settings = {"allow_suspicious_variant_types": 1}
+    result = call(client.query, sql, settings=settings)
+    expected_second = (79,) if named_field == "A" else {"a": 79}
+    assert result.result_rows == [({named_field: 13},), (expected_second,)]
 
 
 def test_dynamic_nested(param_client: Client, call, table_context: Callable):

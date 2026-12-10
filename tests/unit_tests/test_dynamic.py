@@ -7,9 +7,12 @@ import pytest
 
 from clickhouse_connect.datatypes import dynamic
 from clickhouse_connect.datatypes.dynamic import read_dynamic_prefix, read_variant_column, typed_variant
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
+from clickhouse_connect.driver._backend.models import ServerInfo
+from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver.bytesource import ByteArraySource
-from clickhouse_connect.driver.exceptions import DataError
+from clickhouse_connect.driver.exceptions import DataError, NotSupportedError
+from clickhouse_connect.driver.httpclient import HttpClient
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
 
@@ -45,6 +48,117 @@ def test_variant_canonical_order_drives_discriminators():
     source = ByteArraySource(dest)
     state = dynamic.VariantState(0, [None, None])
     assert v_type.read_column_data(source, 3, QueryContext(), state) == ["user_1", 13, None]
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("Tuple(`A` UInt8)", "Tuple(UInt8)"),
+        ("Tuple(`MiXeD` UInt8)", "Tuple(UInt8)"),
+        ("Tuple(`values` UInt8)", "Tuple(a UInt8)"),
+        ("Tuple(`from` UInt8)", "Tuple(b UInt8)"),
+        ("Tuple(Z UInt8)", "Tuple(`FrOm` UInt8)"),
+        ("Tuple(Z UInt8)", "Tuple(`NuLl` UInt8)"),
+        ("Tuple(Z UInt8)", "Tuple(`ALL` UInt8)"),
+        ("Tuple(A UInt8)", "Tuple(`9id` UInt8)"),
+        ("Tuple(A UInt8)", "Tuple(`0 id` UInt8)"),
+        ("Array(Tuple(A UInt8))", "Array(Tuple(UInt8))"),
+        ("Map(String, Tuple(`A` UInt8))", "Map(String, Tuple(UInt8))"),
+        ("Tuple(Nullable(Tuple(`A` UInt8)))", "Tuple(Nullable(Tuple(UInt8)))"),
+        ("Tuple(A LowCardinality(Nullable(String)))", "Tuple(LowCardinality(Nullable(String)))"),
+        ("Tuple(outer Tuple(`A` UInt8))", "Tuple(outer Tuple(UInt8))"),
+        ("Tuple(Variant(String, Tuple(A UInt8)))", "Tuple(Variant(String, Tuple(UInt8)))"),
+    ],
+)
+def test_variant_tuple_member_order(first, second):
+    first_name, second_name = get_from_name(first).name, get_from_name(second).name
+    variant = get_from_name(f"Variant({second}, {first})")
+
+    assert [member.name for member in variant.element_types] == [first_name, second_name]
+    assert variant.name == f"Variant({first_name}, {second_name})"
+
+
+@pytest.mark.parametrize("shape, field", [("{}", "cache_scalar"), ("Array(Map(String, Tuple(v {})))", "cache_nested")])
+@pytest.mark.parametrize("server_first", [False, True])
+def test_variant_type_cache_preserves_server_order(shape, field, server_first):
+    if server_first:
+        field = f"{field}2"
+    declaration = f"Variant(Tuple({field} UInt8), Tuple(values String))"
+    type_name = shape.format(declaration)
+    if server_first:
+        server = _get_from_server_name(type_name)
+        client = get_from_name(type_name)
+    else:
+        client = get_from_name(type_name)
+        server = _get_from_server_name(type_name)
+    assert server is _get_from_server_name(type_name)
+    assert client is get_from_name(type_name)
+    assert server is not client
+    assert declaration in server.insert_name
+    modern_order = f"Variant(Tuple(`values` String), Tuple({field} UInt8))"
+    assert modern_order in client.insert_name
+
+
+def test_variant_numpy_sample_size():
+    np = pytest.importorskip("numpy")
+    variant = get_from_name("Variant(String, UInt8)")
+
+    assert variant.data_size(np.array([13, 79], dtype=object)) == 2
+
+
+@pytest.mark.parametrize(
+    "type_name, rejects",
+    [
+        ("Variant(Tuple(a UInt8), Tuple(vAlUeS UInt8))", True),
+        ("Array(Tuple(v Map(UInt8, Variant(Tuple(b UInt8), Tuple(from UInt8)))))", True),
+        ("Variant(Array(Tuple(b UInt8)), Array(Tuple(from UInt8)))", True),
+        ("Variant(Tuple(A UInt8), Tuple(from UInt8))", False),
+        ("Variant(Tuple(a UInt8), Tuple(`from x` UInt8))", False),
+        ("Tuple(from Variant(String, UInt8))", False),
+        ("JSON(p Variant(Tuple(a UInt8), Tuple(values UInt8)))", False),
+        ("Array(JSON(p Variant(Tuple(a UInt8), Tuple(values UInt8))))", False),
+    ],
+)
+def test_legacy_variant_order_guard(type_name, rejects):
+    ch_type = get_from_name(type_name)
+    if rejects:
+        with pytest.raises(NotSupportedError, match="Variant member order differs"):
+            dynamic._validate_variant_order(ch_type)
+    else:
+        dynamic._validate_variant_order(ch_type)
+
+
+@pytest.mark.parametrize("version, rejects", [("26.4.5.143", True), ("26.5.1.882", False)])
+def test_legacy_variant_order_cutoff(version, rejects):
+    client = HttpClient.__new__(HttpClient)
+    init_result = InitializationResult(
+        server_info=ServerInfo(version, datetime.timezone.utc, {}),
+        client_setting_writes=(),
+        protocol_version=0,
+        timezone_dst_safe=True,
+        apply_server_timezone=False,
+        builtin_settings=frozenset(),
+    )
+    client._apply_init_result(init_result)
+    variant = get_from_name("Variant(Tuple(a UInt8), Tuple(values UInt8))")
+    context = InsertContext("test_variant", ["v"], [variant])
+
+    if rejects:
+        with pytest.raises(NotSupportedError, match="Variant member order differs"):
+            client._validate_insert_variant_order(context)
+    else:
+        client._validate_insert_variant_order(context)
+
+
+def test_typed_variant_with_nested_server_order():
+    member = "Array(Variant(Tuple(a UInt8), Tuple(values UInt8)))"
+    variant = _get_from_server_name(f"Variant({member}, String)")
+    value = typed_variant([typed_variant({"values": 79}, "Tuple(values UInt8)")], member)
+
+    dest = bytearray()
+    variant.write_column([value], dest, InsertContext("", [], []))
+
+    assert dest == bytes(16) + b"\x00\x01" + bytes(7) + b"\x01\x4f"
 
 
 def _json_insert_prefix(ch_type) -> bytes:
@@ -94,6 +208,15 @@ def test_dynamic_prefix_sorts_shared_variant():
 
     column = read_variant_column(source, 1, ctx, state.variant_types, state.variant_states)
     assert column == [100]
+
+
+def test_dynamic_prefix_sorts_tuple_members_by_server_name():
+    prefix = b"\x02\x00\x00\x00\x00\x00\x00\x00\x02\x0eTuple(A UInt8)\x0cTuple(UInt8)\x00\x00\x00\x00\x00\x00\x00\x00"
+    source = ByteArraySource(prefix + b"\x01\x02\x0d\x4f")
+    ctx = QueryContext()
+    state = read_dynamic_prefix(None, source, ctx)
+
+    assert read_variant_column(source, 2, ctx, state.variant_types, state.variant_states) == [{"A": 13}, (79,)]
 
 
 @pytest.mark.parametrize(

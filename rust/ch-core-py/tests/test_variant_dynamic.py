@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from helpers import (
     ZoneInfo,
     _build_low_cardinality_body_no_prefix,
@@ -31,9 +33,7 @@ def _basic_variant_block(discriminators, string_values, uint_values):
     body.extend(discriminators)
     body.extend(_encode_plain_body("String", string_values))
     body.extend(_encode_plain_body("UInt64", uint_values))
-    return build_native_block_from_bodies(
-        [("v", "Variant(String, UInt64)", bytes(body))], len(discriminators)
-    )
+    return build_native_block_from_bodies([("v", "Variant(String, UInt64)", bytes(body))], len(discriminators))
 
 
 class TestVariant:
@@ -62,6 +62,102 @@ class TestVariant:
 
         spaced = _ch_core.encode_native_block(["v"], ["Variant( UInt64 , String )"], [values], len(values))
         assert spaced == encoded
+
+    def test_encode_variant_member_order(self):
+        from clickhouse_connect.datatypes.dynamic import typed_variant
+
+        wire_type = "Variant(Tuple(a UInt8), Tuple(`values` UInt8))"
+        logical_type = "Variant(Tuple(`values` UInt8), Tuple(a UInt8))"
+        legacy_type = "Variant(Tuple(a UInt8), Tuple(values UInt8))"
+        values = [typed_variant((13,), "Tuple(a UInt8)"), typed_variant((79,), "Tuple(values UInt8)")]
+        encoded = _ch_core.encode_native_block(
+            ["wire", "logical", "legacy"],
+            [wire_type, wire_type, legacy_type],
+            [values, values, values],
+            len(values),
+            type_names_from_server=[True, False, True],
+        )
+        wire_body = bytes(8) + bytes([0, 1, 13, 79])
+        logical_body = bytes(8) + bytes([1, 0, 79, 13])
+        assert encoded == build_native_block_from_bodies(
+            [("wire", wire_type, wire_body), ("logical", logical_type, logical_body), ("legacy", wire_type, wire_body)],
+            len(values),
+        )
+
+    def test_encode_type_origins_length_must_match_columns(self):
+        with pytest.raises(ValueError, match="type_names_from_server has 0 entries but column_type_names has 1"):
+            _ch_core.encode_native_block(["v"], ["UInt8"], [[13]], 1, type_names_from_server=[])
+
+    @pytest.mark.parametrize(
+        "container, member",
+        [
+            ("{}", "JSON(SKIP {})"),
+            ("Array(Tuple({}))", "JSON(SKIP {})"),
+            ("Map(String, {})", "JSON(SKIP {})"),
+            ("Nested(v {})", "JSON(SKIP {})"),
+            ("Nullable(Tuple({}))", "JSON(SKIP {})"),
+            ("SimpleAggregateFunction(anyLast, Tuple({}))", "JSON(SKIP {})"),
+            ("JSON(p {})", "JSON(SKIP {})"),
+            ("{}", "Tuple(x JSON(SKIP {}))"),
+            ("{}", "Map(String, JSON(SKIP {}))"),
+        ],
+    )
+    def test_encode_declared_variant_order_mismatch(self, container, member):
+        first, second = member.format("a"), member.format("skip")
+        type_name = container.format(f"Variant({first}, {second})")
+        with pytest.raises(NotImplementedError, match="Variant member order"):
+            _ch_core.encode_native_block(["v"], [type_name], [[]], 0)
+        assert _ch_core.encode_native_block(["v"], [type_name], [[]], 0, type_names_from_server=[True])
+
+    def test_encode_consistent_variant_aliases(self):
+        encoded = _ch_core.encode_native_block(["v"], ["Variant(Bool, Boolean, String)"], [[True, "user_1"]], 2)
+        batch = _ch_core.ColBatch.decode_native(encoded)
+        assert batch.column_type_names == ["Variant(Bool, String)"]
+        assert list(batch.column_data(0)) == [True, "user_1"]
+
+    def test_encode_variant_order_mismatch_checks_other_declarations_before_fallback(self):
+        from clickhouse_connect.driver.exceptions import NotSupportedError
+
+        with pytest.raises(NotSupportedError, match="Variant member order"):
+            _ch_core.encode_native_block(
+                ["unsupported", "json", "aliases"],
+                ["Object('json')", "Variant(JSON(SKIP a), JSON(SKIP skip))", "Variant(Bool, Boolean, String)"],
+                [[], [], []],
+                0,
+            )
+
+    def test_older_driver_rejects_variant_dispatch_in_a_different_order(self, monkeypatch):
+        from clickhouse_connect.datatypes import registry
+        from clickhouse_connect.datatypes.dynamic import typed_variant
+
+        get_from_name = registry.get_from_name
+
+        def legacy_get_from_name(type_name):
+            ch_type = get_from_name(type_name)
+            if ch_type.base_type != "Variant":
+                return ch_type
+            members = sorted(ch_type.element_types, key=lambda member: member.name)
+            return SimpleNamespace(
+                element_types=members,
+                _python_map=ch_type._python_map,
+                _name_index={member.name: i for i, member in enumerate(members)},
+            )
+
+        assert callable(registry._get_from_server_name)
+        monkeypatch.delattr(registry, "_get_from_server_name")
+        monkeypatch.setattr(registry, "get_from_name", legacy_get_from_name)
+
+        values = [typed_variant((13,), "Tuple(A UInt8)"), typed_variant((79,), "Tuple(UInt8)")]
+        with pytest.raises(ValueError, match="cannot preserve the Variant member order"):
+            _ch_core.encode_native_block(["v"], ["Variant(Tuple(A UInt8), Tuple(UInt8))"], [values], len(values))
+
+        for type_name, value, expected in (
+            ("Variant(String, UInt64)", "user_1", "user_1"),
+            ("Geometry", typed_variant((13.0, 79.0), "Point"), (13.0, 79.0)),
+        ):
+            encoded = _ch_core.encode_native_block(["v"], [type_name], [[value]], 1)
+            batch = _ch_core.ColBatch.decode_native(encoded)
+            assert list(batch.column_data(0)) == [expected]
 
     def test_typed_variant_resolves_ambiguous_python_types(self):
         from clickhouse_connect.datatypes.dynamic import TypedVariant, typed_variant
@@ -183,9 +279,7 @@ class TestVariant:
     def test_zero_rows_and_multiple_blocks(self):
         empty = _ch_core.encode_native_block(["v"], ["Variant(String, UInt64)"], [[]], 0)
         assert empty == build_native_block([("v", "Variant(String, UInt64)", [])])
-        all_null = _ch_core.encode_native_block(
-            ["v"], ["Variant(String, UInt64)"], [[None, None, None]], 3
-        )
+        all_null = _ch_core.encode_native_block(["v"], ["Variant(String, UInt64)"], [[None, None, None]], 3)
         assert all_null == _basic_variant_block([255, 255, 255], [], [])
         assert list(_ch_core.ColBatch.decode_native(all_null).column_data(0)) == [None, None, None]
         first = _basic_variant_block([0, 1], ["a"], [13])
