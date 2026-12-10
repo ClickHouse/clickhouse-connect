@@ -1124,6 +1124,36 @@ def test_async_tcp_stops_query(tcp_client_factory, call, test_client, action):
 
 @pytest.mark.local_only
 @pytest.mark.parametrize("client_mode", ["async"], indirect=True)
+def test_async_tcp_insert_encode_error_ends_server_insert(tcp, call, http_client, table_context):
+    query_id = uuid4().hex
+    types = ["UInt32", "DateTime"]
+    with table_context(f"tcp_encode_error_{query_id}", ["id", "c"], types, order_by="id") as table:
+
+        async def exercise():
+            with pytest.raises(DataError):
+                # Explicit types make the client wait for the server schema before encoding.
+                await tcp.insert(
+                    table.table,
+                    [[1, 2**32 + 1]],
+                    column_names=["id", "c"],
+                    column_type_names=types,
+                    settings={"query_id": query_id},
+                )
+            # Do not yield to the event loop while the server processes the disconnect.
+            deadline = time.monotonic() + 10
+            while http_client.command(
+                "SELECT count() FROM system.processes WHERE query_id = {id:String}",
+                parameters={"id": query_id},
+            ):
+                assert time.monotonic() < deadline, "The failed insert is still running on the server"
+                sleep(0.05)
+            assert await tcp.command("SELECT 13") == 13
+
+        call(exercise)
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("client_mode", ["async"], indirect=True)
 def test_async_tcp_close_connections_retires_active_stream(tcp_client_factory, call):
     tcp = tcp_client_factory()
 
