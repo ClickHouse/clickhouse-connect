@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from alembic.operations import MigrateOperation, Operations, ops
@@ -22,6 +23,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.index import ClickHouseIndex, index_de
 from clickhouse_connect.cc_sqlalchemy.ddl.projection import ClickHouseProjection, projection_definition
 from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import TableEngine
+from clickhouse_connect.cc_sqlalchemy.inspector import _database_name
 from clickhouse_connect.cc_sqlalchemy.sql import full_table
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import check_dictionary_column, column_specification, render_settings
 from clickhouse_connect.cc_sqlalchemy.sql.preparer import literal_dialect
@@ -1375,7 +1377,15 @@ class ModifyClickHouseMaterializedViewRefreshOp(MigrateOperation):
 
 @Operations.implementation_for(ModifyClickHouseMaterializedViewRefreshOp)
 def _modify_clickhouse_materialized_view_refresh(operations: Operations, operation: ModifyClickHouseMaterializedViewRefreshOp) -> None:
-    _exec_sql(operations, f"ALTER TABLE {_view_identifier(operation.name, operation.schema)} MODIFY {operation.refresh.render()}")
+    refresh = operation.refresh
+    impl = operations.get_context().impl
+    if operation.schema is None and not impl.as_sql and any(isinstance(name, str) and "." not in name for name in refresh.depends_on):
+        # ClickHouse 26.3 stores bare MODIFY REFRESH dependencies without a database.
+        assert impl.connection is not None
+        database = _database_name(impl.connection, None)
+        depends_on = tuple((database, name) if isinstance(name, str) and "." not in name else name for name in refresh.depends_on)
+        refresh = replace(refresh, depends_on=depends_on)
+    _exec_sql(operations, f"ALTER TABLE {_view_identifier(operation.name, operation.schema)} MODIFY {refresh.render()}")
 
 
 @Operations.register_operation("modify_clickhouse_materialized_view_query")
