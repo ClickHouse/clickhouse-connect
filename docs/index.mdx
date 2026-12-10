@@ -32,7 +32,7 @@ The standard ClickHouse Connect clients use the HTTP interface. This supports HT
 
 | Component | Supported versions |
 |-----------|--------------------|
-| Python | 3.10 through 3.15. Free-threaded builds such as 3.14t and 3.15t are supported experimentally. |
+| Python | 3.10 through 3.15. Free-threaded builds such as 3.14t and 3.15t are supported experimentally. Python 3.10 is deprecated and will be removed in a future release. Importing `clickhouse_connect` on 3.10 emits a `FutureWarning`. |
 | ClickHouse | Actively supported ClickHouse releases. CI tests the [LTS and stable release series listed here](https://github.com/ClickHouse/clickhouse-connect/blob/main/.github/clickhouse-versions.json). |
 | SQLAlchemy | 1.4.40 or later, below 3.0, for the synchronous dialect. 2.0.44 or later, below 3.0, for the async dialect. |
 | Pandas | 2.x and 3.x |
