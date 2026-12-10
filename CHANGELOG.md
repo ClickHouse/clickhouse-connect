@@ -12,6 +12,8 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Alembic autogenerate raises `UnsupportedTableChangeError` when a column's `CODEC`, `TTL`, `ALIAS`, or `MATERIALIZED` option differs from the server. This includes options the model omits, and models without a declared engine. Before, autogenerate reported no change. Declare the server value or pass `clickhousedb_compare_table_options=False` to skip the check.
+- `make_include_name` and `make_include_object` accept `exclude_mv_pattern=None` to disable suffix filtering. The worked example uses it so regular tables whose names end in `_mv` are compared.
 - Alembic autogenerate drops tables and dictionaries in dependency order, and the downgrade recreates them in reverse order. Before, a source table could drop before its dictionary and the migration stopped partway with code 630.
 - Alembic autogenerate defers table drops until after ordinary and materialized view creates and edits. Tables whose names a new view reuses are dropped after the other view edits and before the new view is created.
 - Alembic checks the database before a downgrade that replays a stored view definition referring to the database where the revision was generated.

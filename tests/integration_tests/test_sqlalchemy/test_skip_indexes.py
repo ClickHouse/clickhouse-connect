@@ -265,11 +265,12 @@ def test_alias_index_uses_raw_expression_normalization(run_sqlalchemy, test_db, 
         assert reflected[0].expression == "tuple(value + 13)"
         table.c.alias_value.kwargs["clickhousedb_alias"] = sa.text("value + 79")
         with pytest.raises(IndexComparisonError, match="changed ALIAS"):
-            _diff(connection, metadata, table_name)
+            _diff(connection, metadata, table_name, clickhousedb_compare_table_options=False)
         assert _diff(
             connection,
             metadata,
             table_name,
+            clickhousedb_compare_table_options=False,
             include_object=lambda obj, name, kind, reflected, compare_to: (
                 name != "alias_idx" and include_object(obj, name, kind, reflected, compare_to)
             ),
