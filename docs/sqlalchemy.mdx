@@ -810,6 +810,8 @@ Autogenerate also raises `UnsupportedTableChangeError` when a column present in 
 
 If codec normalization requires a server setting, spell the codec as the server displays it or pass the required setting in the migration connection URL.
 
+Column option normalization runs `DESCRIBE TABLE format(...)`, which needs the `CREATE TEMPORARY TABLE` grant and fails under `readonly = 1`. When it fails, autogenerate compares the text, so a spelling such as `ZSTD` against the stored `ZSTD(1)` raises. The error marks these options as unverified, and their `TableOptionDrift` records carry the server error, such as `READONLY, code 164`, in `unverified_reason`. Run autogenerate as a user with `readonly = 2` and the `CREATE TEMPORARY TABLE` grant, declare each option exactly as the server stores it, or pass `clickhousedb_compare_table_options=False`.
+
 `make_include_name()` and `make_include_object()` exclude table names ending in `_mv` by default. Pass `exclude_mv_pattern=None` to disable the suffix filter. The worked example passes it to `make_include_name` so regular tables whose names end in `_mv` are compared. The bundled `include_object` excludes reflected views, materialized views, and their inner tables from table comparison. Register either view kind for entity comparison or use explicit migration operations.
 
 `op.create_table` accepts a table engine, `ClickHouseIndex`, and `ClickHouseProjection` as positional arguments, as `sa.Table` does. A positional engine takes precedence over `clickhousedb_engine` and `clickhouse_engine`.

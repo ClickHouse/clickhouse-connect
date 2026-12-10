@@ -31,6 +31,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
     build_engine,
 )
 from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
+from clickhouse_connect.driver.exceptions import DatabaseError as DriverDatabaseError
 
 
 @pytest.mark.parametrize(
@@ -351,14 +352,27 @@ def test_equivalent_column_text_skips_server_normalization():
     assert not connection.statements
 
 
-def test_column_codec_normalization_failure_reports_drift(caplog):
+def test_column_normalization_failure_reports_unverified_drift(caplog):
     reflected = _reflected("MergeTree ORDER BY a")
     reflected.c.a.dialect_kwargs["clickhousedb_codec"] = "ZSTD(1)"
     declared = _declared(MergeTree(order_by="a"))
     declared.c.a.dialect_kwargs["clickhousedb_codec"] = "ZSTD"
+    declared.c.ts.dialect_kwargs["clickhousedb_ttl"] = text("ts + toIntervalDay(1)")
+    error = DriverDatabaseError("Cannot execute query in readonly mode", code=164, name="READONLY")
     with pytest.raises(UnsupportedTableChangeError) as excinfo:
-        _compare_with(_StubConnection(fail=True), reflected, declared)
-    assert excinfo.value.drifts == (TableOptionDrift("events", None, "column `a` codec", "ZSTD(1)", "ZSTD"),)
+        _compare_with(_StubConnection(fail=error), reflected, declared)
+    assert excinfo.value.drifts == (
+        TableOptionDrift("events", None, "column `a` codec", "ZSTD(1)", "ZSTD", "READONLY, code 164"),
+        TableOptionDrift("events", None, "column `ts` ttl", None, "ts + toIntervalDay(1)"),
+    )
+    message = str(excinfo.value)
+    assert "differ from the server or could not be verified" in message
+    assert "column `ts` ttl: server None, model 'ts + toIntervalDay(1)'\n" in message
+    assert "column `a` codec: server 'ZSTD(1)', model 'ZSTD' (unverified)" in message
+    assert "could not normalize the unverified options (READONLY, code 164)" in message
+    assert "readonly=2 and the CREATE TEMPORARY TABLE grant" in message
+    assert "exactly as the server stores it" in message
+    assert "clickhousedb_compare_table_options=False" in message
     assert "could not normalize" in caplog.text
 
 
@@ -440,7 +454,7 @@ class _StubConnection:
         self,
         formatted: dict[str, str] | None = None,
         defaults: dict[str, str] | None = None,
-        fail: bool = False,
+        fail: bool | Exception = False,
         types: dict[str, str] | None = None,
     ):
         self.formatted = formatted or {}
@@ -452,7 +466,7 @@ class _StubConnection:
     def execute(self, statement, parameters):
         self.statements.append(str(statement))
         if self.fail:
-            raise OperationalError("SELECT", parameters, Exception("server gone"))
+            raise OperationalError("SELECT", parameters, self.fail if isinstance(self.fail, Exception) else Exception("server gone"))
         if "merge_tree_settings" in str(statement):
             rows = [
                 SimpleNamespace(
