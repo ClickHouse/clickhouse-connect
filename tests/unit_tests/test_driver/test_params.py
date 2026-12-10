@@ -161,6 +161,33 @@ def test_format_query_value_bytes(value, expected):
     assert format_query_value(value) == expected
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (np.datetime64("2024-01-02"), "2024-01-02"),
+        (np.datetime64("2024-01"), "2024-01-01"),
+        (np.datetime64("2024-01-02T03"), "2024-01-02 03:00:00"),
+        (np.datetime64("2024-01-02T03:04"), "2024-01-02 03:04:00"),
+        (np.datetime64("2024-01-02T03:04:05"), "2024-01-02 03:04:05"),
+        (np.datetime64("2024-01-02T03:04:05", "ns"), "2024-01-02 03:04:05"),
+        (np.datetime64("2024-01-02T03:04:05.123456789"), "2024-01-02 03:04:05.123456789"),
+    ],
+)
+def test_numpy_datetime64_values(value, expected):
+    assert format_query_value(value) == f"'{expected}'"
+    assert format_query_value([value, (value, None)]) == f"['{expected}', ('{expected}', NULL)]"
+    assert format_bind_value(value) == expected
+    assert format_bind_value([value, (value, None)]) == f"['{expected}', ('{expected}', NULL)]"
+
+
+def test_numpy_datetime64_nat():
+    nat = np.datetime64("NaT")
+    assert format_query_value(nat) == "NULL"
+    assert format_query_value([nat]) == "[NULL]"
+    assert format_bind_value(nat) == "\\N"
+    assert format_bind_value([nat]) == "[NULL]"
+
+
 def test_finalize_bytes():
     query = finalize_query("INSERT INTO t (id) VALUES (%(id)s)", {"id": b"j!lUA\xf8\x93q;ky\x00"})
     assert query == r"INSERT INTO t (id) VALUES ('\x6a\x21\x6c\x55\x41\xf8\x93\x71\x3b\x6b\x79\x00')"

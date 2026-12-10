@@ -1,6 +1,7 @@
 import copy
 import ipaddress
 import re
+import sys
 import uuid
 import zoneinfo
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -1349,6 +1350,33 @@ def escape_bytes(value):
     return "".join([_BYTE_ESCAPES[b] for b in value])
 
 
+def _numpy_datetime64_text(value: Any) -> str | None:
+    """Return the literal text of a NumPy datetime64 value, or None for NaT.
+
+    NumPy renders datetime64 values as ISO 8601 with a "T" separator. Day and coarser units become a date.
+    A fraction that is all zeros is dropped so that the text also parses as DateTime.
+    """
+    np = sys.modules["numpy"]
+    if np.isnat(value):
+        return None
+    unit = np.datetime_data(value.dtype)[0]
+    if unit in ("Y", "M", "W", "D"):
+        return str(value.astype("datetime64[D]"))
+    if unit in ("h", "m"):
+        # NumPy writes these as "2024-01-02T03" and "2024-01-02T03:04", which DateTime does not parse.
+        value = value.astype("datetime64[s]")
+    text = str(value).replace("T", " ")
+    whole, _, fraction = text.partition(".")
+    return whole if not fraction.strip("0") else text
+
+
+def _is_numpy_datetime64(value: Any) -> bool:
+    # NumPy is optional. A value can only be a NumPy scalar when NumPy is already imported.
+    # The attribute can be missing while another thread is still importing NumPy.
+    datetime64 = getattr(sys.modules.get("numpy"), "datetime64", None)
+    return datetime64 is not None and isinstance(value, datetime64)
+
+
 def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     """
     Format Python values in a ClickHouse query
@@ -1390,6 +1418,9 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
         return f"'{value}'"
     if isinstance(value, PurePath):
         return format_str(str(value))
+    if _is_numpy_datetime64(value):
+        text = _numpy_datetime64_text(value)
+        return "NULL" if text is None else f"'{text}'"
     return value
 
 
@@ -1459,4 +1490,9 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
         if top_level:
             return escape_str(str(value))
         return format_str(str(value))
+    if _is_numpy_datetime64(value):
+        text = _numpy_datetime64_text(value)
+        if text is None:
+            return "\\N" if top_level else "NULL"
+        return text if top_level else f"'{text}'"
     return str(value)

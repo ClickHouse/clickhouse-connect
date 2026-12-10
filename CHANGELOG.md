@@ -12,6 +12,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Client-side and server-side query parameters now bind NumPy `datetime64` values as date and time literals, and `NaT` as NULL. Previously, client-side binding inserted the text directly into SQL, so `numpy.datetime64("2024-01-02")` was evaluated as the number 2021, and server-side binding failed for values inside arrays and tuples and for `NaT`. Like naive `datetime` values, `datetime64` values are bound as wall-clock text without a time zone conversion, also with `naive_datetime_binding="legacy"`.
 - With `server_side_params=True`, SQLAlchemy can now reflect view definitions, and Alembic autogenerate can read MergeTree setting defaults. Previously, view reflection raised a compile error, and Alembic could report changes for settings already at their defaults.
 - With `clickhouse-connect-core` 0.3.0 or later, the Rust codec decodes values in Dynamic shared storage whose type contains Dynamic, such as `Array(Dynamic)`, `Map` and `Tuple` values, mixed-type JSON arrays, and JSON typed paths. Before, row and column results could contain encoded bytes.
 - With `clickhouse-connect-core` 0.3.0 or later, the Rust codec decodes JSON inside Dynamic columns into dictionaries in row and column results, including JSON held in shared storage. Before, it could return the encoded bytes.
