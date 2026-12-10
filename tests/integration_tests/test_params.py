@@ -440,8 +440,9 @@ def test_dollar_delimited_substring_does_not_conflict(param_client: Client, call
 @pytest.mark.parametrize(
     "query",
     [
-        "SELECT toDate(%(d)s), toDateTime64(%(t)s, 9), CAST(%(a)s, 'Array(DateTime)'), CAST(%(n)s, 'Nullable(DateTime)')",
-        "SELECT {d:Date}, {t:DateTime64(9)}, {a:Array(DateTime)}, {n:Nullable(DateTime)}",
+        "SELECT toDate(%(d)s), toDateTime64(%(t)s, 9), CAST(%(a)s, 'Array(DateTime)'), CAST(%(n)s, 'Nullable(DateTime)'), "
+        "CAST(%(at)s, 'Array(Tuple(Nullable(DateTime), Int32))')",
+        "SELECT {d:Date}, {t:DateTime64(9)}, {a:Array(DateTime)}, {n:Nullable(DateTime)}, {at:Array(Tuple(Nullable(DateTime), Int32))}",
     ],
     ids=["client_side", "server_side"],
 )
@@ -451,9 +452,16 @@ def test_numpy_datetime64_params(param_client: Client, call, query):
         "t": np.datetime64("2024-01-02T03:04:05.123456"),
         "a": [np.datetime64("2024-01-02T03:04:05", "ns")],
         "n": np.datetime64("NaT"),
+        "at": [(np.datetime64("2024-01-02T03:04"), 13), (np.datetime64("NaT"), 79)],
     }
     result = call(param_client.query, query, parameters=parameters).first_row
-    assert result == (date(2024, 1, 2), datetime(2024, 1, 2, 3, 4, 5, 123456), [datetime(2024, 1, 2, 3, 4, 5)], None)
+    assert result == (
+        date(2024, 1, 2),
+        datetime(2024, 1, 2, 3, 4, 5, 123456),
+        [datetime(2024, 1, 2, 3, 4, 5)],
+        None,
+        [(datetime(2024, 1, 2, 3, 4), 13), (None, 79)],
+    )
 
 
 def test_null_in_containers(param_client: Client, call):
