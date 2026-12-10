@@ -219,9 +219,13 @@ The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `inter
 
 A TCP client has one connection. Calls wait for the current operation to finish, with no limit on that wait. While a streaming result is open, other queries, commands, and inserts on the same client raise `ProgrammingError`, and `ping` returns `False`. Consume or close the stream first. If the client has not finished reading the response when you close a stream, it closes the connection. The next call opens a new one.
 
-Use an async TCP client's I/O methods and `set_client_setting` on the event loop that opened its connection. Calls from another loop raise `ProgrammingError`, and `ping` returns `False`. After the connection closes, the next connection can open on a different loop.
+Use an async TCP client's I/O methods and `set_client_setting` on the event loop that opened its connection. While that loop is open and the client has an open connection or an active operation, calls from another loop raise `ProgrammingError`, and `ping` returns `False`. After the connection closes, the next connection can open on a different loop.
 
-`await client.close_connections()` closes an idle connection. If an operation is active, the call returns and the connection closes when the operation finishes or you close its stream. `await client.close()` interrupts the active operation and closes the client. Later queries, commands, and inserts raise `ProgrammingError`, and `ping` returns `False`.
+Close the client on its event loop before you call `loop.close()`. If you close the loop first, the socket can stay open until later cleanup, such as when you use the client on a new loop or garbage collection runs. At that point, asyncio can log a message about a pending reader task and emit `ResourceWarning` messages. `asyncio.run()` shuts down the reader cleanly.
+
+Call `client.close_connections()` on sync TCP or `await client.close_connections()` on async TCP to close an idle connection. If an operation is active, the call returns at once. The connection closes when the operation finishes or you close its stream. The next call that needs a connection opens one.
+
+On synchronous TCP, `close()` interrupts the active operation. Later calls open a new connection, and `ping()` can return `True` again. The synchronous HTTP client also remains usable after `close()`. Its `close()` clears idle connections in a pool it owns. On async TCP, `await client.close()` interrupts the active operation and closes the client. Later queries, commands, and inserts raise `ProgrammingError`, and `ping` returns `False`.
 
 The async TCP client reads and writes the socket and compresses and decompresses blocks on the event loop. Very large blocks can delay other tasks on that loop. It decodes query results and serializes insert blocks in worker threads.
 

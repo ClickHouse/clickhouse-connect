@@ -1370,9 +1370,7 @@ class Client(ABC):
 
     @abstractmethod
     def close_connections(self) -> None:
-        """
-        Subclass implementation to disconnect all "re-used" client connections
-        """
+        """Close idle network connections. Active TCP connections close after the operation or stream finishes."""
 
     def _context_query(self, lcls: dict, **overrides):
         kwargs = lcls.copy()
