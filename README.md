@@ -28,7 +28,7 @@ An experimental native TCP interface is available with `get_client(interface='tc
 pip install clickhouse-connect
 ```
 
-ClickHouse Connect requires Python 3.10 or higher.
+ClickHouse Connect requires Python 3.10 or higher. Python 3.10 is deprecated and will be removed in a future release. Importing `clickhouse_connect` on 3.10 emits a `FutureWarning`. Use Python 3.11 or later.
 
 #### Upgrading from 0.x
 
