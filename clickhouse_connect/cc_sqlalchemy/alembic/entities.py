@@ -13,12 +13,13 @@ from typing import Any, cast
 from uuid import uuid4
 
 from alembic import util
+from alembic.autogenerate import render
 from alembic.autogenerate.api import AutogenContext
 from alembic.autogenerate.compare import comparators
-from alembic.operations import ops
+from alembic.operations import Operations, ops
 from alembic.util import CommandError, DispatchPriority
 from sqlalchemy import Column, String, bindparam, text
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.types import TypeEngine
 
@@ -52,7 +53,8 @@ from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
 from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import _parse_settings_clause
 from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, _database_name, get_columns, with_internal_query_formats
-from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper
+from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper, column_specification
+from clickhouse_connect.cc_sqlalchemy.sql.preparer import literal_dialect
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import find_top_level_clause, split_top_level
 from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_CLOSE_PAREN,
@@ -62,6 +64,7 @@ from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_WORD,
     _decode_ch_string_literal,
     _next_sql_token,
+    format_str,
     quote_identifier,
 )
 from clickhouse_connect.driver.common import unescape_identifier
@@ -112,6 +115,39 @@ class EntityComparisonError(CommandError):
             f"Cannot compare ClickHouse {kind} {target}: {reason}. "
             f"Write an explicit migration or pass {COMPARE_ENTITIES_OPT}=False to context.configure()."
         )
+
+
+class _ReplayDatabaseCheck(ops.OpContainer):
+    """Check the database before downgrade operations."""
+
+    def __init__(self, database: str, *, downgrade: bool = False) -> None:
+        super().__init__([])
+        self.database = database
+        self.downgrade = downgrade
+
+    def reverse(self) -> _ReplayDatabaseCheck:
+        return _ReplayDatabaseCheck(self.database, downgrade=not self.downgrade)
+
+    @property
+    def sql(self) -> str:
+        expected = self.database.encode("utf-8").hex().upper()
+        message = format_str(
+            f"Run this revision in the database where it was generated ({self.database!r}). Its ClickHouse downgrade is database-specific."
+        )
+        # SQLAlchemy text() treats colons inside string literals as bind markers.
+        message = message.replace(":", r"\x3a")
+        return f"SELECT throwIf(hex(currentDatabase()) != '{expected}', {message})"
+
+
+@render.renderers.dispatch_for(_ReplayDatabaseCheck)
+def _render_replay_database_check(context: AutogenContext, op: _ReplayDatabaseCheck) -> list[str]:
+    return render.render_op(context, ops.ExecuteSQLOp(op.sql)) if op.downgrade else []
+
+
+@Operations.implementation_for(_ReplayDatabaseCheck)
+def _check_replay_database(operations: Operations, op: _ReplayDatabaseCheck) -> None:
+    if op.downgrade:
+        operations.execute(op.sql)
 
 
 @dataclass(frozen=True)
@@ -338,6 +374,47 @@ def _all_replicas(refresh: ClickHouseRefresh) -> object:
 def _stored_sql(sql: str) -> str:
     _literal_execute_op(sql)
     return sql
+
+
+def _stored_mv_create(sql: str, schema: str | None) -> str:
+    if schema is None:
+        tokens = _tokens(sql)
+        _, start, _ = next(islice(tokens, 3, None))
+        _, dot_start, dot_end = next(tokens)
+        if sql[dot_start:dot_end] == ".":
+            _, name_start, _ = next(tokens)
+            return _stored_sql(sql[:start] + sql[name_start:])
+    return _stored_sql(sql)
+
+
+def _catalog_replay_uses_database(operation: ops.MigrateOperation, database: str, dialect: Dialect) -> bool:
+    if isinstance(operation, (DropClickHouseMaterializedViewOp, ModifyClickHouseMaterializedViewRefreshOp)):
+        return operation.existing_sql is not None and _sql_uses_database(operation.existing_sql, database)
+    if isinstance(operation, (CreateClickHouseViewOp, DropClickHouseViewOp, ModifyClickHouseMaterializedViewQueryOp)):
+        if operation.existing_select is not None and _sql_uses_database(operation.existing_select, database):
+            return True
+        if isinstance(operation, (CreateClickHouseViewOp, DropClickHouseViewOp)) and operation.existing_columns:
+            rendered = literal_dialect(dialect)
+            return any(_sql_uses_database(column_specification(rendered, column), database) for column in operation.existing_columns)
+    return False
+
+
+def _sql_uses_database(sql: str, database: str) -> bool:
+    prefix = database + "."
+    previous = ""
+    for _, start, end in _tokens(sql):
+        token = sql[start:end]
+        if token == ".":
+            if previous == database:
+                return True
+            if previous.startswith("`") and _decode_ch_string_literal(previous, quote="`") == database:
+                return True
+        if token.startswith("'"):
+            value = _decode_ch_string_literal(token)
+            if value == database or value.startswith(prefix):
+                return True
+        previous = token
+    return False
 
 
 def _function_expression(name: str, create_query: str) -> str:
@@ -596,7 +673,9 @@ def _compare_materialized_view(
         if structural:
             if target is None or old_target is None:
                 raise ValueError("structural changes to an inner-engine materialized view require an explicit migration")
-            drop = DropClickHouseMaterializedViewOp(new.name, schema=new.schema, existing_sql=_stored_sql(row.create_query))
+            drop = DropClickHouseMaterializedViewOp(
+                new.name, schema=new.schema, existing_sql=_stored_mv_create(row.create_query, new.schema)
+            )
         else:
             changes: list[ops.MigrateOperation] = []
             if not _select_matches(context, state, connection, new.select, old.select, database, dependency_changed):
@@ -610,7 +689,7 @@ def _compare_materialized_view(
                     changes.append(
                         ModifyClickHouseMaterializedViewRefreshOp(
                             new.name,
-                            qualified,
+                            new.refresh if new.schema is None else qualified,
                             schema=new.schema,
                             existing_sql=_stored_sql(f"ALTER TABLE {identifier} MODIFY {head.refresh}"),
                         )
@@ -919,7 +998,9 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
                 )
             elif isinstance(old, ClickHouseMaterializedView):
                 assert row is not None
-                view_drops[key] = DropClickHouseMaterializedViewOp(name, schema=schema, existing_sql=_stored_sql(row.create_query))
+                view_drops[key] = DropClickHouseMaterializedViewOp(
+                    name, schema=schema, existing_sql=_stored_mv_create(row.create_query, schema)
+                )
             elif isinstance(old, ClickHouseFunction):
                 function_drops.append(DropClickHouseFunctionOp(name, existing_expression=old.expression))
             affected.add(key)
@@ -937,10 +1018,20 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
     for key in view_drops:
         for dependency in dependencies[key] & view_drops.keys():
             drop_dependencies[dependency].add(key)
+    created_names = {(schema or database, name) for _, schema, name in created}
+    table_drops = [op for op in tables if isinstance(op, ops.DropTableOp)]
+    early_drops: list[ops.DropTableOp] = []
+    deferred_drops: list[ops.DropTableOp] = []
+    for op in table_drops:
+        (early_drops if (op.schema or database, op.table_name) in created_names else deferred_drops).append(op)
     upgrade_ops.ops[:] = [
         *(view_drops[key] for key in _ordered(drop_dependencies)),
         *function_creates,
-        *tables,
+        *(op for op in tables if not isinstance(op, ops.DropTableOp)),
+        *early_drops,
         *view_creates,
+        *deferred_drops,
         *function_drops,
     ]
+    if any(_catalog_replay_uses_database(op, database, context.dialect) for op in upgrade_ops.ops):
+        upgrade_ops.ops.append(_ReplayDatabaseCheck(database))
