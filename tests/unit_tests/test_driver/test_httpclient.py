@@ -528,6 +528,56 @@ class TestConstructorAuthHeaders:
         assert client.headers["X-ClickHouse-SSL-Certificate-Auth"] == "on"
         assert "Authorization" not in client.headers
 
+    @pytest.mark.parametrize("client_cert", [None, ""])
+    @pytest.mark.parametrize(
+        "extra_kwargs",
+        [
+            {},
+            {"ca_cert": "ca.crt"},
+            {"pool_mgr": Mock()},
+        ],
+    )
+    def test_sync_https_client_cert_key_requires_client_cert(self, client_cert, extra_kwargs):
+        with (
+            patch.object(Client, "_init_common_settings", autospec=True),
+            pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"),
+        ):
+            HttpClient(
+                interface="https",
+                host="localhost",
+                port=8443,
+                username="user_1",
+                password="",
+                database="default",
+                client_cert=client_cert,
+                client_cert_key="client.key",
+                **extra_kwargs,
+            )
+
+    @pytest.mark.parametrize("client_cert", [None, ""])
+    @pytest.mark.parametrize("ca_cert", [None, "ca.crt"])
+    def test_async_https_client_cert_key_requires_client_cert(self, client_cert, ca_cert):
+        with pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"):
+            AsyncClient(
+                interface="https",
+                host="localhost",
+                port=8443,
+                username="user_1",
+                password="",
+                database="default",
+                ca_cert=ca_cert,
+                client_cert=client_cert,
+                client_cert_key="client.key",
+            )
+
+    @pytest.mark.asyncio
+    async def test_factory_https_client_cert_key_requires_client_cert(self):
+        with pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"):
+            create_client(interface="https", host="localhost", port=8443, username="user_1", client_cert_key="client.key")
+
+        with pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"):
+            await create_async_client(interface="https", host="localhost", port=8443, username="user_1", client_cert_key="client.key")
+
 
 class TestAsyncClientErrorHandler:
     """Test the error handling functionality of AsyncClient"""

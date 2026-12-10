@@ -12,7 +12,7 @@ import pytest
 
 from clickhouse_connect.driver import httputil
 from clickhouse_connect.driver.compression import _lz4_frame, _zstd_compress
-from clickhouse_connect.driver.exceptions import OperationalError
+from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.httputil import ResponseSource
 
 _PROCESS_START_METHODS = [method for method in ("spawn", "fork", "forkserver") if method in multiprocessing.get_all_start_methods()]
@@ -100,6 +100,21 @@ def restore_default_pool_manager(restore_manager_registries):
     httputil._default_pool_pid = pid
     httputil._default_pool_lock = lock
     httputil._inherited_managers[:] = inherited
+
+
+@pytest.mark.parametrize("client_cert", [None, ""])
+def test_client_cert_key_requires_client_cert(client_cert):
+    with pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"):
+        httputil.get_pool_manager_options(client_cert=client_cert, client_cert_key="client.key")
+
+    with pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"):
+        httputil._create_ssl_context(True, None, client_cert, "client.key")
+
+
+def test_pool_manager_options_with_client_cert_and_key():
+    options = httputil.get_pool_manager_options(client_cert="client.crt", client_cert_key="client.key")
+    assert options["cert_file"] == "client.crt"
+    assert options["key_file"] == "client.key"
 
 
 def test_default_socket_options():

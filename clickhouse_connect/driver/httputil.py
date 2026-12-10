@@ -77,12 +77,18 @@ def _normalize_tls_options(verify: bool | str, tls_mode: str | None) -> tuple[bo
     return verify, tls_mode
 
 
+def _validate_client_cert_options(client_cert: str | None, client_cert_key: str | None) -> None:
+    if client_cert_key and not client_cert:
+        raise ProgrammingError("client_cert is required when client_cert_key is specified")
+
+
 def _create_ssl_context(
     verify: bool | str,
     ca_cert: str | None,
     client_cert: str | None,
     client_cert_key: str | None,
 ) -> ssl.SSLContext:
+    _validate_client_cert_options(client_cert, client_cert_key)
     context = ssl.create_default_context()
     ssl_verify = verify if isinstance(verify, bool) else coerce_bool(verify)
     if not ssl_verify:
@@ -129,6 +135,7 @@ def get_pool_manager_options(
     options["cert_reqs"] = "CERT_REQUIRED" if verify else "CERT_NONE"
     if ca_cert:
         options["ca_certs"] = ca_cert
+    _validate_client_cert_options(client_cert, client_cert_key)
     if client_cert:
         options["cert_file"] = client_cert
     if client_cert_key:

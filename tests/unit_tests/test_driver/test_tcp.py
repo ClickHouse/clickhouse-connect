@@ -142,6 +142,23 @@ def test_tcp_client_cert_requires_username(monkeypatch, options, raises):
         create_client(**options)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_cert", [None, ""])
+async def test_tcps_client_cert_key_requires_client_cert(client_cert):
+    options = {
+        "interface": "tcps",
+        "username": "user_1",
+        "client_cert": client_cert,
+        "client_cert_key": "test-key",
+        "native_codec": "python",
+    }
+    with pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"):
+        create_client(**options)
+
+    with pytest.raises(ProgrammingError, match="client_cert is required when client_cert_key is specified"):
+        await create_async_client(**options)
+
+
 def test_plain_tcp_warns_about_tls_options(monkeypatch, caplog):
     from clickhouse_connect.driver import _tcpclient
 
