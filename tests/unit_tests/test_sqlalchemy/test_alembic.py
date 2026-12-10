@@ -15,7 +15,7 @@ from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.schema import CreateTable
 
 from clickhouse_connect import cc_sqlalchemy
-from clickhouse_connect.cc_sqlalchemy import engines, types
+from clickhouse_connect.cc_sqlalchemy import ClickHouseFunction, ClickHouseMaterializedView, ClickHouseView, engines, types
 from clickhouse_connect.cc_sqlalchemy.alembic import (
     ClickHouseImpl,
     ClickHouseIndex,
@@ -46,7 +46,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     _ReloadClickHouseDictionaryOp,
     _ResetClickHouseTableSettingsOp,
 )
-from clickhouse_connect.cc_sqlalchemy.alembic.utils import make_include_object
+from clickhouse_connect.cc_sqlalchemy.alembic.utils import make_include_name, make_include_object
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import sqla_type_from_name
 from clickhouse_connect.cc_sqlalchemy.ddl.dictionary import Dictionary
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
@@ -926,6 +926,35 @@ def test_utils_factories():
     # Test base include_object integration (system tables)
     t_sys = Table("query_log", MetaData(), schema="system")
     assert filter_fn(t_sys, "query_log", "table", False, None) is False
+
+
+@pytest.mark.parametrize(
+    "kind,entity_type,options",
+    [
+        ("view", ClickHouseView, {}),
+        ("materialized_view", ClickHouseMaterializedView, {"engine": "Memory"}),
+    ],
+)
+def test_include_filters_scope_views_by_database(kind, entity_type, options):
+    schemas = frozenset({"analytics"})
+    name = "rollup_mv"
+    name_filter = make_include_name(include_schemas=schemas, default_schema="analytics")
+    object_filter = make_include_object(include_schemas=schemas, exclude_tables=frozenset({name}))
+    empty_name_filter = make_include_name(include_schemas=frozenset())
+    empty_object_filter = make_include_object(include_schemas=frozenset())
+    for schema, included in ((None, True), ("analytics", True), ("outside", False)):
+        entity = entity_type(name, "SELECT 13 AS n", schema=schema, **options)
+        assert name_filter(name, kind, {"schema_name": schema}) is included
+        assert object_filter(entity, name, kind, True, None) is included
+        assert empty_name_filter(name, kind, {"schema_name": schema}) is False
+        assert empty_object_filter(entity, name, kind, True, None) is True
+
+
+def test_include_filters_do_not_scope_global_functions():
+    schemas = frozenset({"analytics"})
+    function = ClickHouseFunction("score_mv", "n -> n + 13")
+    assert make_include_name(include_schemas=schemas)(function.name, "function", {}) is True
+    assert make_include_object(include_schemas=schemas)(function, function.name, "function", False, None) is True
 
 
 def test_alembic_impl_version_table_sql():

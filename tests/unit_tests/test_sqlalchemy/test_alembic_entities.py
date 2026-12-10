@@ -1,13 +1,14 @@
 import subprocess
 import sys
 from dataclasses import FrozenInstanceError, replace
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from alembic.autogenerate import render_python_code
 from alembic.autogenerate.api import AutogenContext
-from alembic.operations import ops
+from alembic.operations import Operations, ops
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Column, MetaData, text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -349,14 +350,39 @@ def test_materialized_view_security_and_refresh_changes(monkeypatch, change):
         return
     if change == "remove_refresh":
         compare._compare_clickhouse_entities(_context(replace(mv, refresh=None)), upgrade, {None})
-        drop, create = upgrade.ops
+        drop, create, marker = upgrade.ops
         assert isinstance(drop, DropClickHouseMaterializedViewOp)
         assert isinstance(create, CreateClickHouseMaterializedViewOp) and create.refresh is None
+        assert isinstance(marker, compare._ReplayDatabaseCheck)
+        assert marker.database == "default"
+        guard, *_ = upgrade.reverse().ops
+        assert isinstance(guard, compare._ReplayDatabaseCheck)
+        assert guard.database == "default"
+        output = StringIO()
+        runner = Operations(MigrationContext.configure(dialect=ClickHouseDialect(), opts={"as_sql": True, "output_buffer": output}))
+        runner.invoke(marker)
+        assert not output.getvalue()
+        runner.invoke(guard)
+        assert output.getvalue().startswith("SELECT throwIf(")
     else:
         compare._compare_clickhouse_entities(_context(replace(mv, definer="other_owner")), upgrade, {None})
         (change_security,) = upgrade.ops
         assert isinstance(change_security, ModifyClickHouseViewSQLSecurityOp)
         assert change_security.definer == "other_owner" and change_security.reverse().definer == "owner"
+
+
+@pytest.mark.parametrize(
+    "database,select,uses_database",
+    [
+        ("db's", r"SELECT dictGet('db\'s.dict', 'label', 13)", True),
+        ("db's", r"SELECT dictHas('db\'s_other.dict', 13)", False),
+        ("db's", r"SELECT * FROM `db\'s`.source", True),
+        ("db's", r"SELECT 'db\'s' FROM external.source", True),
+        ("db\nname", r"SELECT * FROM `db\nname`.source", True),
+    ],
+)
+def test_catalog_replay_database_references(database, select, uses_database):
+    assert compare._sql_uses_database(select, database) is uses_database
 
 
 def test_view_and_materialized_view_conflict_across_metadata(monkeypatch):
@@ -407,8 +433,8 @@ def test_managed_materialized_view_filters_inner_table_drops(monkeypatch):
     monkeypatch.setattr(compare, "_database_name", lambda *args: "default")
     monkeypatch.setattr(compare, "_view_catalog", lambda *args, **kwargs: {})
     compare._compare_clickhouse_entities(_context(mv), upgrade, {None})
-    assert upgrade.ops[:2] == [other_inner, ordinary]
-    assert isinstance(upgrade.ops[2], CreateClickHouseMaterializedViewOp)
+    assert isinstance(upgrade.ops[0], CreateClickHouseMaterializedViewOp)
+    assert upgrade.ops[1:] == [other_inner, ordinary]
 
 
 def test_refresh_modify_qualifies_session_dependencies(monkeypatch):
