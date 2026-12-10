@@ -54,6 +54,10 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 - The `rust` extra now allows `clickhouse-connect-core` 0.3. The new `tcp` extra requires `clickhouse-connect-core>=0.3.0,<0.4`.
 
+### Deprecations
+
+- Python 3.10 support is deprecated and will be removed in a future release. Python 3.10 reached end of life in October 2026. Importing `clickhouse_connect` on Python 3.10 now emits a `FutureWarning`. Upgrade to Python 3.11 or later.
+
 ## 1.14.0, 2026-12-01
 
 ### Bug Fixes
