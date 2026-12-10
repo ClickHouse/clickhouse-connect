@@ -190,14 +190,17 @@ class TcpSyncBackend:
         with self._state:
             if self._active is not exchange:
                 return
-            if not exchange.completed:
+            completed = exchange.completed
+            if not completed or exchange.retire:
                 conn, self._connection = self._connection, None
             elif self._connection is not None:
                 self._connection.last_used = monotonic()
             self._active = None
             self._state.notify_all()
         if conn is not None:
-            logger.debug("Closing TCP connection after an incomplete exchange")
+            logger.debug(
+                "Closing TCP connection after a retired exchange" if completed else "Closing TCP connection after an incomplete exchange"
+            )
             conn.close()
 
     def _discard(self, exchange: _Exchange) -> None:
@@ -863,6 +866,9 @@ class TcpSyncBackend:
         with self._state:
             if end_session:
                 self._session_database = None
+            elif self._active is not None:
+                self._active.retire = True
+                return
             conn, self._connection = self._connection, None
             self._active = None
             self._state.notify_all()

@@ -115,7 +115,6 @@ class _AsyncExchange(_Exchange):
     error: BaseException | None = None
     ended: bool = False
     closed: bool = False
-    retire: bool = False
     dial: asyncio.Task[tuple[asyncio.StreamReader, asyncio.StreamWriter]] | None = None
 
 

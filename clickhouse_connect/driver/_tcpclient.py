@@ -3,6 +3,8 @@
 Reconnects restore the last successful USE as the fallback database and lose
 SQL SET state and temporary tables. close() clears the fallback. A server
 error while restoring the fallback also clears it and is raised to the caller.
+close() interrupts the active operation. Later calls reconnect, and ping can return True.
+close_connections() closes an idle connection. An active connection closes after the operation or stream finishes.
 USE placeholders require per-call query parameters.
 A first-response query error with wire settings retires the connection.
 Client readonly is sent with each query. For other client settings applied by
