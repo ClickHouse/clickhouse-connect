@@ -928,6 +928,14 @@ def test_utils_factories():
     assert filter_fn(t_sys, "query_log", "table", False, None) is False
 
 
+def test_include_filters_can_keep_tables_with_mv_suffix():
+    table = Table("daily_mv", MetaData())
+    assert make_include_name()(table.name, "table", {}) is False
+    assert make_include_name(exclude_mv_pattern=None)(table.name, "table", {}) is True
+    assert make_include_object()(table, table.name, "table", True, None) is False
+    assert make_include_object(exclude_mv_pattern=None)(table, table.name, "table", True, None) is True
+
+
 @pytest.mark.parametrize(
     "kind,entity_type,options",
     [

@@ -1,4 +1,4 @@
-"""Autogenerate comparison of ClickHouse table options."""
+"""Autogenerate comparison of ClickHouse table and column options."""
 
 from __future__ import annotations
 
@@ -15,8 +15,11 @@ from alembic.autogenerate.api import AutogenContext
 from alembic.autogenerate.compare import comparators
 from alembic.operations import ops
 from alembic.util import CommandError, DispatchPriority
-from sqlalchemy import String, Table, bindparam, text
+from sqlalchemy import String, Table, bindparam, literal, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.sql.elements import TextClause
 
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import _ModifyClickHouseTableSettingsOp
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
@@ -28,6 +31,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
 from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, _database_name, with_internal_query_formats
 from clickhouse_connect.cc_sqlalchemy.sql import full_table
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper
+from clickhouse_connect.cc_sqlalchemy.sql.preparer import literal_dialect
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import split_top_level, walk_sql
 from clickhouse_connect.driver.binding import _format_identifier, _skip_quoted_token
 from clickhouse_connect.driver.common import unescape_identifier
@@ -39,6 +43,13 @@ logger = logging.getLogger("alembic.autogenerate.compare.clickhouse_table_option
 
 COMPARE_TABLE_OPTIONS_OPT = "clickhousedb_compare_table_options"
 _KEY_CLAUSES = ("order_by", "partition_by", "primary_key", "sample_by", "ttl")
+_COLUMN_OPTIONS = ("codec", "ttl", "alias", "materialized")
+_COLUMN_OPTION_FIELDS = {
+    "codec": "codec_expression",
+    "ttl": "ttl_expression",
+    "alias": "default_expression",
+    "materialized": "default_expression",
+}
 # Replication paths are deployment facts, not schema, and Cloud rewrites them.
 _DEPLOYMENT_ARGS = frozenset({"zk_path", "replica"})
 _ENGINE_FAMILY_PREFIXES = ("Shared", "Replicated")
@@ -60,17 +71,21 @@ _READONLY_SETTINGS = frozenset(
 )
 
 _Difference = tuple[str, str | None, str | None]
+# The last item is the server error that prevented normalization.
+_ColumnDifference = tuple[str, str | None, str | None, str | None]
 
 
 @dataclass(frozen=True)
 class TableOptionDrift:
-    """One table option whose declared value differs from the server."""
+    """One table or column option whose declared value differs from the server."""
 
     table_name: str
     schema: str | None
     option: str
     reflected: str | None
     declared: str | None
+    unverified_reason: str | None = None
+    """Server error that prevented normalization, or None when the difference was verified."""
 
     @property
     def qualified_name(self) -> str:
@@ -78,7 +93,7 @@ class TableOptionDrift:
 
 
 class UnsupportedTableChangeError(CommandError):
-    """Autogenerate found table option changes requiring an explicit migration."""
+    """Autogenerate found option changes requiring an explicit migration."""
 
     def __init__(self, drifts: Sequence[TableOptionDrift]) -> None:
         if not drifts:
@@ -88,10 +103,23 @@ class UnsupportedTableChangeError(CommandError):
 
     @staticmethod
     def _format(drifts: Sequence[TableOptionDrift]) -> str:
+        option_kind = "table or column options" if any(drift.option.startswith("column ") for drift in drifts) else "table options"
+        reasons = list(dict.fromkeys(drift.unverified_reason for drift in drifts if drift.unverified_reason))
+        verified = " or could not be verified" if reasons else ""
         lines = [
-            f"Table {drifts[0].qualified_name} declares table options that differ from the server; automatic migration is unsupported:"
+            f"Table {drifts[0].qualified_name} declares {option_kind} that differ from the server{verified}; "
+            "automatic migration is unsupported:"
         ]
-        lines.extend(f"  {drift.option}: server {drift.reflected!r}, model {drift.declared!r}" for drift in drifts)
+        lines.extend(
+            f"  {drift.option}: server {drift.reflected!r}, model {drift.declared!r}{' (unverified)' if drift.unverified_reason else ''}"
+            for drift in drifts
+        )
+        if reasons:
+            lines.append(
+                f"The server could not normalize the unverified options ({', '.join(reasons)}), so they were compared as text. "
+                "Run autogenerate as a user with readonly=2 and the CREATE TEMPORARY TABLE grant, "
+                "or declare each option exactly as the server stores it."
+            )
         lines.append(
             "Revert the model, or write an explicit migration for these changes. "
             f"Pass {COMPARE_TABLE_OPTIONS_OPT}=False to context.configure() to skip this check."
@@ -255,6 +283,147 @@ def _expressions_match(connection: Any, declared: str, reflected: str, *, ttl: b
     return formatted is not None and formatted[0] == formatted[1]
 
 
+def _grouping_matches(connection: Connection, declared: str, reflected: str) -> bool:
+    def without_parens(sql: str) -> str:
+        parens = {index for index, char, _ in walk_sql(sql) if char in "()"}
+        return normalize_expression("".join(" " if index in parens else char for index, char in enumerate(sql)))
+
+    if without_parens(declared) != without_parens(reflected):
+        return False
+    # The AST omits redundant parentheses but keeps operator grouping.
+    execution_options = with_internal_query_formats(text("")).get_execution_options()
+    try:
+        # LIMIT and FORMAT belong to the inner SELECT and stop the driver from appending them.
+        left, right = (
+            connection.exec_driver_sql(
+                f"EXPLAIN AST SELECT {sql.replace('%', '%%')}\nLIMIT 1 FORMAT TabSeparated", execution_options=execution_options
+            ).fetchall()
+            for sql in (declared, reflected)
+        )
+    except SQLAlchemyError as ex:
+        logger.warning("Server could not normalize column expressions %r and %r, comparing them textually: %s", declared, reflected, ex)
+        return False
+    return bool(left) and left == right
+
+
+def _server_error_name(ex: SQLAlchemyError) -> str:
+    orig = getattr(ex, "orig", None)
+    name, code = getattr(orig, "name", None), getattr(orig, "code", None)
+    if name and code is not None:
+        return f"{name}, code {code}"
+    return str(name or code or type(orig or ex).__name__)
+
+
+def _describe_column_options(connection: Connection, structure: Sequence[str]) -> tuple[dict[str, dict[str, str | None]], str | None]:
+    """Normalize column expressions and codec defaults, returning the server error name on failure."""
+    statement = text("DESCRIBE TABLE format(TSV, :structure, '')").bindparams(bindparam("structure", type_=String()))
+    try:
+        rows = connection.execute(with_internal_query_formats(statement), {"structure": ", ".join(structure)}).mappings()
+        return {row["name"]: {field: row.get(field) for field in _COLUMN_OPTION_FIELDS.values()} for row in rows}, None
+    except SQLAlchemyError as ex:
+        logger.warning("Server could not normalize column options, comparing them textually: %s", ex)
+        return {}, _server_error_name(ex)
+
+
+def _column_option_text(value: Any, name: str, dialect: Dialect, *, reflected: bool) -> str | None:
+    if value is None:
+        return None
+    if name == "codec":
+        return value if isinstance(value, str) else ", ".join(str(item) for item in value)
+    if reflected:
+        return value.text if isinstance(value, TextClause) else str(value)
+    clause = literal(value, type_=String()) if isinstance(value, str) else value
+    return str(clause.compile(dialect=dialect, compile_kwargs={"literal_binds": True, "include_table": False}))
+
+
+def _compare_column_options(
+    context: AutogenContext,
+    schema: str | None,
+    table_name: str,
+    declared: Table,
+    reflected: Table,
+) -> list[_ColumnDifference]:
+    reflected_columns = {column.name: column for column in reflected.columns}
+    source_columns = {column.name: column for column in declared.columns} | reflected_columns
+    connection = context.connection
+    dialect = literal_dialect(context.dialect)
+    differences: list[tuple[_Difference, tuple[str, str, str] | None]] = []
+    definitions: list[str] = []
+    synthetic_index = 0
+    for column in declared.columns:
+        previous = reflected_columns.get(column.name)
+        if column.system or previous is None:
+            continue
+        values = {option: ClickHouseDDLHelper.get_option(column, option) for option in _COLUMN_OPTIONS}
+        previous_values = {option: ClickHouseDDLHelper.get_option(previous, option) for option in _COLUMN_OPTIONS}
+        if values["materialized"] is not None:
+            values["alias"] = None
+        if not any(values[option] is not None or previous_values[option] is not None for option in _COLUMN_OPTIONS):
+            continue
+        if not context.run_name_filters(previous.name, "column", {"table_name": table_name, "schema_name": schema}):
+            continue
+        if not context.run_object_filters(column, column.name, "column", False, previous):
+            continue
+        pending: dict[str, tuple[str, str]] = {}
+        column_label = f"column {_format_identifier(column.name)}"
+        for option, value in values.items():
+            declared_text = _column_option_text(value, option, dialect, reflected=False)
+            reflected_text = _column_option_text(previous_values[option], option, dialect, reflected=True)
+            label = f"{column_label} {option}"
+            if declared_text is None or reflected_text is None:
+                if declared_text != reflected_text:
+                    differences.append(((label, reflected_text, declared_text), None))
+            elif normalize_expression(declared_text) != normalize_expression(reflected_text):
+                if connection is None:
+                    differences.append(((label, reflected_text, declared_text), None))
+                else:
+                    pending[option] = (declared_text, reflected_text)
+        if not pending:
+            continue
+
+        names: list[str] = []
+        column_types = (ClickHouseDDLHelper.effective_column_type(column), previous.type)
+        for side, column_type in enumerate(column_types):
+            name = f"_alembic_column_{synthetic_index}"
+            while name in source_columns:
+                synthetic_index += 1
+                name = f"_alembic_column_{synthetic_index}"
+            synthetic_index += 1
+            names.append(name)
+            clauses = [f"{name} {column_type.compile(dialect=dialect)}"]
+            for option in ("alias", "materialized", "codec", "ttl"):
+                if option in pending:
+                    expression = pending[option][side]
+                    clauses.append(f"CODEC({expression})" if option == "codec" else f"{option.upper()} {expression}\n")
+            definitions.append(" ".join(clauses))
+        for option, (declared_text, reflected_text) in pending.items():
+            differences.append(((f"{column_label} {option}", reflected_text, declared_text), (names[0], names[1], option)))
+
+    normalized: dict[str, dict[str, str | None]] = {}
+    error = None
+    if definitions and connection is not None:
+        # Expressions can reference columns by their original names.
+        structure = [
+            f"{_format_identifier(name)} {ClickHouseDDLHelper.effective_column_type(column).compile(dialect=dialect)}"
+            for name, column in source_columns.items()
+        ]
+        normalized, error = _describe_column_options(connection, structure + definitions)
+    drifts: list[_ColumnDifference] = []
+    for difference, keys in differences:
+        if keys is not None and connection is not None:
+            declared_name, reflected_name, option = keys
+            field = _COLUMN_OPTION_FIELDS[option]
+            left = normalized.get(declared_name, {}).get(field)
+            right = normalized.get(reflected_name, {}).get(field)
+            if left and right:
+                if normalize_expression(left) == normalize_expression(right):
+                    continue
+                if option != "codec" and _grouping_matches(connection, left, right):
+                    continue
+        drifts.append((*difference, error if keys is not None else None))
+    return drifts
+
+
 def _positional_arg_names(engine: TableEngine) -> list[str]:
     return [arg_name for arg_name in type(engine).arg_names if arg_name not in _DEPLOYMENT_ARGS]
 
@@ -390,24 +559,31 @@ def _compare_table_options(
     conn_table: Table | None,
     metadata_table: Table | None,
 ) -> None:
-    """Refuse engine and key drift, emit settings changes as MODIFY SETTING ops."""
+    """Refuse unsupported drift and emit settings changes as MODIFY SETTING ops."""
     if conn_table is None or metadata_table is None or not autogen_context.opts.get(COMPARE_TABLE_OPTIONS_OPT, True):
         return
     if ClickHouseDDLHelper.is_dictionary(metadata_table) or ClickHouseDDLHelper.is_dictionary(conn_table):
         return
     declared = _table_engine(metadata_table)
-    if declared is None:
-        return
-    reflected = _table_engine(conn_table)
-    connection = autogen_context.connection
-    if reflected is None or _engine_family(reflected.name) != _engine_family(declared.name):
-        raise UnsupportedTableChangeError(
-            [TableOptionDrift(table_name, schema, "engine", reflected.name if reflected else None, declared.name)]
-        )
-    changed, existing, readonly = _changed_settings(connection, declared, reflected)
-    differences = _compare_engine_args(connection, declared, reflected) + _compare_key_clauses(connection, declared, reflected) + readonly
-    if differences:
-        raise UnsupportedTableChangeError([TableOptionDrift(table_name, schema, *difference) for difference in differences])
+    differences: list[_Difference] = []
+    changed: dict[str, Any] = {}
+    existing: dict[str, Any] = {}
+    if declared is not None:
+        reflected = _table_engine(conn_table)
+        connection = autogen_context.connection
+        if reflected is None or _engine_family(reflected.name) != _engine_family(declared.name):
+            differences.append(("engine", reflected.name if reflected else None, declared.name))
+        else:
+            changed, existing, readonly = _changed_settings(connection, declared, reflected)
+            differences.extend(_compare_engine_args(connection, declared, reflected))
+            differences.extend(_compare_key_clauses(connection, declared, reflected))
+            differences.extend(readonly)
+    drifts = [TableOptionDrift(table_name, schema, *difference) for difference in differences]
+    if not ClickHouseDDLHelper.get_option(conn_table, "table_type"):
+        column_differences = _compare_column_options(autogen_context, schema, table_name, metadata_table, conn_table)
+        drifts.extend(TableOptionDrift(table_name, schema, *difference) for difference in column_differences)
+    if drifts:
+        raise UnsupportedTableChangeError(drifts)
     if changed:
         logger.info("Detected changed table settings on %r", table_name)
         modify_table_ops.ops.append(_ModifyClickHouseTableSettingsOp(table_name, changed, schema=schema, existing_settings=existing))

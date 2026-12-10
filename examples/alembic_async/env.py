@@ -40,6 +40,7 @@ def do_run_migrations(connection: Connection) -> None:
         include_schemas=True,
         include_name=ch_alembic.make_include_name(
             include_schemas=frozenset({default_schema}),
+            exclude_mv_pattern=None,
             default_schema=default_schema,
         ),
         compare_server_default=True,
