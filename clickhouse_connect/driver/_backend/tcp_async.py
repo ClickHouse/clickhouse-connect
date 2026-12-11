@@ -21,6 +21,7 @@ from clickhouse_connect.driver import tzutil
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
 from clickhouse_connect.driver._backend.tcpcommon import (
     _CLIENT_SET_EXCLUSIONS,
+    _NETWORK_COMPRESSION_METHOD,
     ConnectionState,
     _Exchange,
     _output_clause,
@@ -39,6 +40,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     create_engine,
     engine_factory,
     fold_event,
+    is_compression_setting_rejection,
     queue_query,
     read_columns,
     render_command,
@@ -231,6 +233,7 @@ class TcpAsyncBackend:
         self._active: _AsyncExchange | None = None
         self._connection: _Connection | None = None
         self._settings: dict[str, str] = {}
+        self._automatic_response_method = False
         self._builtin_settings: frozenset[str] = frozenset()
         self._session_database: _UseTarget | None = None
 
@@ -658,17 +661,32 @@ class TcpAsyncBackend:
                     blocks.append(block[0])
 
     async def _apply_client_settings(self, exchange: _AsyncExchange, conn: _Connection) -> None:
-        if conn.pending_settings:
-            settings, conn.pending_settings = conn.pending_settings, {}
-            try:
-                if conn.default_database is None and conn.database is None:
-                    await self._learn_default_database(exchange, conn)
+        if not conn.pending_settings:
+            return
+        settings, conn.pending_settings = conn.pending_settings, {}
+        automatic = settings.pop(_NETWORK_COMPRESSION_METHOD, None) if self._automatic_response_method else None
+        try:
+            if conn.default_database is None and conn.database is None:
+                await self._learn_default_database(exchange, conn)
+            if automatic is not None:
+                try:
+                    await self._control_query(exchange, conn, client_set_statement({_NETWORK_COMPRESSION_METHOD: automatic}))
+                except DatabaseError as ex:
+                    if not is_compression_setting_rejection(ex):
+                        raise
+                    logger.debug("ClickHouse rejected the automatic network_compression_method setting (code %s).", ex.code)
+                    if self._automatic_response_method:
+                        del self._settings[_NETWORK_COMPRESSION_METHOD]
+                        self._automatic_response_method = False
+                    if not exchange.completed or conn.dead:
+                        raise
+            if settings:
                 await self._control_query(exchange, conn, client_set_statement(settings))
-            except BaseException:
-                exchange.completed = False
-                raise
-            if "session_timezone" in settings:
-                conn.session_timezone = settings["session_timezone"]
+        except BaseException:
+            exchange.completed = False
+            raise
+        if "session_timezone" in settings:
+            conn.session_timezone = settings["session_timezone"]
 
     async def _select_database(self, exchange: _AsyncExchange, conn: _Connection, database: str | None) -> None:
         fallback = self._session_database
@@ -957,7 +975,7 @@ class TcpAsyncBackend:
     ) -> io.IOBase:
         raise _unsupported("raw streams")
 
-    def set_client_setting(self, key: str, value: str) -> None:
+    def set_client_setting(self, key: str, value: str, *, automatic: bool = False) -> None:
         validate_client_setting(key, value)
         if self._active is not None or self._connection is not None:
             try:
@@ -965,6 +983,8 @@ class TcpAsyncBackend:
             except RuntimeError as ex:
                 raise ProgrammingError("Call set_client_setting on the event loop that owns the TCP client.") from ex
         self._settings[key] = value
+        if key == _NETWORK_COMPRESSION_METHOD:
+            self._automatic_response_method = automatic
         if key == "quota_key":
             self._hello["quota_key"] = value
         if self._connection is not None and key not in _CLIENT_SET_EXCLUSIONS:
