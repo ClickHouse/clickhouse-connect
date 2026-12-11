@@ -1,8 +1,10 @@
 import asyncio
+import logging
 import ssl
 import subprocess
 import sys
 from datetime import timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import certifi
@@ -16,7 +18,7 @@ from clickhouse_connect.driver._backend.orchestration import InitializationResul
 from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
 from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.buffer import ResponseBuffer
-from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DatabaseError, NotSupportedError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.models import SettingDef
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.transform import NativeTransform
@@ -32,6 +34,7 @@ from clickhouse_connect.driver.transform import NativeTransform
         ({"dsn": "tcp://user_1:p%40ss@host:19000/db%2Dname"}, ("host", 19000, "user_1", "p@ss", "db-name")),
         ({"dsn": "tcp://host?database=db_79"}, ("host", 9000, "default", "", "db_79")),
         ({"dsn": "tcp://host"}, ("host", 9000, "default", "", None)),
+        ({"dsn": "https://host", "interface": "tcp"}, ("host", 9000, "default", "", None)),
     ],
 )
 def test_tcp_selection(monkeypatch, options, expected):
@@ -163,13 +166,17 @@ def test_create_ssl_context(monkeypatch, verify, ca_cert, expected):
     context = ssl.create_default_context()
     loaded = []
     client_chain = []
-    monkeypatch.setattr(ssl, "create_default_context", lambda: context)
-    monkeypatch.setattr(context, "load_verify_locations", loaded.append)
+
+    def create_default_context(*args, cafile=None):
+        loaded.append(cafile)
+        return context
+
+    monkeypatch.setattr(ssl, "create_default_context", create_default_context)
     monkeypatch.setattr(context, "load_cert_chain", lambda *args: client_chain.append(args))
     assert _create_ssl_context(verify, ca_cert, "test-cert", "test-key") is context
     assert context.check_hostname is expected
     assert context.verify_mode == (ssl.CERT_REQUIRED if expected else ssl.CERT_NONE)
-    assert loaded == ([certifi.where() if ca_cert == "certifi" else ca_cert] if expected else [])
+    assert loaded == [(certifi.where() if ca_cert == "certifi" else ca_cert) if expected else None]
     assert client_chain == [("test-cert", "test-key")]
 
 
@@ -283,13 +290,14 @@ def test_tcp_ignored_options_warn_once(monkeypatch, caplog):
 @pytest.mark.parametrize(
     "compress,expected",
     [
-        (True, (True, None)),
-        (False, (False, None)),
-        (None, (False, None)),
-        ("", (False, None)),
-        ("false", (False, None)),
-        ("lz4", (True, "LZ4")),
-        ("zstd", (True, "ZSTD")),
+        (True, (True, "ZSTD", False)),
+        ("true", (True, "ZSTD", False)),
+        (False, (False, None, False)),
+        (None, (False, None, False)),
+        ("", (False, None, False)),
+        ("false", (False, None, False)),
+        ("lz4", (True, "LZ4", True)),
+        ("zstd", (True, "ZSTD", True)),
         ("LZ4", None),
         ("gzip", None),
     ],
@@ -309,12 +317,12 @@ def tcp_engine(monkeypatch, request):
     def create_engine(**kwargs):
         engine_args.append(kwargs)
 
-    def connect(backend):
+    def connect(backend, _exchange):
         tcpcommon.create_engine(backend._engine, backend._hello)
-        return 54460
+        return SimpleNamespace(revision=54460)
 
-    async def connect_async(backend):
-        return connect(backend)
+    async def connect_async(backend, exchange):
+        return connect(backend, exchange)
 
     server_settings = {}
 
@@ -323,14 +331,25 @@ def tcp_engine(monkeypatch, request):
 
     if request.param == "async":
         monkeypatch.setattr(tcp_async, "engine_factory", lambda: create_engine)
-        monkeypatch.setattr(tcp_async.TcpAsyncBackend, "connect", connect_async)
+        monkeypatch.setattr(tcp_async.TcpAsyncBackend, "_ensure_connection", connect_async)
         monkeypatch.setattr(_asyncbackendclient, "run_async", discover_async)
         return lambda **options: asyncio.run(get_async_client(**options)), engine_args, server_settings
 
     monkeypatch.setattr(tcp_sync, "engine_factory", lambda: create_engine)
-    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "connect", connect)
+    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_ensure_connection", connect)
     monkeypatch.setattr(TcpClient, "_init_common_settings", lambda client, _: client.server_settings.update(server_settings))
     return get_client, engine_args, server_settings
+
+
+def test_tcp_ca_cert_replaces_system_store(monkeypatch, tmp_path, tcp_engine):
+    ca_cert = str(Path(__file__).resolve().parents[3] / ".docker/clickhouse/single_node_tls/certificates/ca.crt")
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    factory, _, _ = tcp_engine
+    client = factory(interface="tcps", ca_cert=ca_cert, native_codec="python")
+    context = client._backend._ssl_context
+    expected = ssl.create_default_context(cafile=ca_cert)
+    assert set(context.get_ca_certs(binary_form=True)) == set(expected.get_ca_certs(binary_form=True))
 
 
 @pytest.mark.parametrize(
@@ -399,10 +418,10 @@ def test_tcp_ping_rejects_nonpositive_timeout(timeout, tcp_engine, monkeypatch):
     def unexpected_connection(*_args):
         pytest.fail("Ping tried to acquire a connection for an invalid timeout")
 
-    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_acquire", unexpected_connection)
-    monkeypatch.setattr(tcp_async.TcpAsyncBackend, "_acquire", unexpected_connection)
     factory, _, _ = tcp_engine
     client = factory(interface="tcp", native_codec="python")
+    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_acquire", unexpected_connection)
+    monkeypatch.setattr(tcp_async.TcpAsyncBackend, "_acquire", unexpected_connection)
     with pytest.raises(ProgrammingError, match="ping timeout must be greater than zero"):
         if isinstance(client, TcpAsyncClient):
             asyncio.run(client.ping(timeout))
@@ -411,29 +430,153 @@ def test_tcp_ping_rejects_nonpositive_timeout(timeout, tcp_engine, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "compress,current,readonly,settings,expected,warns",
+    "compress,current,readonly,settings,expected,levels",
     [
-        ("zstd", "LZ4", 0, {}, "ZSTD", False),
-        ("zstd", "LZ4", 1, {}, None, True),
-        ("zstd", "LZ4", 1, {"network_compression_method": "LZ4"}, None, False),
-        ("zstd", "ZSTD", 0, {}, None, False),
-        ("zstd", "ZSTD", 1, {}, None, False),
-        ("zstd", "ZSTD", 0, {"network_compression_method": "LZ4"}, "LZ4", False),
-        ("lz4", "ZSTD", 0, {}, "LZ4", False),
-        ("lz4", "ZSTD", 1, {}, None, True),
-        ("lz4", "lz4", 1, {}, None, False),
-        ("true", "ZSTD", 0, {}, None, False),
+        ("zstd", "LZ4", 0, {}, "ZSTD", []),
+        ("zstd", "LZ4", 1, {}, None, [logging.WARNING]),
+        ("zstd", "LZ4", 1, {"network_compression_method": "LZ4"}, None, []),
+        ("zstd", "ZSTD", 0, {}, None, []),
+        ("zstd", "ZSTD", 1, {}, None, []),
+        ("zstd", "ZSTD", 0, {"network_compression_method": "LZ4"}, "LZ4", []),
+        ("lz4", "ZSTD", 0, {}, "LZ4", []),
+        ("lz4", "ZSTD", 1, {}, None, [logging.WARNING]),
+        ("lz4", "lz4", 1, {}, None, []),
+        (True, "LZ4", 0, {}, "ZSTD", []),
+        ("true", "LZ4", 0, {}, "ZSTD", []),
+        (True, "LZ4", 1, {}, None, [logging.DEBUG]),
+        (True, "LZ4", 1, {"network_compression_method": "LZ4"}, None, []),
+        (True, "ZSTD", 0, {}, None, []),
+        (False, "LZ4", 0, {}, None, []),
     ],
 )
-def test_tcp_response_method_setting(compress, current, readonly, settings, expected, warns, tcp_engine, caplog):
+def test_tcp_response_method_setting(compress, current, readonly, settings, expected, levels, tcp_engine, caplog):
     name = "network_compression_method"
     factory, engine_args, server_settings = tcp_engine
     server_settings[name] = SettingDef(name, current, readonly)
-    client = factory(dsn=f"tcp://localhost?compress={compress}", native_codec="python", settings=settings)
+    if isinstance(compress, str):
+        options = {"dsn": f"tcp://localhost?compress={compress}"}
+    elif compress is True:
+        options = {"interface": "tcp"}
+    else:
+        options = {"interface": "tcp", "compress": False}
+    caplog.set_level(logging.DEBUG, logger=TcpClient.__module__)
+    caplog.set_level(logging.DEBUG, logger=TcpAsyncClient.__module__)
+    client = factory(**options, native_codec="python", settings=settings)
     assert client.get_client_setting(name) == expected
-    warnings = [message for message in caplog.messages if name in message]
-    assert len(warnings) == int(warns)
-    assert engine_args[0].get("compression") is True
+    assert [record.levelno for record in caplog.records if record.name == type(client).__module__ and name in record.getMessage()] == levels
+    assert engine_args[0].get("compression") is (compress is not False)
+
+
+@pytest.mark.parametrize(
+    "compress,rejection,setting,expected_error",
+    [
+        (True, DatabaseError("codec rejected", code=452), "network_compression_method", None),
+        (True, DatabaseError("codec rejected", code=164), "network_compression_method", None),
+        ("zstd", DatabaseError("codec rejected", code=452), "network_compression_method", DatabaseError),
+        (True, DatabaseError("codec rejected", code=452), "max_threads", DatabaseError),
+        (True, DatabaseError("codec rejected", code=27), "network_compression_method", DatabaseError),
+        (True, tcpcommon._TransportError("codec rejected"), "network_compression_method", OperationalError),
+    ],
+    ids=["default", "default-readonly", "explicit", "user-setting", "unrelated", "transport"],
+)
+def test_tcp_response_method_set_error(compress, rejection, setting, expected_error, tcp_engine, monkeypatch, caplog):
+    factory, _, server_settings = tcp_engine
+    name = "network_compression_method"
+    server_settings.update({name: SettingDef(name, "LZ4", 0), "max_threads": SettingDef("max_threads", "8", 0)})
+    applied = []
+    submitted = []
+    connections = []
+    retired = []
+
+    def execute(sql):
+        submitted.append(sql)
+        if setting in sql:
+            raise rejection
+        applied.append(sql)
+
+    def connection(backend, exchange):
+        conn = backend._connection
+        if conn is None:
+
+            def retire():
+                retired.append(conn)
+
+            conn = SimpleNamespace(
+                engine=SimpleNamespace(query=queue, reusable=True),
+                database=None,
+                dead=False,
+                revision=54460,
+                default_database=tcpcommon._UseTarget("default"),
+                pending_settings=dict(backend._settings),
+                close=retire,
+                read_timer=None,
+                reader_task=None,
+                writer=SimpleNamespace(transport=SimpleNamespace(abort=retire), get_extra_info=lambda _: None),
+            )
+            backend._connection = conn
+            connections.append(conn)
+        exchange.completed = True
+        return conn
+
+    queued = []
+
+    def queue(sql, *_args):
+        queued.append(sql)
+
+    def read_packets(_backend, _exchange, _conn):
+        try:
+            execute(queued.pop())
+        except DatabaseError as ex:
+            yield "Exception", (ex.code, "DB::Exception", str(ex))
+        else:
+            yield "EndOfStream", None
+
+    def connect(backend, exchange, _timeout=None):
+        conn = connection(backend, exchange)
+        backend._apply_client_settings(exchange, conn)
+        return conn
+
+    async def connect_async(backend, exchange, _timeout=None):
+        conn = connection(backend, exchange)
+        await backend._apply_client_settings(exchange, conn)
+        return conn
+
+    async def control_query(_backend, exchange, _conn, sql):
+        exchange.completed = True
+        execute(sql)
+        return []
+
+    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_ensure_connection", connect)
+    monkeypatch.setattr(tcp_async.TcpAsyncBackend, "_ensure_connection", connect_async)
+    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_send", lambda *_: None)
+    monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_read_packets", read_packets)
+    monkeypatch.setattr(tcp_async.TcpAsyncBackend, "_control_query", control_query)
+
+    options = {"interface": "tcp", "compress": compress, "native_codec": "python", "settings": {"max_threads": 3}}
+    if expected_error is not None:
+        with pytest.raises(expected_error, match="codec rejected"):
+            factory(**options)
+        assert sum(setting in sql for sql in submitted) == 1
+        return
+
+    with caplog.at_level(logging.DEBUG):
+        client = factory(**options)
+    assert client.get_client_setting(name) is None
+    assert client.get_client_setting("max_threads") == "3"
+    user_set = tcpcommon.client_set_statement({"max_threads": "3"})
+    codec_set = tcpcommon.client_set_statement({name: "ZSTD"})
+    assert applied == [user_set]
+    assert submitted == [codec_set, user_set]
+    assert len(connections) == 1
+    assert not retired
+    assert [record.levelno for record in caplog.records if name in record.getMessage()] == [logging.DEBUG]
+    if isinstance(client, TcpAsyncClient):
+        client._backend._discard()
+        asyncio.run(client._backend.connect())
+    else:
+        client.close_connections()
+        client._backend.connect()
+    assert submitted == [codec_set, user_set, user_set]
 
 
 @pytest.mark.parametrize("block_info,use_numpy", [(False, False), (True, True)])

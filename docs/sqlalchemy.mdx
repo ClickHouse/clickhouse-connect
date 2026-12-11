@@ -23,7 +23,7 @@ Create an engine with either the `clickhousedb://` or `clickhousedb+connect://` 
 from sqlalchemy import create_engine, text
 
 engine = create_engine(
-    "clickhousedb://user:password@host:8123/mydb?compression=zstd"
+    "clickhousedb://user:password@host:8443/mydb?compression=zstd"
 )
 
 with engine.connect() as conn:
@@ -60,7 +60,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 async def main():
     engine = create_async_engine(
-        "clickhousedb+async://user:password@host:8123/mydb"
+        "clickhousedb+async://user:password@host:8443/mydb"
     )
     try:
         async with engine.connect() as conn:
@@ -177,7 +177,7 @@ SQLAlchemy normally renders client-side parameters. Opt in to ClickHouse server-
 
 ```python
 engine = create_engine(
-    "clickhousedb://user:password@host:8123/mydb",
+    "clickhousedb://user:password@host:8443/mydb",
     server_side_params=True,
 )
 ```

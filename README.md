@@ -50,6 +50,7 @@ versions of Superset, please use clickhouse-connect v0.5.25.
 
 When creating a Superset Data Source, either use the provided connection dialog, or a SqlAlchemy DSN in the form
 `clickhousedb://{username}:{password}@{host}:{port}`.
+For a remote server, use its HTTPS port and append `?secure=true`.
 
 ### SQLAlchemy Implementation
 
