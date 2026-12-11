@@ -1,4 +1,5 @@
 import os
+import ssl
 
 import pytest
 
@@ -51,3 +52,24 @@ def test_mutual_tls(client_factory, call):
         database="default",
     )
     assert call(client.command, "SELECT user()") == "cert_user"
+
+
+@pytest.mark.skipif(not hasattr(ssl.SSLSocket, "group"), reason="SSLSocket.group() requires Python 3.15 or later")
+@pytest.mark.skipif(ssl.OPENSSL_VERSION_INFO < (3, 5), reason="X25519MLKEM768 requires OpenSSL 3.5 or later")
+def test_hybrid_tls_key_exchange(client_factory, call, monkeypatch):
+    if not coerce_bool(os.environ.get("CLICKHOUSE_CONNECT_TEST_TLS", "False")):
+        pytest.skip("TLS tests not enabled")
+    tls = []
+    for name in ("wrap_socket", "wrap_bio"):
+        original = getattr(ssl.SSLContext, name)
+
+        def record(context, *args, _original=original, **kwargs):
+            connection = _original(context, *args, **kwargs)
+            if connection.server_hostname == host:
+                tls.append(connection)
+            return connection
+
+        monkeypatch.setattr(ssl.SSLContext, name, record)
+    client = client_factory(interface="https", host=host, port=10843, ca_cert=f"{cert_dir}ca.crt", database="default")
+    assert call(client.command, "SELECT 1") == 1
+    assert {connection.group() for connection in tls} == {"X25519MLKEM768"}
