@@ -283,6 +283,16 @@ class TcpAsyncBackend:
         conn, self._connection = self._connection, None
         if conn is not None:
             self._stop_reader(conn)
+            sock = conn.writer.get_extra_info("socket")
+            if sock is not None:
+                # Abort can defer closing the socket until the loop runs again.
+                with suppress(OSError):
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except TypeError:
+                        # uvloop requires a socket duplicate for shutdown.
+                        with sock.dup() as raw_socket:
+                            raw_socket.shutdown(socket.SHUT_RDWR)
             conn.writer.transport.abort()
 
     @staticmethod
