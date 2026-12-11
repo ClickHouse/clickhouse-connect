@@ -20,7 +20,8 @@ ClickHouse Connect uses the ClickHouse HTTP interface for maximum compatibility.
 in-process engine with `get_client(interface='chdb')`. Install it with `pip install clickhouse-connect[chdb]`.
 An experimental native TCP interface is available with `get_client(interface='tcp')` and
 `get_async_client(interface='tcp')`. It needs
-`clickhouse-connect-core` 0.3.0 or later, which `pip install clickhouse-connect[tcp]` installs.
+`clickhouse-connect-core` 0.3.0 or later, which `pip install "clickhouse-connect[tcp]"` installs.
+See the [native TCP quickstart](docs/index.mdx#native-tcp-interface) for a complete insert and query example.
 
 ### Installation
 
