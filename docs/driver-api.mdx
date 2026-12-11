@@ -29,7 +29,7 @@ Use `clickhouse_connect.get_client` for a synchronous client or await `clickhous
 | `access_token` | str or None | `None` | ClickHouse Cloud JWT access token. Mutually exclusive with `token_provider` and user/password authentication. |
 | `token_provider` | callable or None | `None` | Supplies the initial JWT and refreshes it after authentication failures. `get_async_client` also accepts async providers. See [HTTP retries](#http-retries). |
 | `database` | str or None | User default | Default database. Passing `None` requests the server default for the user. |
-| `secure` | bool, int, str, or None | `False` | Select HTTPS when `interface` is not set, or TLS when `interface="tcp"`. True values are `True`, `1`, `"1"`, `"on"`, `"true"`, `"y"`, and `"yes"`. False values are `False`, `0`, `"0"`, `"off"`, `"false"`, `"n"`, `"no"`, and `None`. Strings ignore case and surrounding spaces. Other values raise `ProgrammingError`. `interface="https"` also selects HTTPS, as do an `https://` DSN and ports 443 and 8443 when `interface` is not set. See [Native TCP interface](#native-tcp-interface) for native TLS options. |
+| `secure` | bool, int, str, or None | `False` | Select HTTPS when `interface` is not set, or TLS when `interface="tcp"`. A client given only a host uses HTTP on port 8123. Set `secure=True` for remote servers. True values are `True`, `1`, `"1"`, `"on"`, `"true"`, `"y"`, and `"yes"`. False values are `False`, `0`, `"0"`, `"off"`, `"false"`, `"n"`, `"no"`, and `None`. Strings ignore case and surrounding spaces. Other values raise `ProgrammingError`. `interface="https"` also selects HTTPS, as do an `https://` DSN and ports 443 and 8443 when `interface` is not set. See [Native TCP interface](#native-tcp-interface) for native TLS options. |
 | `dsn` | str or None | `None` | Connection URL. An `https://` DSN selects HTTPS unless you pass `interface`. Explicit keyword arguments take precedence over values parsed from the DSN. Percent-encode reserved characters in credentials and database names. |
 | `settings` | dict or None | `None` | ClickHouse settings applied to every request made by the client. |
 | `headers` | dict or None | `None` | HTTP headers applied to every request, including client initialization. User headers are applied after driver defaults and can override them. |
@@ -245,7 +245,7 @@ These features raise `NotSupportedError`:
 - the `role` setting and a per-call `quota_key` setting
 - `FORMAT` and `INTO OUTFILE` clauses in `command`
 
-The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy dialect raises `NotSupportedError` when opening a TCP connection.
+The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9440/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy dialect raises `NotSupportedError` when opening a TCP connection.
 
 A TCP client has one connection. Calls wait for the current operation to finish, with no limit on that wait. While a streaming result is open, other queries, commands, and inserts on the same client raise `ProgrammingError`, and `ping` returns `False`. Consume or close the stream first. If the client has not finished reading the response when you close a stream, it closes the connection. The next call opens a new one.
 
@@ -327,6 +327,7 @@ import clickhouse_connect
 # Create once at startup
 client = clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
 )
@@ -346,6 +347,7 @@ Avoid creating clients repeatedly:
 for i in range(1000):
     client = clickhouse_connect.get_client(
         host="my-host",
+        secure=True,
         username="default",
         password="password",
     )
@@ -368,6 +370,7 @@ import threading
 # Option 1: Disable sessions (recommended for shared clients)
 client = clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
     autogenerate_session_id=False,
@@ -394,6 +397,7 @@ def worker(thread_id):
     # Each thread gets its own client with isolated session
     client = clickhouse_connect.get_client(
         host="my-host",
+        secure=True,
         username="default",
         password="password",
     )
@@ -409,6 +413,7 @@ Always close clients at shutdown. For the synchronous HTTP client, `client.close
 ```python
 client = clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
 )
@@ -423,6 +428,7 @@ Or use a context manager:
 ```python
 with clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
 ) as client:
