@@ -50,6 +50,7 @@ _ASYNC_CONNECTOR_OPTIONS = frozenset({"connector_limit", "connector_limit_per_ho
 _ASYNC_CONNECTOR_INT_OPTIONS = frozenset({"connector_limit", "connector_limit_per_host"})
 _ASYNC_CONNECTOR_FLOAT_OPTIONS = frozenset({"keepalive_timeout"})
 _NO_OPTIONS: frozenset[str] = frozenset()
+_TLS_OPTIONS = ("ca_cert", "client_cert", "client_cert_key", "server_host_name", "tls_mode", "verify")
 
 
 def __getattr__(name):
@@ -95,11 +96,13 @@ def _parse_connection_params(
         database = None
     if interface and interface.lower() in ("tcp", "tcps"):
         interface = interface.lower()
+    https_dsn = False
     if dsn:
         parsed = urlparse(dsn)
+        https_dsn = parsed.scheme == "https"
         if parsed.scheme in ("tcp", "tcps") and (not interface or interface == "tcp"):
             interface = parsed.scheme
-        elif parsed.scheme == "https" and not interface:
+        elif https_dsn and not interface:
             interface = "https"
         username = username or _unquote(parsed.username)
         password = password or _unquote(parsed.password) or ""
@@ -132,6 +135,21 @@ def _parse_connection_params(
         username = "default"
     if "compression" in kwargs and "compress" not in kwargs:
         kwargs["compress"] = kwargs.pop("compression")
+
+    if interface == "http":
+        # Both HTTP factories apply generic_args after the DSN and keyword arguments.
+        options = {**kwargs, **(generic_args or {})}
+        tls_options = [name for name in ("ca_cert", "client_cert", "client_cert_key", "tls_mode") if options.get(name) is not None]
+        if options.get("verify") is not None:
+            try:
+                _parse_bool_option("verify", options["verify"], default=True)
+            except ProgrammingError:
+                tls_options.append("verify")
+        if tls_options:
+            logger.warning('TLS options are set on an HTTP connection: %s. Set interface="https" to use TLS.', ", ".join(tls_options))
+        if use_tls or https_dsn:
+            reason = "secure=True" if use_tls else "an https:// DSN"
+            logger.warning('The connection uses HTTP despite %s. Set interface="https" to use HTTPS.', reason)
 
     return host, username, password, port, database, interface
 
@@ -297,7 +315,7 @@ def _tcp_client_args(
     for name, value in kwargs.items():
         if name.startswith("ch_"):
             tcp_settings[name[3:]] = value
-        elif interface == "tcp" and name in ("verify", "ca_cert", "client_cert", "client_cert_key", "server_host_name", "tls_mode"):
+        elif interface == "tcp" and name in _TLS_OPTIONS:
             if value is not None and (name != "verify" or value is not True):
                 ignored.add(name)
         elif name in client_params and name not in ("host", "port", "username", "password", "database", "settings"):
@@ -726,7 +744,7 @@ async def create_async_client(
         )
 
     host, username, password, port, database, interface = _parse_connection_params(
-        host, username, password, port, database, interface, secure, dsn, kwargs
+        host, username, password, port, database, interface, secure, dsn, kwargs, generic_args
     )
     dsn_connector_options = {name: kwargs.pop(name, None) for name in _ASYNC_CONNECTOR_OPTIONS}
     headers = _pop_headers_arg(headers, kwargs)
