@@ -103,7 +103,7 @@ Groups = X25519MLKEM768
 
 ### Settings argument {#settings-argument}
 
-Finally, the `settings` argument to `get_client` is used to pass additional ClickHouse settings to the server for each client request. Note that in most cases, users with *readonly*=*1* access can't alter settings sent with a query, so ClickHouse Connect will drop such settings in the final request and log a warning. The following settings apply only to HTTP queries/sessions used by ClickHouse Connect, and aren't documented as general ClickHouse settings.
+Pass `settings` to `get_client` to configure ClickHouse settings for the client. ClickHouse can restrict changes to settings for read-only users. See [Native TCP sessions](#tcp-sessions-and-reconnects) for how TCP applies settings. The following table describes transport options as used by the HTTP interface.
 
 | Setting | Description |
 |---------|-------------|
@@ -186,15 +186,33 @@ The default is an in-memory database. Pass `path="/data/my_chdb"` or use `dsn="c
 
 Both client factories support the ClickHouse native TCP protocol. Select it with `interface="tcp"` or a `tcp://` DSN. The default port is 9000. Enable TLS with the `secure=True` keyword argument, `interface="tcps"`, or a `tcps://` DSN. TLS defaults to port 9440, the native port on ClickHouse Cloud. Port 9440 always selects TLS, even with `secure=False`.
 
+Run `pip install "clickhouse-connect[tcp]"` with a driver release that includes TCP support. The extra requires `clickhouse-connect-core` 0.3.0 or later. Both TCP clients work without `aiohttp`. Without a compatible core, client creation raises `ImportError`.
+
+The local examples assume the `default` user can connect without a password. See the [TCP quickstart](/integrations/python#native-tcp-interface) for local server setup.
+
 ```python
 import clickhouse_connect
 
-with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
-    result = client.query("SELECT number FROM numbers(3)")
-    print(result.result_rows)
-    # Output: [(0,), (1,), (2,)]
+with clickhouse_connect.get_client(dsn="tcp://default@localhost:9000/default") as client:
+    print(client.query("SELECT 13 AS value").first_row)
+    # Output: (13,)
+```
 
-client = clickhouse_connect.get_client(dsn="tcp://default:password@localhost:9000/default")
+For ClickHouse Cloud, set `CLICKHOUSE_HOST`, `CLICKHOUSE_USER`, and `CLICKHOUSE_PASSWORD` from your service connection details.
+
+```python
+import os
+
+import clickhouse_connect
+
+with clickhouse_connect.get_client(
+    interface="tcps",
+    host=os.environ["CLICKHOUSE_HOST"],
+    username=os.environ["CLICKHOUSE_USER"],
+    password=os.environ["CLICKHOUSE_PASSWORD"],
+) as client:
+    print(client.query("SELECT 13 AS value").first_row)
+    # Output: (13,)
 ```
 
 Use `get_async_client` to query over TCP in an asyncio application.
@@ -207,8 +225,9 @@ import clickhouse_connect
 
 async def main():
     async with await clickhouse_connect.get_async_client(host="localhost", interface="tcp") as client:
-        result = await client.query("SELECT 1")
-        print(result.result_rows)
+        async with await client.query_rows_stream("SELECT number FROM numbers(3)") as rows:
+            async for row in rows:
+                print(row[0])
 
 
 asyncio.run(main())
@@ -216,7 +235,7 @@ asyncio.run(main())
 
 A `tcp://` DSN without `interface` returns the TCP client at runtime but is typed as `AsyncClient`. Pass `interface="tcp"` or `"tcps"` to get the TCP client type.
 
-The TCP interface needs `clickhouse-connect-core` 0.3.0 or later. Install it with `pip install "clickhouse-connect[tcp]"`. Both TCP clients work without `aiohttp`. Without a compatible core, client creation raises `ImportError`. TCP clients use the [Rust codec](/integrations/language-clients/python/rust-codec) unless you pass `native_codec="python"`. The `native_codec` common setting and environment variable do not change this default.
+TCP clients use the [Rust codec](/integrations/language-clients/python/rust-codec) unless you pass `native_codec="python"`. The `native_codec` common setting and environment variable do not change this default.
 
 <Note>
 The TCP interface is experimental. While it is experimental, these behaviors may change in a minor release: defaults such as compression, `command()` result rendering, error naming, and reconnect behavior.
@@ -226,7 +245,7 @@ The TCP interface is experimental. While it is experimental, these behaviors may
 
 TCP clients support `query`, `query_np`, `query_df`, their streaming variants, `insert`, `insert_df`, `command`, `ping`, client settings, and server-side and client-side parameters. `INSERT ... VALUES` and `INSERT ... SELECT` statements work through `command` and `query`.
 
-Both factories accept these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `compress`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. Other arguments, such as `session_id`, `headers`, `pool_mgr`, and the HTTP connector limits, are ignored with a logged warning. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
+Both factories accept these options for TCP: `host`, `port`, `username`, `password`, `database`, `settings`, `dsn`, `connect_timeout`, `send_receive_timeout`, `query_limit`, `query_retries`, `client_name`, `quota_key`, `compress`, `native_codec`, `tz_source`, `tz_mode`, `show_clickhouse_errors`, and `rename_response_column`. Keyword arguments with a `ch_` prefix become client settings, as do DSN query parameters and `generic_args` entries that are not client options. Other arguments, such as `session_id`, `headers`, `pool_mgr`, and the HTTP connector limits, are ignored with a logged warning. TCP also ignores HTTP headers supplied in per-call `transport_settings`. A quota key, from the `quota_key` argument or client setting, is sent when the connection opens.
 
 Compression is on by default. `compress=True` requests ZSTD for responses. If the user cannot change `network_compression_method` or a constraint rejects ZSTD, the client keeps the server's codec without a warning. The built-in server default is LZ4 before ClickHouse 26.9 and ZSTD from 26.9. `compress="lz4"` and `compress="zstd"` request a specific response codec. If the setting is unavailable or read-only, the client keeps the server's codec and logs one warning. If a constraint rejects the requested codec, the client raises the server error. `compress="lz4"` can be faster on local or same-region networks. Compressed uploads always use LZ4. An explicit `network_compression_method` value in `settings`, a `ch_` argument, or the DSN takes priority.
 
@@ -245,9 +264,9 @@ These features raise `NotSupportedError`:
 - `raw_query`, `raw_stream`, and the Arrow query methods
 - external data and `command` with `data`
 - the `role` setting and a per-call `quota_key` setting
-- `FORMAT` and `INTO OUTFILE` clauses in `command`
+- output `FORMAT` and `INTO OUTFILE` clauses in `command`
 
-The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9440/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy dialect raises `NotSupportedError` when opening a TCP connection.
+The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through. Install `clickhouse-connect[sqlalchemy,tcp]` to use both extras. A local SQLAlchemy URL is `clickhousedb://default@localhost:9000/default?interface=tcp`. For TLS, use a URL such as `clickhousedb://user:password@host:9440/default?interface=tcps`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy dialect raises `NotSupportedError` when opening a TCP connection.
 
 A TCP client has one connection. Calls wait for the current operation to finish, with no limit on that wait. While a streaming result is open, other queries, commands, and inserts on the same client raise `ProgrammingError`, and `ping` returns `False`. Consume or close the stream first. If the client has not finished reading the response when you close a stream, it closes the connection. The next call opens a new one.
 
@@ -283,6 +302,7 @@ Read-only queries, including those sent through `command`, retry up to `query_re
 
 - When `column_types`, `column_type_names`, and `context` are all `None`, `insert` and `insert_df` can send data and finish the upload without waiting for the insert schema. This takes the same number of round trips as HTTP. With a non-`None` value for any of these arguments, the client waits for the schema and checks the column names before uploading. This takes one more round trip than HTTP.
 - Server errors have a numeric `code` and message. The symbolic error name is not available.
+- TCP uses the Rust codec by default. Existing HTTP inserts that pass numeric strings to integer columns or integers to `Bool` columns can raise `DataError`. Pass Python `int` and `bool` values, or use `native_codec="python"` to keep the default HTTP codec's conversions.
 - `command` renders results in the client, so some values are spelled differently from HTTP. `Dynamic` and `Time` values can differ, `DateTime64` fractions always have six digits, and `output_format_*` settings are ignored. `QBit` values print as Python lists, so the float digits can differ from HTTP. `AggregateFunction` values raise `NotSupportedError` over TCP. Over HTTP, `command` returns server text for those values. Totals and extremes rows are dropped.
 - When a `SELECT` returns no rows, TCP `query` still returns `column_names` and `column_types`. HTTP `query` can return no column metadata for an empty result. It keeps the metadata when it recognizes a trailing `LIMIT 0`. On both interfaces, `query_df` returns a DataFrame with no columns for an empty result.
 - TCP `query` ignores a `FORMAT` clause such as `FORMAT JSON` and returns rows in a `QueryResult`. `FORMAT Null` returns no rows. HTTP `query` raises a syntax error for a `FORMAT` clause.
@@ -290,7 +310,7 @@ Read-only queries, including those sent through `command`, retry up to `query_re
 - On servers before 26.7, a query parameter whose name is also a setting name, such as `limit`, fails. The client also closes the connection, so the next call reconnects and loses `SET` state and temporary tables. Rename the parameter or use HTTP.
 - A `SET session_timezone` statement or a `SETTINGS session_timezone = ...` clause does not change how the client reads `DateTime` values without a timezone. To set the timezone for these reads, pass `session_timezone` in the client or per-call `settings`.
 - The `run_query_in_background` client setting is not supported.
-- The `QuerySummary` from `insert` and `insert_df` is built by the client. It has `written_rows`, set to the number of rows sent, and `query_id`. The server counters that HTTP returns are missing, so `written_bytes()` is `0`.
+- The `QuerySummary` from `insert` and `insert_df` is built by the client. It has `written_rows`, set to the number of rows sent even if ClickHouse deduplicates the insert, and `query_id`. The server counters that HTTP returns are missing, so `written_bytes()` is `0`. TCP query summaries can also omit HTTP counters such as `result_rows`, `result_bytes`, and `memory_usage`.
 
 ### HTTP retries {#http-retries}
 
@@ -357,7 +377,7 @@ for i in range(1000):
     client.close()
 ```
 
-### Multi-threaded applications {#multi-threaded-applications}
+### Multi-threaded HTTP applications {#multi-threaded-applications}
 
 <Warning>
 Client instances are **NOT thread-safe** when using session IDs. By default, clients have an auto-generated session ID. Concurrent queries through one client and the same session raise a `ProgrammingError` when the client detects local overlap. Named-session state and server-side session overlap checks are local to one ClickHouse server process, so a fixed `session_id` is not distributed state or a distributed mutex in ClickHouse Cloud or other load-balanced deployments.
@@ -467,7 +487,7 @@ Both binding modes treat `pathlib.PurePath` instances, including `pathlib.Path`,
 
 #### Server-side binding {#server-side-binding}
 
-ClickHouse supports [server-side binding](/concepts/features/interfaces/client#cli-queries-with-parameters) for query values. The bound value is sent separately from the query as an HTTP parameter. ClickHouse Connect uses this mode when it detects an expression of the form `{<name>:<datatype>}` outside strings, quoted identifiers, comments, and heredocs. Pass the values as a Python dictionary.
+ClickHouse supports [server-side binding](/concepts/features/interfaces/client#cli-queries-with-parameters) for query values. ClickHouse Connect sends bound values separately from the query over HTTP and TCP. It uses this mode when it detects an expression of the form `{<name>:<datatype>}` outside strings, quoted identifiers, comments, and heredocs. Pass the values as a Python dictionary.
 
 Parameter names must be ClickHouse ASCII BareWord names. The driver accepts `$` at the start, inside, or at the end of the name when the server would accept it, such as `{$tenant_id:String}`. A dictionary key that starts and ends with `$` and has a buffer value such as `bytes`, `bytearray`, or `memoryview` is reserved for ClickHouse Connect's raw binary parameter convention. If such a key is used for a non-binary server-side parameter, keep it to a single `{name:Type}` placeholder. Repeated `$tag$` names can be parsed by ClickHouse as heredoc markers. The driver sends a raw binary value as a heredoc string between two `$name$` tags, so use only ASCII letters, digits, and underscores between the `$` signs. A value that contains its own tag, or ends with the tag without its last `$`, such as `$name`, raises `ProgrammingError`. Use a name that does not occur in the value. A marker inside a comment, a quoted string or identifier, a heredoc, or a bareword such as `a$name$` stays as written. The driver reads the query after client-side `%(name)s` formatting, so a marker right after a formatted value such as `NULL` is part of that bareword. Put a space or an operator before a marker. A value that contains the tag of an earlier heredoc with no closing tag, such as `$tag$` after `SELECT 13 AS $tag$`, also raises `ProgrammingError`.
 
@@ -597,21 +617,19 @@ A `datetime.time` or `datetime.timedelta` parameter formats as a `[-]HH:MM:SS[.f
 
 ### Settings argument {#settings-argument-1}
 
-All the key ClickHouse Connect Client "insert" and "select" methods accept an optional `settings` keyword argument to pass ClickHouse server [user settings](/reference/settings/session-settings) for the included SQL statement. The `settings` argument should be a dictionary. Each item should be a ClickHouse setting name and its associated value. Note that values will be converted to strings when sent to the server as query parameters.
+The main insert and query methods accept an optional `settings` dictionary of ClickHouse server [user settings](/reference/settings/session-settings) for that SQL statement.
 
-As with client level settings, ClickHouse Connect will drop any settings that the server marks as *readonly*=*1*, with an associated log message. Settings that apply only to queries via the ClickHouse HTTP interface are always valid. Those settings are described under the `get_client` [API](#settings-argument).
+The driver checks for read-only settings before it sends the query. See the [`get_client` settings](#settings-argument) for HTTP-specific settings and [Native TCP sessions](#tcp-sessions-and-reconnects) for how TCP applies settings.
 
 Example of using ClickHouse settings:
 
 ```python
 settings = {
     "merge_tree_min_rows_for_concurrent_read": 65535,
-    "session_id": "session_1234",
     "use_skip_indexes": False,
 }
 client.query(
-    "SELECT event_type, sum(timeout) "
-    "FROM event_errors WHERE event_time > '2022-08-01'",
+    "SELECT sum(number) FROM numbers(100)",
     settings=settings,
 )
 ```
