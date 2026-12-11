@@ -17,7 +17,7 @@ create_engine("clickhouse+native://user:pass@host:9000/db")
 create_engine("clickhouse+http://user:pass@host:8123/db")
 
 # After
-create_engine("clickhousedb+connect://user:pass@host:8443/db")
+create_engine("clickhousedb+connect://user:pass@host:8443/db")  # HTTPS port
 create_engine("clickhousedb://user:pass@host:8443/db")  # short form alias
 
 # Importing clickhouse_connect.cc_sqlalchemy also registers clickhouse+connect://.
