@@ -285,7 +285,9 @@ def get_columns(connection, table_name: str, schema: str | None = None) -> list[
         return get_dictionary_columns(connection, table_name, schema)
     table_id = full_table(table_name, schema)
     try:
-        result_set = connection.execute(with_internal_query_formats(text(f"DESCRIBE TABLE {table_id}")))
+        result_set = connection.execute(
+            with_internal_query_formats(text(f"DESCRIBE TABLE {table_id} SETTINGS describe_compact_output = 0"))
+        )
     except DBAPIError as ex:
         if (
             table_metadata.engine == "View"
