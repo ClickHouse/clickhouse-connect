@@ -21,7 +21,7 @@ Use `clickhouse_connect.get_client` for a synchronous client or await `clickhous
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `interface` | str | `"http"` | `"http"`, `"https"`, or the experimental [native interface](#native-tcp-interface) with `"tcp"` or `"tcps"`. The synchronous factory also accepts the experimental `"chdb"` backend. |
+| `interface` | str | `"http"` | `"http"`, `"https"`, or the experimental [native interface](#native-tcp-interface) with `"tcp"` or `"tcps"`. The synchronous factory also accepts the experimental `"chdb"` backend. `"http"` always uses plain HTTP and logs a warning when combined with `secure=True` or an `https://` DSN. |
 | `host` | str | `"localhost"` | ClickHouse server hostname or IP address. |
 | `port` | int or None | By interface | Defaults to 8123 for HTTP, 8443 for HTTPS, 9000 for plain TCP, or 9440 for TCP with TLS. Passing `None` requests the default. |
 | `username` | str or None | `"default"` | ClickHouse user name. The aliases `user` and `user_name` are also accepted. |
