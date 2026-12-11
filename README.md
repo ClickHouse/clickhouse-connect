@@ -30,6 +30,8 @@ pip install clickhouse-connect
 
 ClickHouse Connect requires Python 3.10 or higher. Python 3.10 is deprecated and will be removed in a future release. Importing `clickhouse_connect` on 3.10 emits a `FutureWarning`. Use Python 3.11 or later.
 
+If you use `clickhouse-driver`, see [Migrate from clickhouse-driver to ClickHouse Connect over TCP](MIGRATING_FROM_CLICKHOUSE_DRIVER.md).
+
 #### Upgrading from 0.x
 
 The 1.0 release includes breaking changes. If you are upgrading from a 0.15.x or earlier release, see [MIGRATION.md](MIGRATION.md) for a guide to the changes and their replacements.
