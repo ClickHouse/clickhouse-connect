@@ -12,6 +12,10 @@ on:
       - 'publish.yaml'
       - '.github/workflows/clickhouse_ci.yml'
   workflow_dispatch:
+  # Nightly run of main. The Cloud tests share their service with other clients'
+  # scheduled runs, so keep this time away from theirs.
+  schedule:
+    - cron: '53 1 * * *'
   push:
     branches:
       - main

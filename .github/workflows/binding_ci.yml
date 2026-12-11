@@ -68,6 +68,9 @@ on:
       - '.docker/**'
       - '.github/scripts/qualify_core_wheel.py'
   workflow_dispatch:
+  # Nightly run of main, after the Cloud tests of on_push.yml.
+  schedule:
+    - cron: '7 2 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -271,7 +274,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CLOUD: 'True'
           CLICKHOUSE_CONNECT_TEST_INTERFACE: tcp
-          CLICKHOUSE_CONNECT_TEST_TCP_IDLE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
+          CLICKHOUSE_CONNECT_TEST_TCP_IDLE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
           # HTTP fixtures use this port. Native TCP fixtures use 9440.
           CLICKHOUSE_CONNECT_TEST_PORT: 8443
           CLICKHOUSE_CONNECT_TEST_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT_PROD }}
