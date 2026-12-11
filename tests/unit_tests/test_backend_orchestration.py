@@ -245,7 +245,7 @@ def test_insert_context_sequence_describes_table_identically(column_names):
     assert (
         sync_backend.operations
         == async_backend.operations
-        == [QueryOp("DESCRIBE TABLE `target_table` SETTINGS describe_compact_output = 0", settings={"query_id": ""})]
+        == [QueryOp("DESCRIBE TABLE `target_table`", settings={"query_id": "", "describe_compact_output": 0})]
     )
     for context in (sync_context, async_context):
         assert context.table == "`target_table`"
@@ -308,6 +308,7 @@ def test_public_insert_fresh_schema(monkeypatch, client_class, method, input_kin
         ({}, {"query_id": ""}),
         ({"max_threads": 13}, {"max_threads": 13, "query_id": ""}),
         ({"query_id": "insert_1", "max_threads": 13}, {"max_threads": 13, "query_id": ""}),
+        ({"describe_compact_output": 1, "max_threads": 2}, {"max_threads": 2, "query_id": ""}),
     ],
 )
 def test_insert_context_sequence_resets_query_id_for_describe(settings, describe_settings):
@@ -318,7 +319,7 @@ def test_insert_context_sequence_resets_query_id_for_describe(settings, describe
     sync_context = run_sync(insert_context_sequence("target_table", settings=settings), sync_backend.execute)
     async_context = run_in_new_loop(run_async(insert_context_sequence("target_table", settings=settings), async_backend.execute))
 
-    expected = [QueryOp("DESCRIBE TABLE `target_table` SETTINGS describe_compact_output = 0", settings=describe_settings)]
+    expected = [QueryOp("DESCRIBE TABLE `target_table`", settings={**describe_settings, "describe_compact_output": 0})]
     assert sync_backend.operations == async_backend.operations == expected
     for context in (sync_context, async_context):
         assert context.settings == (original_settings or {})

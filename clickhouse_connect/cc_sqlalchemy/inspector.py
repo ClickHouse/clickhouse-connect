@@ -290,7 +290,8 @@ def get_columns(connection, table_name: str, schema: str | None = None) -> list[
         if "default_type" not in result_set.keys():
             # A compact result lacks the metadata for reflection. Leave ordinary reads alone for readonly profiles.
             result_set.close()
-            result_set = connection.execute(with_internal_query_formats(text(f"{describe} SETTINGS describe_compact_output = 0")))
+            statement = text(describe).execution_options(settings={"describe_compact_output": 0})
+            result_set = connection.execute(with_internal_query_formats(statement))
     except DBAPIError as ex:
         if (
             table_metadata.engine == "View"
