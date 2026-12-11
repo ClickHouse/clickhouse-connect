@@ -96,11 +96,13 @@ def _parse_connection_params(
         database = None
     if interface and interface.lower() in ("tcp", "tcps"):
         interface = interface.lower()
+    https_dsn = False
     if dsn:
         parsed = urlparse(dsn)
+        https_dsn = parsed.scheme == "https"
         if parsed.scheme in ("tcp", "tcps") and (not interface or interface == "tcp"):
             interface = parsed.scheme
-        elif parsed.scheme == "https" and not interface:
+        elif https_dsn and not interface:
             interface = "https"
         username = username or _unquote(parsed.username)
         password = password or _unquote(parsed.password) or ""
@@ -145,8 +147,9 @@ def _parse_connection_params(
                 tls_options.append("verify")
         if tls_options:
             logger.warning('TLS options are set on an HTTP connection: %s. Set interface="https" to use TLS.', ", ".join(tls_options))
-        if use_tls:
-            logger.warning('The connection uses HTTP despite secure=True. Set interface="https" to use HTTPS.')
+        if use_tls or https_dsn:
+            reason = "secure=True" if use_tls else "an https:// DSN"
+            logger.warning('The connection uses HTTP despite %s. Set interface="https" to use HTTPS.', reason)
 
     return host, username, password, port, database, interface
 

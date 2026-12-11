@@ -96,9 +96,10 @@ _HTTP_TLS_VALUES = {"ca_cert": "ca.pem", "client_cert": "client.pem", "client_ce
             {"interface": "http", "dsn": "https://host:9443?ca_cert=ca.pem"},
             "http://host:9443",
             ("ca_cert",),
-            False,
+            True,
             id="http-over-https-dsn",
         ),
+        pytest.param({"interface": "http", "dsn": "https://host"}, "http://host:8123", (), True, id="http-over-https-dsn-no-port"),
         pytest.param(
             {
                 "interface": "http",
