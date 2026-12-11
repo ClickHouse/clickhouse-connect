@@ -293,6 +293,7 @@ class TestHttpClientInsert:
         release = threading.Event()
         written = threading.Event()
         builds = []
+        inserts = []
 
         class SlowTransform:
             threaded_insert = True
@@ -313,7 +314,8 @@ class TestHttpClientInsert:
                 return gen()
 
         def execute_data_insert(context, runtime, body, retry_body):
-            if len(builds) == 1:
+            inserts.append(1)
+            if len(inserts) == 1:
                 raise OperationalError("Error executing HTTP request")
             release.set()
             written.wait(1.0)
