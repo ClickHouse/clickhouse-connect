@@ -1,6 +1,11 @@
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
+from clickhouse_connect import get_async_client, get_client
 from clickhouse_connect.driver import _parse_connection_params, create_async_client, create_client
+from clickhouse_connect.driver.asyncclient import AsyncClient
+from clickhouse_connect.driver.httpclient import HttpClient
 
 
 def parse(dsn, *, host=None, username=None, password="", port=None, database=None, interface=None, secure=False):
@@ -41,6 +46,30 @@ def test_explicit_params_override_dsn():
         "http://user%40name:pass%20word@host:8123/my%20db", username="u", password="p", database="d"
     )
     assert (username, password, database) == ("u", "p", "d")
+
+
+@pytest.mark.parametrize(
+    "dsn,kwargs,url",
+    [
+        ("https://host:9443/", {}, "https://host:9443"),
+        ("https://host", {}, "https://host:8443"),
+        ("https://host:9443", {"secure": False}, "https://host:9443"),
+        ("https://host:9443", {"interface": "http"}, "http://host:9443"),
+        ("http://host:8443", {}, "https://host:8443"),
+        ("http://host:9443", {}, "http://host:9443"),
+    ],
+)
+@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.asyncio
+async def test_http_dsn_interface_and_port(dsn, kwargs, url, client_kind):
+    if client_kind == "sync":
+        with patch.object(HttpClient, "_init_common_settings", autospec=True):
+            with get_client(dsn=dsn, **kwargs) as client:
+                assert client.url == url
+    else:
+        with patch.object(AsyncClient, "_initialize", new=AsyncMock()):
+            async with await get_async_client(dsn=dsn, **kwargs) as client:
+                assert client.url == url
 
 
 def test_no_dsn_or_explicit_values_keeps_database_none_and_resolves_port():

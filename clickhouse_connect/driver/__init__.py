@@ -99,6 +99,8 @@ def _parse_connection_params(
         parsed = urlparse(dsn)
         if parsed.scheme in ("tcp", "tcps") and (not interface or interface == "tcp"):
             interface = parsed.scheme
+        elif parsed.scheme == "https" and not interface:
+            interface = "https"
         username = username or _unquote(parsed.username)
         password = password or _unquote(parsed.password) or ""
         host = host or parsed.hostname
@@ -351,7 +353,8 @@ def create_client(
       Should not be set if `access_token` or `username`/`password` are used.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
-    :param interface: Must be http, https, chdb, tcp, or tcps. Defaults to http, or to https if port is set to 8443 or 443.
+    :param interface: Must be http, https, chdb, tcp, or tcps. Defaults to http, or to https if port is set to 8443 or 443
+      or for an https:// DSN.
       The experimental tcp value connects over the native TCP protocol on port 9000 by default. It requires
       clickhouse-connect-core 0.3.0 or later, installed via the tcp extra: pip install "clickhouse-connect[tcp]".
       The experimental chdb value returns a client backed by an embedded in-process chDB engine instead of a
@@ -598,7 +601,8 @@ async def create_async_client(
       Multiple requests may refresh concurrently, so the callable must be safe to invoke in parallel.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
-    :param interface: Must be http, https, tcp, or tcps. Defaults to http, or to https on port 8443 or 443.
+    :param interface: Must be http, https, tcp, or tcps. Defaults to http, or to https on port 8443 or 443
+      or for an https:// DSN.
       The experimental tcp and tcps values select the native TCP protocol. A tcp:// or tcps:// DSN also selects it.
     :param port: Defaults to 8123 for HTTP, 8443 for HTTPS, 9000 for plain TCP, or 9440 for TCP with TLS.
     :param secure: Enable TLS. For native TCP, interface="tcps" also enables TLS.
