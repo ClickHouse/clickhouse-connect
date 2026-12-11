@@ -690,6 +690,23 @@ def test_query_with_comment_between_tokens(param_client, call, query_limit_comme
 
 
 @pytest.mark.parametrize(
+    "suffix, expected",
+    [
+        ("SETTINGS max_threads = 1", [0, 1]),
+        ("OFFSET 1", [1, 2]),
+        ("OFFSET 1 ROWS /* keep the offset */ SETTINGS max_threads = 1", [1, 2]),
+        ("OFFSET 1 ROWS FETCH FIRST 3 ROWS ONLY", [1, 2, 3]),
+        ("LIMIT 1 BY intDiv(number, 2)", [0, 2]),
+        ("LIMIT 1 BY intDiv(number, 2) LIMIT 3 SETTINGS max_threads = 1", [0, 2, 4]),
+    ],
+)
+def test_query_limit_with_select_clauses(client_factory, call, suffix, expected):
+    client = client_factory(query_limit=2)
+    result = call(client.query, f"SELECT number FROM numbers(5) ORDER BY number {suffix}")
+    assert result.result_rows == [(number,) for number in expected]
+
+
+@pytest.mark.parametrize(
     "sql",
     [
         "SELECT name, database FROM system.tables LIMIT/*c*/0",

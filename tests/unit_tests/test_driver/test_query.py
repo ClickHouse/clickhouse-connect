@@ -535,6 +535,17 @@ def test_prep_query_does_not_classify_without_query_limit():
     assert Client._prep_query(SimpleNamespace(query_limit=0), Unclassified()) == "SELECT 13 FROM t"
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT number FROM numbers(5) LIMIT 1 BY intDiv(number, 2) UNION ALL SELECT number FROM numbers(5)",
+        "WITH 3 AS offset SELECT number FROM numbers(5) ORDER BY number LIMIT 1 BY intDiv(number, 2) LIMIT offset",
+    ],
+)
+def test_prep_query_preserves_existing_limit(sql):
+    assert Client._prep_query(SimpleNamespace(query_limit=2), QueryContext(sql)) == sql
+
+
 def test_active_tz_utc_defaults_to_naive():
     ctx = QueryContext(query_tz=zoneinfo.ZoneInfo("UTC"))
     assert ctx.tz_mode == "naive_utc"

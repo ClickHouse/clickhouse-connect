@@ -28,6 +28,7 @@ from clickhouse_connect.driver._backend.orchestration import (
     run_sync,
 )
 from clickhouse_connect.driver.binding import (
+    _apply_query_limit,
     _binding_has_binary_values,
     _binding_keeps_query_structure,
     _needs_trailing_semicolon_lexer,
@@ -362,12 +363,14 @@ class Client(ABC):
         return setting_status(self.server_settings, key)
 
     def _prep_query(self, context: QueryContext):
-        if self.query_limit and not context.is_insert and context.is_select and not context.has_limit:
-            limit = f"\n LIMIT {self.query_limit}"
-            if isinstance(context.query, bytes):
-                return context.final_query + limit.encode()
-            return context.final_query + limit
-        return context.final_query
+        query = context.final_query
+        if self.query_limit and not context.is_insert and context.is_select:
+            if isinstance(query, str):
+                return _apply_query_limit(query, self.query_limit, contains_limit=context.has_limit)
+            if not context.has_limit:
+                limit = f"\n LIMIT {self.query_limit}"
+                return query + (limit.encode() if isinstance(context.query, bytes) else limit)
+        return query
 
     def _validate_insert_variant_order(self, context: InsertContext) -> None:
         if self._legacy_variant_names:

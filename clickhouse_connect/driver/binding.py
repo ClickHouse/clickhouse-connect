@@ -287,6 +287,120 @@ def _query_has_trailing_limit_zero(query: str) -> bool:
     return candidate_before_semicolon if after_semicolon else suffix_is_limit_zero()
 
 
+_LIMIT_CLAUSE_BOUNDARIES = frozenset(
+    {
+        "SELECT",
+        "WITH",
+        "AS",
+        "DISTINCT",
+        "ALL",
+        "FROM",
+        "JOIN",
+        "ON",
+        "USING",
+        "WHERE",
+        "PREWHERE",
+        "HAVING",
+        "QUALIFY",
+        "BY",
+        "AND",
+        "OR",
+        "NOT",
+        "IN",
+        "LIKE",
+        "ILIKE",
+        "RLIKE",
+        "REGEXP",
+        "BETWEEN",
+        "ESCAPE",
+        "DIV",
+        "MOD",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "INTERVAL",
+        "LIMIT",
+        "OFFSET",
+    }
+)
+
+
+def _can_end_limit_clause(tokens: list[tuple[int, str]], index: int) -> bool:
+    if index == 0:
+        return False
+    previous = tokens[index - 1][1]
+    if previous == "*":
+        return index >= 2 and tokens[index - 2][1] in {"SELECT", "DISTINCT", "ALL", ".", ","}
+    return previous not in _LIMIT_CLAUSE_BOUNDARIES and (previous[0].isalnum() or previous[0] in "_'\"`$\u2018\u201c{)]")
+
+
+def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
+    """Add a result limit to a SELECT that does not have one."""
+    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query)} if "$" in query else {}
+    tokens: list[tuple[int, str]] = []
+    depth = 0
+    start = 0
+    while start < len(query):
+        token, end = _next_sql_token(query, start, heredoc_ends)
+        if token in (_SQL_TOKEN_INVALID, _SQL_TOKEN_SEMICOLON):
+            return query
+        text = query[start:end]
+        if text in (")", "]"):
+            depth -= 1
+        if depth == 0 and token != _SQL_TOKEN_TRIVIA:
+            tokens.append((start, text.upper() if token == _SQL_TOKEN_WORD else text))
+        if text in ("(", "["):
+            depth += 1
+        start = end
+
+    offset = None
+    has_limit = False
+    has_limit_by = False
+    output = len(tokens)
+    for index, (_, word) in enumerate(tokens[:-1]):
+        following = tokens[index + 1][1]
+        after_next = tokens[index + 2][1] if index + 2 < len(tokens) else ""
+        if not _can_end_limit_clause(tokens, index):
+            continue
+        if (
+            (word == "SETTINGS" and after_next == "=")
+            or (word == "INTO" and following == "OUTFILE" and after_next.startswith(("'", "$")))
+            or (word == "FORMAT" and (not after_next or after_next == "SETTINGS"))
+        ):
+            output = index
+            break
+        if word == "FETCH" and following in ("FIRST", "NEXT"):
+            return query
+        if word == "BY" and has_limit:
+            has_limit_by = True
+            has_limit = False
+        if word in ("LIMIT", "OFFSET") and (following[0].isalnum() or following[0] in "_'\"`$\u2018\u201c{(+.-"):
+            if word == "LIMIT":
+                has_limit = True
+            else:
+                offset = index
+        elif word in ("UNION", "INTERSECT", "EXCEPT"):
+            if contains_limit or has_limit:
+                return query
+            offset = None
+
+    if has_limit or (contains_limit and not has_limit_by):
+        return query
+
+    clause = f"\n LIMIT {limit}"
+    position = len(query) if output == len(tokens) else tokens[output][0]
+    if offset is None:
+        return query[:position] + clause + "\n" + query[position:] if position < len(query) else query + clause
+
+    position = tokens[offset][0]
+    last = output - 1
+    # Standalone OFFSET accepts ROW or ROWS. LIMIT ... OFFSET does not.
+    if last > offset + 1 and tokens[last][1] in ("ROW", "ROWS") and _can_end_limit_clause(tokens, last):
+        row_start, row_word = tokens[last]
+        query = query[:row_start] + query[row_start + len(row_word) :]
+    return query[:position] + clause + " " + query[position:]
+
+
 def _strip_trailing_semicolons(query: str) -> str:
     """Remove query-final statement terminators while preserving trailing SQL trivia.
 
