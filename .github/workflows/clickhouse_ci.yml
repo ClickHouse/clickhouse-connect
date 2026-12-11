@@ -50,3 +50,58 @@ jobs:
         env:
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
         run: docker compose -f docker-compose.yml down --volumes --remove-orphans
+
+  tcp-head:
+    runs-on: ubuntu-26.04
+    name: ClickHouse HEAD TCP (${{ matrix.native-codec }})
+    strategy:
+      fail-fast: false
+      matrix:
+        native-codec: [python, rust]
+    env:
+      CLICKHOUSE_CONNECT_TEST_CH_VERSION: head
+      CLICKHOUSE_CONNECT_TEST_DOCKER: 'False'
+      CLICKHOUSE_CONNECT_TEST_FUZZ: 50
+      COMPOSE_PROJECT_NAME: clickhouse-connect-tcp-ci
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Start ClickHouse in Docker
+        run: |
+          docker compose up -d --wait clickhouse clickhouse_tls
+          docker image inspect --format '{{join .RepoDigests ", "}}' clickhouse/clickhouse-server:head
+          docker compose exec -T clickhouse clickhouse-server --version
+          docker compose exec -T clickhouse_tls clickhouse-server --version
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Install test dependencies
+        run: |
+          pip install -r tests/test_requirements.txt maturin
+          pip install -e . --no-deps
+      - name: Build Cython extensions
+        run: python setup.py build_ext --inplace
+      - name: Build and install the clickhouse-connect-core wheel
+        run: |
+          maturin build --release --locked -m rust/ch-core-py/Cargo.toml -o core-wheelhouse
+          pip install core-wheelhouse/*.whl
+      - name: Extension smoke check
+        run: python -c "import _ch_core; assert _ch_core.TCP_API_VERSION == 1"
+      - name: Add ClickHouse TLS instance to /etc/hosts
+        run: echo "127.0.0.1 server1.clickhouse.test" | sudo tee -a /etc/hosts
+      - name: Run integration tests
+        env:
+          CLICKHOUSE_CONNECT_TEST_INTERFACE: tcp
+          CLICKHOUSE_CONNECT_TEST_TLS: '1'
+          CLICKHOUSE_CONNECT_NATIVE_CODEC: ${{ matrix.native-codec }}
+        run: pytest -n 4 tests/integration_tests
+      - name: Stop ClickHouse
+        if: ${{ always() && hashFiles('docker-compose.yml') != '' }}
+        run: docker compose down --volumes --remove-orphans
