@@ -428,6 +428,7 @@ def test_tcp_ping_rejects_nonpositive_timeout(timeout, tcp_engine, monkeypatch):
         ("true", "LZ4", 0, {}, "ZSTD", []),
         (True, "LZ4", 1, {}, None, [logging.DEBUG]),
         (True, "LZ4", 1, {"network_compression_method": "LZ4"}, None, []),
+        (True, "ZSTD", 0, {}, None, []),
         (False, "LZ4", 0, {}, None, []),
     ],
 )
