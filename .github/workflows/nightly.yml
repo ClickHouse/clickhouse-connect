@@ -36,17 +36,11 @@ jobs:
             exit 0
           fi
 
-          started=$(date -u -d '10 seconds ago' +%Y-%m-%dT%H:%M:%SZ)
-          gh workflow run "$WORKFLOW" --ref main
-          run_id=
-          for _ in $(seq 30); do
-            sleep 5
-            run_id=$(gh run list --workflow "$WORKFLOW" --branch main --event workflow_dispatch \
-              --created ">=$started" --json databaseId --jq '.[-1].databaseId // empty')
-            [ -n "$run_id" ] && break
-          done
+          run_id=$(gh api --method POST "repos/$GH_REPO/actions/workflows/$WORKFLOW/dispatches" \
+            -H 'X-GitHub-Api-Version: 2026-03-10' -f ref=main -F return_run_details=true \
+            --jq '.workflow_run_id // empty')
           if [ -z "$run_id" ]; then
-            echo "::error::Could not find the $WORKFLOW run that was started"
+            echo "::error::GitHub did not return a run ID for $WORKFLOW"
             exit 1
           fi
           echo "Watching $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run_id"
