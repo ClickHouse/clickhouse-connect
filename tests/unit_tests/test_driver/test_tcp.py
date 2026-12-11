@@ -33,6 +33,7 @@ from clickhouse_connect.driver.transform import NativeTransform
         ({"dsn": "tcp://user_1:p%40ss@host:19000/db%2Dname"}, ("host", 19000, "user_1", "p@ss", "db-name")),
         ({"dsn": "tcp://host?database=db_79"}, ("host", 9000, "default", "", "db_79")),
         ({"dsn": "tcp://host"}, ("host", 9000, "default", "", None)),
+        ({"dsn": "https://host", "interface": "tcp"}, ("host", 9000, "default", "", None)),
     ],
 )
 def test_tcp_selection(monkeypatch, options, expected):
