@@ -13,6 +13,7 @@ from clickhouse_connect.datatypes.registry import _get_from_server_name, get_fro
 from clickhouse_connect.driver import Client
 from clickhouse_connect.driver.exceptions import DataError, NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
+from clickhouse_connect.driver.transform import NativeTransform
 from tests.integration_tests.conftest import TestConfig, nullable_tuple_settings, type_available
 
 
@@ -299,15 +300,25 @@ def test_variant_tuple_insert_order(
         ]
 
 
+@pytest.fixture
+def require_rust_insert(monkeypatch):
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
+        pytest.skip("Requires Rust Variant wire order support")
+
+    def fail(*args, **kwargs):
+        pytest.fail("Insert fell back to the Python codec")
+
+    monkeypatch.setattr(NativeTransform, "build_insert", fail)
+
+
 @pytest.mark.local_only
+@pytest.mark.usefixtures("require_rust_insert")
 @pytest.mark.parametrize(
     "native_codec, aliases",
     [("rust", False), ("rust_strict", False), ("rust", True)],
 )
 def test_variant_json_skip_insert_order(client_factory, call, table_context, native_codec, aliases):
-    core = pytest.importorskip("_ch_core")
-    if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) < 1:
-        pytest.skip("Requires Rust Variant wire order support")
     client = client_factory(native_codec=native_codec)
     type_available(client, "json")
     table = "variant_json_skip_insert_order"
@@ -319,15 +330,36 @@ def test_variant_json_skip_insert_order(client_factory, call, table_context, nat
     with table_context(table, ["id UInt8", f"v {declaration}"], settings={"allow_suspicious_variant_types": 1}):
         observer = client_factory(interface="http", native_codec="python")
         data = [[1, typed_variant({"x": 13}, first)], [2, typed_variant({"y": 79}, second)]]
-        options = {"column_names": ["id", "v"], "column_type_names": ["UInt8", declaration]}
-        if native_codec == "rust_strict" or aliases:
-            with pytest.raises(NotSupportedError, match="Variant member order"):
-                call(client.insert, table, data, **options)
-            assert call(observer.query, f"SELECT count() FROM {table}").first_row == (0,)
-            return
-        call(client.insert, table, data, **options)
+        call(client.insert, table, data, column_names=["id", "v"], column_type_names=["UInt8", declaration])
         result = call(observer.query, f"SELECT toString(variantType(v)) FROM {table} ORDER BY id")
         assert result.result_rows == [(first,), (second,)]
+
+
+@pytest.mark.local_only
+@pytest.mark.usefixtures("require_rust_insert")
+@pytest.mark.parametrize("native_codec", ["rust", "rust_strict"])
+@pytest.mark.parametrize("explicit_types", [False, True], ids=["inferred", "explicit"])
+@pytest.mark.parametrize(
+    "member, value, expected, scalar_type, scalar",
+    [
+        pytest.param("Tuple(x JSON(SKIP skip))", ({"skip": 13, "kept": 79},), {"x": {"kept": 79}}, "String", "user_1", id="tuple"),
+        pytest.param("Map(String, JSON(SKIP skip))", {"k": {"skip": 13, "kept": 79}}, {"k": {"kept": 79}}, "UInt64", 13, id="map"),
+    ],
+)
+def test_variant_json_skip_wrapped_insert(
+    client_factory, call, table_context, native_codec, explicit_types, member, value, expected, scalar_type, scalar
+):
+    client = client_factory(native_codec=native_codec)
+    type_available(client, "json")
+    table = "variant_json_skip_wrapped_insert"
+    declaration = f"Variant({member}, {scalar_type})"
+    with table_context(table, ["id UInt8", f"v {declaration}"]):
+        observer = client_factory(interface="http", native_codec="python")
+        data = [[1, typed_variant(value, member)], [2, scalar]]
+        column_type_names = ["UInt8", declaration] if explicit_types else None
+        call(client.insert, table, data, column_names=["id", "v"], column_type_names=column_type_names)
+        result = call(observer.query, f"SELECT v, toString(variantType(v)) FROM {table} ORDER BY id")
+        assert result.result_rows == [(expected, member), (scalar, scalar_type)]
 
 
 @pytest.mark.local_only
