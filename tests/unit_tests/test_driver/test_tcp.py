@@ -4,6 +4,7 @@ import ssl
 import subprocess
 import sys
 from datetime import timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import certifi
@@ -33,6 +34,7 @@ from clickhouse_connect.driver.transform import NativeTransform
         ({"dsn": "tcp://user_1:p%40ss@host:19000/db%2Dname"}, ("host", 19000, "user_1", "p@ss", "db-name")),
         ({"dsn": "tcp://host?database=db_79"}, ("host", 9000, "default", "", "db_79")),
         ({"dsn": "tcp://host"}, ("host", 9000, "default", "", None)),
+        ({"dsn": "https://host", "interface": "tcp"}, ("host", 9000, "default", "", None)),
     ],
 )
 def test_tcp_selection(monkeypatch, options, expected):
@@ -164,13 +166,17 @@ def test_create_ssl_context(monkeypatch, verify, ca_cert, expected):
     context = ssl.create_default_context()
     loaded = []
     client_chain = []
-    monkeypatch.setattr(ssl, "create_default_context", lambda: context)
-    monkeypatch.setattr(context, "load_verify_locations", loaded.append)
+
+    def create_default_context(*args, cafile=None):
+        loaded.append(cafile)
+        return context
+
+    monkeypatch.setattr(ssl, "create_default_context", create_default_context)
     monkeypatch.setattr(context, "load_cert_chain", lambda *args: client_chain.append(args))
     assert _create_ssl_context(verify, ca_cert, "test-cert", "test-key") is context
     assert context.check_hostname is expected
     assert context.verify_mode == (ssl.CERT_REQUIRED if expected else ssl.CERT_NONE)
-    assert loaded == ([certifi.where() if ca_cert == "certifi" else ca_cert] if expected else [])
+    assert loaded == [(certifi.where() if ca_cert == "certifi" else ca_cert) if expected else None]
     assert client_chain == [("test-cert", "test-key")]
 
 
@@ -333,6 +339,17 @@ def tcp_engine(monkeypatch, request):
     monkeypatch.setattr(tcp_sync.TcpSyncBackend, "_ensure_connection", connect)
     monkeypatch.setattr(TcpClient, "_init_common_settings", lambda client, _: client.server_settings.update(server_settings))
     return get_client, engine_args, server_settings
+
+
+def test_tcp_ca_cert_replaces_system_store(monkeypatch, tmp_path, tcp_engine):
+    ca_cert = str(Path(__file__).resolve().parents[3] / ".docker/clickhouse/single_node_tls/certificates/ca.crt")
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    factory, _, _ = tcp_engine
+    client = factory(interface="tcps", ca_cert=ca_cert, native_codec="python")
+    context = client._backend._ssl_context
+    expected = ssl.create_default_context(cafile=ca_cert)
+    assert set(context.get_ca_certs(binary_form=True)) == set(expected.get_ca_certs(binary_form=True))
 
 
 @pytest.mark.parametrize(

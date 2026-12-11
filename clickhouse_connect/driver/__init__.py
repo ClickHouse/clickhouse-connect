@@ -50,6 +50,7 @@ _ASYNC_CONNECTOR_OPTIONS = frozenset({"connector_limit", "connector_limit_per_ho
 _ASYNC_CONNECTOR_INT_OPTIONS = frozenset({"connector_limit", "connector_limit_per_host"})
 _ASYNC_CONNECTOR_FLOAT_OPTIONS = frozenset({"keepalive_timeout"})
 _NO_OPTIONS: frozenset[str] = frozenset()
+_TLS_OPTIONS = ("ca_cert", "client_cert", "client_cert_key", "server_host_name", "tls_mode", "verify")
 
 
 def __getattr__(name):
@@ -95,10 +96,14 @@ def _parse_connection_params(
         database = None
     if interface and interface.lower() in ("tcp", "tcps"):
         interface = interface.lower()
+    https_dsn = False
     if dsn:
         parsed = urlparse(dsn)
+        https_dsn = parsed.scheme == "https"
         if parsed.scheme in ("tcp", "tcps") and (not interface or interface == "tcp"):
             interface = parsed.scheme
+        elif https_dsn and not interface:
+            interface = "https"
         username = username or _unquote(parsed.username)
         password = password or _unquote(parsed.password) or ""
         host = host or parsed.hostname
@@ -130,6 +135,21 @@ def _parse_connection_params(
         username = "default"
     if "compression" in kwargs and "compress" not in kwargs:
         kwargs["compress"] = kwargs.pop("compression")
+
+    if interface == "http":
+        # Both HTTP factories apply generic_args after the DSN and keyword arguments.
+        options = {**kwargs, **(generic_args or {})}
+        tls_options = [name for name in ("ca_cert", "client_cert", "client_cert_key", "tls_mode") if options.get(name) is not None]
+        if options.get("verify") is not None:
+            try:
+                _parse_bool_option("verify", options["verify"], default=True)
+            except ProgrammingError:
+                tls_options.append("verify")
+        if tls_options:
+            logger.warning('TLS options are set on an HTTP connection: %s. Set interface="https" to use TLS.', ", ".join(tls_options))
+        if use_tls or https_dsn:
+            reason = "secure=True" if use_tls else "an https:// DSN"
+            logger.warning('The connection uses HTTP despite %s. Set interface="https" to use HTTPS.', reason)
 
     return host, username, password, port, database, interface
 
@@ -295,7 +315,7 @@ def _tcp_client_args(
     for name, value in kwargs.items():
         if name.startswith("ch_"):
             tcp_settings[name[3:]] = value
-        elif interface == "tcp" and name in ("verify", "ca_cert", "client_cert", "client_cert_key", "server_host_name", "tls_mode"):
+        elif interface == "tcp" and name in _TLS_OPTIONS:
             if value is not None and (name != "verify" or value is not True):
                 ignored.add(name)
         elif name in client_params and name not in ("host", "port", "username", "password", "database", "settings"):
@@ -351,7 +371,8 @@ def create_client(
       Should not be set if `access_token` or `username`/`password` are used.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
-    :param interface: Must be http, https, chdb, tcp, or tcps. Defaults to http, or to https if port is set to 8443 or 443.
+    :param interface: Must be http, https, chdb, tcp, or tcps. Defaults to http, or to https if port is set to 8443 or 443
+      or for an https:// DSN.
       The experimental tcp value connects over the native TCP protocol on port 9000 by default. It requires
       clickhouse-connect-core 0.3.0 or later, installed via the tcp extra: pip install "clickhouse-connect[tcp]".
       The experimental chdb value returns a client backed by an embedded in-process chDB engine instead of a
@@ -387,9 +408,9 @@ def create_client(
     :param send_progress: Deprecated, has no effect.  Previous functionality is now automatically determined
     :param verify: Verify the server certificate in secure/https mode
     :param ca_cert: If verify is True, the file path to Certificate Authority root to validate ClickHouse server
-     certificate, in .pem format.  Ignored if verify is False.  This is not necessary if the ClickHouse server
-     certificate is trusted by the operating system.  To trust the maintained list of "global" public root
-     certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
+     certificate, in .pem format.  Replaces the system CA store.  Ignored if verify is False.  This is not
+     necessary if the ClickHouse server certificate is trusted by the operating system.  To trust the maintained
+     list of "global" public root certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
     :param client_cert: File path to a TLS Client certificate in .pem format.  This file should contain any
       applicable intermediate certificates
     :param client_cert_key: File path to the private key for the Client Certificate.  Required if the private key
@@ -599,7 +620,8 @@ async def create_async_client(
       Multiple requests may refresh concurrently, so the callable must be safe to invoke in parallel.
     :param database:  The default database for the connection. If not set, ClickHouse Connect will use the
      default database for username.
-    :param interface: Must be http, https, tcp, or tcps. Defaults to http, or to https on port 8443 or 443.
+    :param interface: Must be http, https, tcp, or tcps. Defaults to http, or to https on port 8443 or 443
+      or for an https:// DSN.
       The experimental tcp and tcps values select the native TCP protocol. A tcp:// or tcps:// DSN also selects it.
     :param port: Defaults to 8123 for HTTP, 8443 for HTTPS, 9000 for plain TCP, or 9440 for TCP with TLS.
     :param secure: Enable TLS. For native TCP, interface="tcps" also enables TLS.
@@ -630,9 +652,9 @@ async def create_async_client(
       in the ClickHouse system.query_log.
     :param verify: Verify the server certificate in secure/https mode
     :param ca_cert: If verify is True, the file path to Certificate Authority root to validate ClickHouse server
-     certificate, in .pem format.  Ignored if verify is False.  This is not necessary if the ClickHouse server
-     certificate is trusted by the operating system.  To trust the maintained list of "global" public root
-     certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
+     certificate, in .pem format.  Replaces the system CA store.  Ignored if verify is False.  This is not
+     necessary if the ClickHouse server certificate is trusted by the operating system.  To trust the maintained
+     list of "global" public root certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
     :param client_cert: File path to a TLS Client certificate in .pem format.  This file should contain any
       applicable intermediate certificates
     :param client_cert_key: File path to the private key for the Client Certificate.  Required if the private key
@@ -723,7 +745,7 @@ async def create_async_client(
         )
 
     host, username, password, port, database, interface = _parse_connection_params(
-        host, username, password, port, database, interface, secure, dsn, kwargs
+        host, username, password, port, database, interface, secure, dsn, kwargs, generic_args
     )
     dsn_connector_options = {name: kwargs.pop(name, None) for name in _ASYNC_CONNECTOR_OPTIONS}
     headers = _pop_headers_arg(headers, kwargs)

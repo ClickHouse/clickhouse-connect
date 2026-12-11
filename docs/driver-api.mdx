@@ -21,7 +21,7 @@ Use `clickhouse_connect.get_client` for a synchronous client or await `clickhous
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `interface` | str | `"http"` | `"http"`, `"https"`, or the experimental [native interface](#native-tcp-interface) with `"tcp"` or `"tcps"`. The synchronous factory also accepts the experimental `"chdb"` backend. |
+| `interface` | str | `"http"` | `"http"`, `"https"`, or the experimental [native interface](#native-tcp-interface) with `"tcp"` or `"tcps"`. The synchronous factory also accepts the experimental `"chdb"` backend. `"http"` always uses plain HTTP and logs a warning when combined with `secure=True` or an `https://` DSN. |
 | `host` | str | `"localhost"` | ClickHouse server hostname or IP address. |
 | `port` | int or None | By interface | Defaults to 8123 for HTTP, 8443 for HTTPS, 9000 for plain TCP, or 9440 for TCP with TLS. Passing `None` requests the default. |
 | `username` | str or None | `"default"` | ClickHouse user name. The aliases `user` and `user_name` are also accepted. |
@@ -29,8 +29,8 @@ Use `clickhouse_connect.get_client` for a synchronous client or await `clickhous
 | `access_token` | str or None | `None` | ClickHouse Cloud JWT access token. Mutually exclusive with `token_provider` and user/password authentication. |
 | `token_provider` | callable or None | `None` | Supplies the initial JWT and refreshes it after authentication failures. `get_async_client` also accepts async providers. See [HTTP retries](#http-retries). |
 | `database` | str or None | User default | Default database. Passing `None` requests the server default for the user. |
-| `secure` | bool, int, str, or None | `False` | Select HTTPS when `interface` is not set, or TLS when `interface="tcp"`. True values are `True`, `1`, `"1"`, `"on"`, `"true"`, `"y"`, and `"yes"`. False values are `False`, `0`, `"0"`, `"off"`, `"false"`, `"n"`, `"no"`, and `None`. Strings ignore case and surrounding spaces. Other values raise `ProgrammingError`. `interface="https"` also selects HTTPS, as does port 443 or 8443 when `interface` is not set. See [Native TCP interface](#native-tcp-interface) for native TLS options. |
-| `dsn` | str or None | `None` | Connection URL. Explicit keyword arguments take precedence over values parsed from the DSN. Percent-encode reserved characters in credentials and database names. |
+| `secure` | bool, int, str, or None | `False` | Select HTTPS when `interface` is not set, or TLS when `interface="tcp"`. A client given only a host uses HTTP on port 8123. Set `secure=True` for remote servers. True values are `True`, `1`, `"1"`, `"on"`, `"true"`, `"y"`, and `"yes"`. False values are `False`, `0`, `"0"`, `"off"`, `"false"`, `"n"`, `"no"`, and `None`. Strings ignore case and surrounding spaces. Other values raise `ProgrammingError`. `interface="https"` also selects HTTPS, as do an `https://` DSN and ports 443 and 8443 when `interface` is not set. See [Native TCP interface](#native-tcp-interface) for native TLS options. |
+| `dsn` | str or None | `None` | Connection URL. An `https://` DSN selects HTTPS unless you pass `interface`. Explicit keyword arguments take precedence over values parsed from the DSN. Percent-encode reserved characters in credentials and database names. |
 | `settings` | dict or None | `None` | ClickHouse settings applied to every request made by the client. |
 | `headers` | dict or None | `None` | HTTP headers applied to every request, including client initialization. User headers are applied after driver defaults and can override them. |
 | `compress` | bool, str, or None | `True` | Enable compression or select a codec. See [HTTP compression](/integrations/language-clients/python/additional-options#compression) and [TCP compression](#tcp-supported-methods-and-options). |
@@ -60,16 +60,46 @@ For HTTP, the async factory also accepts `connector_limit=100`, `connector_limit
 
 ### HTTPS/TLS arguments {#httpstls-arguments}
 
+On the `http` interface, setting one of these options logs a warning. Boolean `verify` values and `server_host_name` do not.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `verify` | bool, int, str, or None | `True` | Validate the server certificate and hostname on TLS connections. Accepts the same boolean, integer, and string values as `secure`. `None` keeps verification on. `"proxy"` keeps verification on and defaults `tls_mode` to `"proxy"`. Strings ignore case and surrounding spaces. Other values raise `ProgrammingError` on TLS connections. |
-| `ca_cert` | str or None | `None` | CA bundle path. Use `"certifi"` to select the bundle shipped by the `certifi` package. |
+| `ca_cert` | str or None | `None` | CA bundle path. Replaces the system CA store. Use `"certifi"` to select the bundle shipped by the `certifi` package. |
 | `client_cert` | str or None | `None` | PEM client certificate, including intermediates when required. |
 | `client_cert_key` | str or None | `None` | Private key path when the key is not included in `client_cert`. |
-| `server_host_name` | str or None | `None` | TLS certificate/SNI hostname when it differs from `host`, such as through a tunnel or private endpoint. |
+| `server_host_name` | str or None | `None` | TLS certificate/SNI hostname when it differs from `host`, such as through a tunnel or private endpoint. On HTTP it sets the `Host` header. |
 | `tls_mode` | str or None | `None` | For HTTPS, `"mutual"` uses ClickHouse mutual TLS authentication. `"proxy"` and `"strict"` send the certificate at the TLS layer without enabling ClickHouse certificate authentication headers. The default `None` behaves as `"mutual"` when a client certificate is provided. See [Native TCP interface](#native-tcp-interface) for TCP behavior. |
 
 Synchronous HTTPS with `verify=False` shows urllib3's `InsecureRequestWarning` by default, which you can silence with `warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)`.
+
+#### Hybrid post-quantum key exchange {#hybrid-post-quantum-key-exchange}
+
+For HTTPS and native TCP with TLS, key exchange uses the OpenSSL library linked to Python.
+By default, OpenSSL 3.5 and later offer `X25519MLKEM768` first for TLS 1.3. The server must also support this hybrid group to negotiate it.
+OpenSSL versions before 3.5 cannot connect to a server that requires this group.
+
+OpenSSL 3.5 or later comes with the system Python on Debian 13 and Ubuntu 26.04.
+The python.org installers for macOS and Windows include it from Python 3.14.6 and in Python 3.15.
+Check the version Python uses with `python -c "import ssl; print(ssl.OPENSSL_VERSION)"`.
+
+To require `X25519MLKEM768`, use OpenSSL 3.5 or later and set `OPENSSL_CONF` to the path of this file before starting Python.
+The file replaces the default OpenSSL configuration for the whole process. Connections fail unless the server supports TLS 1.3 with this group.
+Older OpenSSL versions ignore the group setting and connect with classical key exchange.
+
+```ini
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_configuration
+
+[ssl_configuration]
+system_default = tls_defaults
+
+[tls_defaults]
+Protocol = -TLSv1.2
+Groups = X25519MLKEM768
+```
 
 ### Settings argument {#settings-argument}
 
@@ -217,7 +247,7 @@ These features raise `NotSupportedError`:
 - the `role` setting and a per-call `quota_key` setting
 - `FORMAT` and `INTO OUTFILE` clauses in `command`
 
-The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9000/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy dialect raises `NotSupportedError` when opening a TCP connection.
+The DB-API `connect` function and the synchronous SQLAlchemy dialect pass `interface="tcp"` through, for example `clickhousedb://user:password@host:9440/default?interface=tcp`. Queries, DDL, reflection, and inserts work. The async SQLAlchemy dialect raises `NotSupportedError` when opening a TCP connection.
 
 A TCP client has one connection. Calls wait for the current operation to finish, with no limit on that wait. While a streaming result is open, other queries, commands, and inserts on the same client raise `ProgrammingError`, and `ping` returns `False`. Consume or close the stream first. If the client has not finished reading the response when you close a stream, it closes the connection. The next call opens a new one.
 
@@ -299,6 +329,7 @@ import clickhouse_connect
 # Create once at startup
 client = clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
 )
@@ -318,6 +349,7 @@ Avoid creating clients repeatedly:
 for i in range(1000):
     client = clickhouse_connect.get_client(
         host="my-host",
+        secure=True,
         username="default",
         password="password",
     )
@@ -340,6 +372,7 @@ import threading
 # Option 1: Disable sessions (recommended for shared clients)
 client = clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
     autogenerate_session_id=False,
@@ -366,6 +399,7 @@ def worker(thread_id):
     # Each thread gets its own client with isolated session
     client = clickhouse_connect.get_client(
         host="my-host",
+        secure=True,
         username="default",
         password="password",
     )
@@ -381,6 +415,7 @@ Always close clients at shutdown. For the synchronous HTTP client, `client.close
 ```python
 client = clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
 )
@@ -395,6 +430,7 @@ Or use a context manager:
 ```python
 with clickhouse_connect.get_client(
     host="my-host",
+    secure=True,
     username="default",
     password="password",
 ) as client:
