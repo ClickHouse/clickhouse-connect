@@ -71,6 +71,34 @@ For HTTP, the async factory also accepts `connector_limit=100`, `connector_limit
 
 Synchronous HTTPS with `verify=False` shows urllib3's `InsecureRequestWarning` by default, which you can silence with `warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)`.
 
+#### Hybrid post-quantum key exchange {#hybrid-post-quantum-key-exchange}
+
+For HTTPS and native TCP with TLS, key exchange uses the OpenSSL library linked to Python.
+By default, OpenSSL 3.5 and later offer `X25519MLKEM768` first for TLS 1.3. The server must also support this hybrid group to negotiate it.
+OpenSSL versions before 3.5 cannot connect to a server that requires this group.
+
+OpenSSL 3.5 or later comes with the system Python on Debian 13 and Ubuntu 26.04.
+The python.org installers for macOS and Windows include it from Python 3.14.6 and in Python 3.15.
+Check the version Python uses with `python -c "import ssl; print(ssl.OPENSSL_VERSION)"`.
+
+To require `X25519MLKEM768`, use OpenSSL 3.5 or later and set `OPENSSL_CONF` to the path of this file before starting Python.
+The file replaces the default OpenSSL configuration for the whole process. Connections fail unless the server supports TLS 1.3 with this group.
+Older OpenSSL versions ignore the group setting and connect with classical key exchange.
+
+```ini
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_configuration
+
+[ssl_configuration]
+system_default = tls_defaults
+
+[tls_defaults]
+Protocol = -TLSv1.2
+Groups = X25519MLKEM768
+```
+
 ### Settings argument {#settings-argument}
 
 Finally, the `settings` argument to `get_client` is used to pass additional ClickHouse settings to the server for each client request. Note that in most cases, users with *readonly*=*1* access can't alter settings sent with a query, so ClickHouse Connect will drop such settings in the final request and log a warning. The following settings apply only to HTTP queries/sessions used by ClickHouse Connect, and aren't documented as general ClickHouse settings.
