@@ -183,6 +183,17 @@ def test_transport_settings(param_client, call):
     assert len(result.result_set) > 0
 
 
+def test_generic_args_leave_caller_settings_intact(client_factory, call):
+    settings = {"max_threads": 4}
+    first = client_factory(settings=settings, generic_args={"ch_max_threads": "2", "max_block_size": "1234"})
+    assert int(call(first.command, "SELECT getSetting('max_threads')")) == 2
+    assert int(call(first.command, "SELECT getSetting('max_block_size')")) == 1234
+    assert settings == {"max_threads": 4}
+
+    second = client_factory(settings=settings)
+    assert int(call(second.command, "SELECT getSetting('max_threads')")) == 4
+
+
 def test_initial_settings_override_generated_defaults(client_factory):
     client = client_factory(settings={"date_time_input_format": "basic"})
     assert client.get_client_setting("date_time_input_format") == "basic"

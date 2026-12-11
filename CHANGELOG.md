@@ -12,6 +12,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- Creating a client with generic connection arguments now leaves the caller's settings dictionary intact. Reusing it for another client no longer carries over overrides from the first connection.
 - Alembic autogenerate raises `UnsupportedTableChangeError` when a column's `CODEC`, `TTL`, `ALIAS`, or `MATERIALIZED` option differs from the server. This includes options the model omits, and models without a declared engine. Before, autogenerate reported no change. Declare the server value or pass `clickhousedb_compare_table_options=False` to skip the check. If the server cannot normalize an option, for example under `readonly = 1` or without the `CREATE TEMPORARY TABLE` grant, the error marks it as unverified and names the server error.
 - `make_include_name` and `make_include_object` accept `exclude_mv_pattern=None` to disable suffix filtering. The worked example uses it so regular tables whose names end in `_mv` are compared.
 - Importing `clickhouse-connect` no longer disables urllib3's `InsecureRequestWarning` for the whole process. Synchronous HTTPS clients with `verify=False` now show it by default. To hide it, use `warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)`.

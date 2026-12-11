@@ -470,7 +470,7 @@ def create_client(
         return TcpClient(*client_args, **client_kwargs)
     _validate_access_token(access_token, token_provider, username, password)
 
-    settings = settings or {}
+    settings = dict(settings or {})
     if interface.startswith("http"):
         if generic_args:
             client_params = signature(HttpClient).parameters
@@ -728,7 +728,7 @@ async def create_async_client(
     headers = _pop_headers_arg(headers, kwargs)
     _validate_access_token(access_token, token_provider, username, password)
 
-    settings = settings or {}
+    settings = dict(settings or {})
     generic_connector_options: dict[str, Any] = {}
     if generic_args:
         client_params = signature(_AsyncClient).parameters
