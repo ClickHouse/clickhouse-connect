@@ -184,6 +184,8 @@ The default is an in-memory database. Pass `path="/data/my_chdb"` or use `dsn="c
 
 ### Native TCP interface {#native-tcp-interface}
 
+If you use `clickhouse-driver`, see the [migration guide](https://github.com/ClickHouse/clickhouse-connect/blob/main/MIGRATING_FROM_CLICKHOUSE_DRIVER.md) for API changes and examples.
+
 Both client factories support the ClickHouse native TCP protocol. Select it with `interface="tcp"` or a `tcp://` DSN. The default port is 9000. Enable TLS with the `secure=True` keyword argument, `interface="tcps"`, or a `tcps://` DSN. TLS defaults to port 9440, the native port on ClickHouse Cloud. Port 9440 always selects TLS, even with `secure=False`.
 
 Run `pip install "clickhouse-connect[tcp]"` with a driver release that includes TCP support. The extra requires `clickhouse-connect-core` 0.3.0 or later. Both TCP clients work without `aiohttp`. Without a compatible core, client creation raises `ImportError`.
