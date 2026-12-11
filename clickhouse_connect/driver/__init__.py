@@ -386,9 +386,9 @@ def create_client(
     :param send_progress: Deprecated, has no effect.  Previous functionality is now automatically determined
     :param verify: Verify the server certificate in secure/https mode
     :param ca_cert: If verify is True, the file path to Certificate Authority root to validate ClickHouse server
-     certificate, in .pem format.  Ignored if verify is False.  This is not necessary if the ClickHouse server
-     certificate is trusted by the operating system.  To trust the maintained list of "global" public root
-     certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
+     certificate, in .pem format.  Replaces the system CA store.  Ignored if verify is False.  This is not
+     necessary if the ClickHouse server certificate is trusted by the operating system.  To trust the maintained
+     list of "global" public root certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
     :param client_cert: File path to a TLS Client certificate in .pem format.  This file should contain any
       applicable intermediate certificates
     :param client_cert_key: File path to the private key for the Client Certificate.  Required if the private key
@@ -629,9 +629,9 @@ async def create_async_client(
       in the ClickHouse system.query_log.
     :param verify: Verify the server certificate in secure/https mode
     :param ca_cert: If verify is True, the file path to Certificate Authority root to validate ClickHouse server
-     certificate, in .pem format.  Ignored if verify is False.  This is not necessary if the ClickHouse server
-     certificate is trusted by the operating system.  To trust the maintained list of "global" public root
-     certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
+     certificate, in .pem format.  Replaces the system CA store.  Ignored if verify is False.  This is not
+     necessary if the ClickHouse server certificate is trusted by the operating system.  To trust the maintained
+     list of "global" public root certificates maintained by the Python 'certifi' package, set ca_cert to 'certifi'
     :param client_cert: File path to a TLS Client certificate in .pem format.  This file should contain any
       applicable intermediate certificates
     :param client_cert_key: File path to the private key for the Client Certificate.  Required if the private key
