@@ -53,6 +53,16 @@ def test_compact_describe_preserves_reflected_defaults(test_engine, table_contex
             engine.dispose()
 
 
+def test_readonly_reflection_preserves_column_metadata(test_engine, table_context):
+    table = "test_readonly_reflect_metadata"
+    with table_context(table, ["key UInt32", "value UInt32 DEFAULT 7"]):
+        with test_engine.connect() as connection:
+            readonly = connection.execution_options(settings={"readonly": 1})
+            assert readonly.execute(text("SELECT getSetting('readonly')")).scalar_one() == 1
+            columns = {col["name"]: col for col in inspect(readonly).get_columns(table)}
+            assert columns["value"]["server_default"] == "7"
+
+
 def test_types_reflection(test_engine: Engine, test_db: str):
     with test_engine.begin() as conn:
         conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.sqlalchemy_types_test"))
