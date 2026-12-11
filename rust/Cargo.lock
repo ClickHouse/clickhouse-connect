@@ -32,8 +32,8 @@ dependencies = [
 
 [[package]]
 name = "ch-core-rs"
-version = "0.3.5"
-source = "git+https://github.com/ClickHouse/ch-core-rs?tag=v0.3.5#850527c0e3b9b7646e786f16b0608886fdb91a0a"
+version = "0.3.6"
+source = "git+https://github.com/ClickHouse/ch-core-rs?tag=v0.3.6#f3c407d4c89676fb713b984220422efe996da01b"
 dependencies = [
  "cityhash-rs",
  "zstd",
@@ -42,7 +42,7 @@ dependencies = [
 [[package]]
 name = "ch-tcp-proto"
 version = "0.1.0"
-source = "git+https://github.com/ClickHouse/ch-core-rs?tag=v0.3.5#850527c0e3b9b7646e786f16b0608886fdb91a0a"
+source = "git+https://github.com/ClickHouse/ch-core-rs?tag=v0.3.6#f3c407d4c89676fb713b984220422efe996da01b"
 dependencies = [
  "ch-core-rs",
 ]

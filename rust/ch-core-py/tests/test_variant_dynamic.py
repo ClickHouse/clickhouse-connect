@@ -1,3 +1,4 @@
+from copy import copy
 from types import SimpleNamespace
 
 from helpers import (
@@ -34,6 +35,23 @@ def _basic_variant_block(discriminators, string_values, uint_values):
     body.extend(_encode_plain_body("String", string_values))
     body.extend(_encode_plain_body("UInt64", uint_values))
     return build_native_block_from_bodies([("v", "Variant(String, UInt64)", bytes(body))], len(discriminators))
+
+
+@pytest.fixture
+def reversed_variant_order(monkeypatch):
+    from clickhouse_connect.datatypes import registry
+
+    get_from_name = registry.get_from_name
+
+    def get_type_with_reversed_order(type_name):
+        ch_type = get_from_name(type_name)
+        if ch_type.base_type != "Variant":
+            return ch_type
+        variant = copy(ch_type)
+        variant.element_types = ch_type.element_types[::-1]
+        return variant
+
+    monkeypatch.setattr(registry, "get_from_name", get_type_with_reversed_order)
 
 
 class TestVariant:
@@ -102,12 +120,16 @@ class TestVariant:
             ("{}", "Map(String, JSON(SKIP {}))"),
         ],
     )
+    @pytest.mark.usefixtures("reversed_variant_order")
     def test_encode_declared_variant_order_mismatch(self, container, member):
-        first, second = member.format("a"), member.format("skip")
+        first, second = member.format("a"), member.format("b")
         type_name = container.format(f"Variant({first}, {second})")
         with pytest.raises(NotImplementedError, match="Variant member order"):
             _ch_core.encode_native_block(["v"], [type_name], [[]], 0)
         assert _ch_core.encode_native_block(["v"], [type_name], [[]], 0, type_names_from_server=[True])
+
+    def test_encode_declared_variant_json_skip_order(self):
+        assert _ch_core.encode_native_block(["v"], ["Variant(JSON(SKIP a), JSON(SKIP skip))"], [[]], 0)
 
     def test_encode_consistent_variant_aliases(self):
         encoded = _ch_core.encode_native_block(["v"], ["Variant(Bool, Boolean, String)"], [[True, "user_1"]], 2)
@@ -115,13 +137,14 @@ class TestVariant:
         assert batch.column_type_names == ["Variant(Bool, String)"]
         assert list(batch.column_data(0)) == [True, "user_1"]
 
+    @pytest.mark.usefixtures("reversed_variant_order")
     def test_encode_variant_order_mismatch_checks_other_declarations_before_fallback(self):
         from clickhouse_connect.driver.exceptions import NotSupportedError
 
         with pytest.raises(NotSupportedError, match="Variant member order"):
             _ch_core.encode_native_block(
                 ["unsupported", "json", "aliases"],
-                ["Object('json')", "Variant(JSON(SKIP a), JSON(SKIP skip))", "Variant(Bool, Boolean, String)"],
+                ["Object('json')", "Variant(JSON(SKIP a), JSON(SKIP b))", "Variant(Bool, Boolean, String)"],
                 [[], [], []],
                 0,
             )
