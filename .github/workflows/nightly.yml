@@ -1,0 +1,55 @@
+name: Nightly
+
+# Runs each main branch workflow that has not run on main in the last 20 hours,
+# and fails when that run fails.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '53 1 * * *'
+
+permissions:
+  actions: write
+
+jobs:
+  run:
+    runs-on: ubuntu-26.04
+    name: ${{ matrix.workflow }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        workflow: [on_push.yml, binding_ci.yml]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WORKFLOW: ${{ matrix.workflow }}
+    steps:
+      - name: Run on main if it has not run recently
+        run: |
+          since=$(date -u -d '20 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          recent=$(gh run list --workflow "$WORKFLOW" --branch main --created ">=$since" --limit 100 \
+            --json event,conclusion \
+            --jq '[.[] | select((.event == "push" or .event == "workflow_dispatch") and .conclusion != "cancelled")] | length')
+          if [ "$recent" -gt 0 ]; then
+            echo "$WORKFLOW ran on main since $since, skipping"
+            exit 0
+          fi
+
+          run_id=$(gh api --method POST "repos/$GH_REPO/actions/workflows/$WORKFLOW/dispatches" \
+            -H 'X-GitHub-Api-Version: 2026-03-10' -f ref=main -F return_run_details=true \
+            --jq '.workflow_run_id // empty')
+          if [ -z "$run_id" ]; then
+            echo "::error::GitHub did not return a run ID for $WORKFLOW"
+            exit 1
+          fi
+          echo "Watching $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run_id"
+
+          gh run watch "$run_id" --interval 60 > /dev/null || true
+          conclusion=$(gh run view "$run_id" --json conclusion --jq .conclusion)
+          echo "$WORKFLOW finished: $conclusion"
+          # A push to main can replace a queued run of the same workflow.
+          case "$conclusion" in
+            success|cancelled) ;;
+            *) exit 1 ;;
+          esac
