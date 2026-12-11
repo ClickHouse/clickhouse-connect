@@ -60,13 +60,15 @@ For HTTP, the async factory also accepts `connector_limit=100`, `connector_limit
 
 ### HTTPS/TLS arguments {#httpstls-arguments}
 
+On the `http` interface, setting one of these options logs a warning. Boolean `verify` values and `server_host_name` do not.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `verify` | bool, int, str, or None | `True` | Validate the server certificate and hostname on TLS connections. Accepts the same boolean, integer, and string values as `secure`. `None` keeps verification on. `"proxy"` keeps verification on and defaults `tls_mode` to `"proxy"`. Strings ignore case and surrounding spaces. Other values raise `ProgrammingError` on TLS connections. |
 | `ca_cert` | str or None | `None` | CA bundle path. Use `"certifi"` to select the bundle shipped by the `certifi` package. |
 | `client_cert` | str or None | `None` | PEM client certificate, including intermediates when required. |
 | `client_cert_key` | str or None | `None` | Private key path when the key is not included in `client_cert`. |
-| `server_host_name` | str or None | `None` | TLS certificate/SNI hostname when it differs from `host`, such as through a tunnel or private endpoint. |
+| `server_host_name` | str or None | `None` | TLS certificate/SNI hostname when it differs from `host`, such as through a tunnel or private endpoint. On HTTP it sets the `Host` header. |
 | `tls_mode` | str or None | `None` | For HTTPS, `"mutual"` uses ClickHouse mutual TLS authentication. `"proxy"` and `"strict"` send the certificate at the TLS layer without enabling ClickHouse certificate authentication headers. The default `None` behaves as `"mutual"` when a client certificate is provided. See [Native TCP interface](#native-tcp-interface) for TCP behavior. |
 
 Synchronous HTTPS with `verify=False` shows urllib3's `InsecureRequestWarning` by default, which you can silence with `warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)`.
