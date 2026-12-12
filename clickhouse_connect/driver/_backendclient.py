@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from clickhouse_connect.driver._backend.httpcommon import _request_is_read_only, parse_command_body
 from clickhouse_connect.driver._backend.models import QueryRuntime
-from clickhouse_connect.driver.binding import _query_is_read_only, bind_query
+from clickhouse_connect.driver.binding import _bind_query_for_execution, _query_is_read_only, bind_query
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.ctypes import RespBuffCls
 from clickhouse_connect.driver.exceptions import Error, ProgrammingError
@@ -161,7 +161,8 @@ class SyncBackendClient(Client):
         """
         See BaseClient doc_string for this method
         """
-        bound_cmd, bind_params = bind_query(cmd, parameters, self.server_tz)
+        binder = bind_query if data is not None else _bind_query_for_execution
+        bound_cmd, bind_params = binder(cmd, parameters, self.server_tz)
         runtime = QueryRuntime(
             database=self.database if use_database else None,
             settings=self._validate_settings(settings or {}),

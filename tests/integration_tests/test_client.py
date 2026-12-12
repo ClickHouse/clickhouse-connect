@@ -616,7 +616,7 @@ def test_parameter_generated_query_terminator(param_client, call, statement):
 def test_inline_insert_data_keeps_semicolons(param_client, call, table_context):
     with table_context("test_inline_semicolon_data", ["s String"]):
         call(param_client.command, "INSERT INTO test_inline_semicolon_data (s) FORMAT TabSeparated\nvalue_1;\n")
-        call(param_client.query, "INSERT INTO test_inline_semicolon_data (s) FORMAT TabSeparated\nvalue_2;\n")
+        call(param_client.query, "INSERT INTO test_inline_semicolon_data (s) FORMAT TabSeparated\nvalue_2;;")
 
         class SqlKeyword:
             def __str__(self):
@@ -624,11 +624,23 @@ def test_inline_insert_data_keeps_semicolons(param_client, call, table_context):
 
         call(
             param_client.query,
-            "WITH 1 AS y %(verb)s INTO test_inline_semicolon_data (s) FORMAT TabSeparated\nvalue_3;\n",
+            "WITH 1 AS y %(verb)s INTO test_inline_semicolon_data (s) FORMAT TabSeparated value_3;",
             parameters={"verb": SqlKeyword()},
         )
+        call(param_client.command, "INSERT INTO test_inline_semicolon_data (s) FORMAT TabSeparated\n;")
         result = call(param_client.query, "SELECT s FROM test_inline_semicolon_data ORDER BY s")
-        assert result.result_rows == [("value_1;",), ("value_2;",), ("value_3;",)]
+        assert result.result_rows == [(";",), ("value_1;",), ("value_2;;",), ("value_3;",)]
+
+
+@pytest.mark.http_only("Separate command body data is unavailable over TCP")
+def test_insert_format_strips_terminator_before_separate_data(param_client, call, table_context):
+    with table_context("test_separate_semicolon_data", ["s String"]):
+        call(
+            param_client.command,
+            "INSERT INTO test_separate_semicolon_data (s) FORMAT TabSeparated;",
+            data="value;\n",
+        )
+        assert call(param_client.query, "SELECT s FROM test_separate_semicolon_data").result_rows == [("value;",)]
 
 
 @pytest.mark.http_only("Raw inserts are unavailable over TCP")
@@ -650,12 +662,10 @@ def test_raw_inline_insert_data_keeps_semicolons(param_client, call, consume_str
         call(
             param_client.raw_query,
             "INSERT INTO test_raw_inline_semicolon_data (s) FORMAT TabSeparated\nvalue_3;",
-            fmt="TabSeparated",
         )
         stream = call(
             param_client.raw_stream,
             "INSERT INTO test_raw_inline_semicolon_data (s) FORMAT TabSeparated\nvalue_4;",
-            fmt="TabSeparated",
         )
         consume_stream(stream)
         result = call(param_client.query, "SELECT s FROM test_raw_inline_semicolon_data")
