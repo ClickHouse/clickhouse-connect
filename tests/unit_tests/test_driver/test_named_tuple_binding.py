@@ -20,6 +20,7 @@ SHAPES = [
     (f"Tuple(label String, value {NAMED})", {"value": VALUE, "label": "user_1"}, "('user_1', (13, 79))"),
     (f"Array(Tuple(String, {NAMED}))", [("user_1", VALUE)], "[('user_1', (13, 79))]"),
     (f"Nullable({NAMED})", VALUE, "(13, 79)"),
+    (f"SimpleAggregateFunction(any, {NAMED})", VALUE, "(13, 79)"),
     (f"Nullable({NAMED})", None, "\\N"),
     (f"LowCardinality(Nullable({NAMED}))", VALUE, "(13, 79)"),
     (f"Array(Nullable({NAMED}))", [None, VALUE], "[NULL, (13, 79)]"),

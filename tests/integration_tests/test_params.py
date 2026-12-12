@@ -136,6 +136,12 @@ def test_datetime_64_params(param_client: Client, call):
     "type_hint, value, expected",
     [
         ("Tuple(a DateTime64(6), b Int32)", (datetime(2024, 1, 2, 3, 4, 5, 123456), 1), "('2024-01-02 03:04:05.123456',1)"),
+        ("SimpleAggregateFunction(max, DateTime64(6))", datetime(2024, 1, 2, 3, 4, 5, 123456), "2024-01-02 03:04:05.123456"),
+        (
+            "SimpleAggregateFunction(any, Tuple(stamp DateTime64(6, 'UTC'), code UInt8))",
+            {"code": 7, "stamp": datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=timezone.utc)},
+            "('2024-01-02 03:04:05.123456',7)",
+        ),
         (
             "Tuple(a DateTime64(6, 'Asia/Tokyo'))",
             (datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=timezone.utc),),

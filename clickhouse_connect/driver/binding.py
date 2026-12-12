@@ -1002,13 +1002,17 @@ def finalize_query(query: str, parameters: Sequence | dict[str, Any] | None, ser
 # Cached because containers unwrap the same element type for every value
 @lru_cache(maxsize=256)
 def _unwrap_outer(type_str: str) -> tuple[str, tuple]:
-    """Strip LowCardinality/Nullable wrappers and return (base_name, args)"""
+    """Unwrap a parameter type to the type used to format its value."""
     base = type_str.strip()
     while True:
         base_name, values, _ = parse_callable(base)
-        if base_name.lower() not in ("lowcardinality", "nullable") or len(values) != 1:
+        wrapper = base_name.lower()
+        if wrapper in ("lowcardinality", "nullable") and len(values) == 1:
+            base = str(values[0])
+        elif wrapper == "simpleaggregatefunction" and len(values) == 2:
+            base = str(values[1])
+        else:
             return base_name, values
-        base = str(values[0])
 
 
 @lru_cache(maxsize=256)
