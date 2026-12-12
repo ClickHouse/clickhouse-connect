@@ -295,14 +295,26 @@ def test_empty_tuple_uses_server_canonical_name():
 
 
 @pytest.mark.parametrize("preserve_names", [False, True])
+def test_parse_columns_ignores_whitespace_after_unnamed_element(preserve_names):
+    assert parse_columns("(Int8 , String)", preserve_names=preserve_names) == ((), ("Int8", "String"))
+    assert parse_columns("(Nullable(Int8) , String )", preserve_names=preserve_names) == ((), ("Nullable(Int8)", "String"))
+    assert parse_columns("(a Int8 , b String )", preserve_names=preserve_names) == (("a", "b"), ("Int8", "String"))
+
+
+@pytest.mark.parametrize("preserve_names", [False, True])
 def test_parse_columns_empty_parentheses(preserve_names):
     assert parse_columns("()", preserve_names=preserve_names) == ((), ())
 
 
-@pytest.mark.parametrize("expression", ["(value )", "(UInt8,)"])
+@pytest.mark.parametrize("expression", ["(UInt8,)", "(UInt8 ,)"])
 def test_parse_columns_preserves_malformed_empty_final_column(expression):
     _, columns = parse_columns(expression)
     assert columns[-1] == ""
+
+
+def test_unknown_type_before_closing_parenthesis_is_rejected():
+    with pytest.raises(InternalError, match="Unrecognized ClickHouse type base: value"):
+        get_from_name("Tuple(value )")
 
 
 @pytest.mark.parametrize("type_name", ["Nested", "Variant"])
