@@ -454,6 +454,15 @@ def _has_inline_insert_format(query: str) -> bool:
         return False
 
     index = _skip_sql_trivia(query, target)
+    # TABLE and FUNCTION can be modifiers here, but after this point they
+    # can also be ordinary identifiers in the target name.
+    for modifier in ("TABLE", "FUNCTION"):
+        if index == len(query):
+            return False
+        token, end = _next_sql_token(query, index, {})
+        if token == _SQL_TOKEN_WORD and query[index:end].upper() == modifier:
+            index = _skip_sql_trivia(query, end)
+
     depth = 0
     target_name = True
     while index < len(query):
@@ -487,7 +496,7 @@ def _has_inline_insert_format(query: str) -> bool:
                         # followed the format name. Separating whitespace can introduce
                         # inline data, including a row consisting of ";".
                         return name_end < len(query) and query[name_end] != ";"
-        target_name = query[index:end] == "." or (target_name and query[index:end].upper() in ("TABLE", "FUNCTION"))
+        target_name = query[index:end] == "."
         index = end
     return False
 
