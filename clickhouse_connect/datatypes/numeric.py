@@ -419,7 +419,7 @@ class Enum16(Enum):
 
 
 class Decimal(ClickHouseType):
-    __slots__ = "prec", "scale", "_mult", "_zeros", "byte_size", "_array_type"
+    __slots__ = "prec", "scale", "_mult", "_limit", "byte_size", "_array_type"
     python_type = decimal.Decimal
     dec_size = 0
     _type_args = _TypeArgs(2, 2, integer_bounds=((0, 1, 76), (1, 0, 76)))
@@ -442,8 +442,8 @@ class Decimal(ClickHouseType):
         self.prec = prec
         self.scale = scale
         self._mult = 10**scale
+        self._limit = 10**prec
         self.byte_size = size // 8
-        self._zeros = bytes([0] * self.byte_size)
         self._name_suffix = f"({prec}, {scale})"
         self._array_type = array_type(self.byte_size, True)
 
@@ -462,9 +462,18 @@ class Decimal(ClickHouseType):
             dec = decimal.Decimal
             mult = self._mult
             if self.nullable:
-                write_array(self._array_type, [int(dec(str(x)) * mult) if x else 0 for x in column], dest, ctx.column_name)
+                scaled = [int(dec(str(x)) * mult) if x else 0 for x in column]
             else:
-                write_array(self._array_type, [int(dec(str(x)) * mult) for x in column], dest, ctx.column_name)
+                scaled = [int(dec(str(x)) * mult) for x in column]
+            self._check_precision(scaled, column, ctx)
+            write_array(self._array_type, scaled, dest, ctx.column_name)
+
+    def _check_precision(self, scaled: Sequence[int], column: Sequence, ctx: InsertContext) -> None:
+        """Reject values with more than prec digits, which the server would store as a Decimal overflow."""
+        limit = self._limit
+        for ix, value in enumerate(scaled):
+            if not -limit < value < limit:
+                raise ctx.data_error(f"{self.name} value {column[ix]} exceeds precision {self.prec}")
 
     def _active_null(self, ctx: QueryContext):
         if ctx.use_none:
@@ -495,20 +504,20 @@ class BigDecimal(Decimal, registered=False):
                 app(dec(ifb(source.read_bytes(sz), "little", signed=True)).scaleb(-scale))
         return column
 
-    def _write_column_binary(self, column: Sequence | MutableSequence, dest: bytearray, _ctx):
-        with decimal.localcontext() as ctx:
-            ctx.prec = decimal.MAX_PREC
-            ctx.clamp = 0
+    def _write_column_binary(self, column: Sequence | MutableSequence, dest: bytearray, ctx: InsertContext):
+        with decimal.localcontext() as dec_ctx:
+            dec_ctx.prec = decimal.MAX_PREC
+            dec_ctx.clamp = 0
             mult = decimal.Decimal(f"{self._mult}.{'0' * self.scale}")
             sz = self.byte_size
             itb = int.to_bytes
             if self.nullable:
-                v = self._zeros
-                for x in column:
-                    dest += v if not x else itb(int(decimal.Decimal(str(x)) * mult), sz, "little", signed=True)
+                scaled = [int(decimal.Decimal(str(x)) * mult) if x else 0 for x in column]
             else:
-                for x in column:
-                    dest += itb(int(decimal.Decimal(str(x)) * mult), sz, "little", signed=True)
+                scaled = [int(decimal.Decimal(str(x)) * mult) for x in column]
+            self._check_precision(scaled, column, ctx)
+            for value in scaled:
+                dest += itb(value, sz, "little", signed=True)
 
 
 class Decimal32(Decimal):
