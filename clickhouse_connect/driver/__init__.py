@@ -403,8 +403,8 @@ def create_client(
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
     :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
     :param send_receive_timeout: Read timeout in seconds for http connection
-    :param client_name: client_name prepended to the HTTP User Agent header. Set this to track client queries
-      in the ClickHouse system.query_log.
+    :param client_name: Prefix for the generated HTTP User-Agent or native TCP client name. In
+      system.query_log, HTTP records it in http_user_agent and TCP records it in client_name.
     :param send_progress: Deprecated, has no effect.  Previous functionality is now automatically determined
     :param verify: Verify the server certificate in secure/https mode
     :param ca_cert: If verify is True, the file path to Certificate Authority root to validate ClickHouse server
@@ -648,8 +648,8 @@ async def create_async_client(
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
     :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
     :param send_receive_timeout: Read timeout in seconds for http connection
-    :param client_name: client_name prepended to the HTTP User Agent header. Set this to track client queries
-      in the ClickHouse system.query_log.
+    :param client_name: Prefix for the generated HTTP User-Agent or native TCP client name. In
+      system.query_log, HTTP records it in http_user_agent and TCP records it in client_name.
     :param verify: Verify the server certificate in secure/https mode
     :param ca_cert: If verify is True, the file path to Certificate Authority root to validate ClickHouse server
      certificate, in .pem format.  Replaces the system CA store.  Ignored if verify is False.  This is not

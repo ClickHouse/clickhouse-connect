@@ -465,10 +465,18 @@ def response_timezone(conn: ConnectionState, settings: list[_WireSetting]) -> st
     return session_timezone or conn.timezone
 
 
-def client_hello(client_name: str | None, username: str, password: str, quota_key: str, *, compression: bool) -> dict[str, str | int]:
+def client_hello(
+    client_name: str | None,
+    username: str,
+    password: str,
+    quota_key: str,
+    *,
+    compression: bool,
+    mode: Literal["sync", "async"] = "sync",
+) -> dict[str, str | int]:
     major, minor, *_ = common.version().split(".")
     hello: dict[str, str | int] = {
-        "client_name": common.build_client_name(client_name),
+        "client_name": common.build_client_name(client_name, mode=mode, protocol="tcp"),
         "user": username,
         "password": password,
         "database": "",
