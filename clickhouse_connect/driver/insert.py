@@ -224,7 +224,15 @@ class InsertContext(BaseQueryContext):
                 data.append([None if nat_mask[i] else obj_col[i] for i in range(len(obj_col))])
                 continue
             elif "datetime" in np_type and (options.pd_time_test(df_col) or "datetime64" in str(df_col.dtype)):
-                np_col = df_col.to_numpy(dtype=np_type)
+                src_dtype = df_col.dtype
+                # keep the source unit (also for tz-aware and Arrow columns) so the range check sees the original ticks
+                src_unit = getattr(src_dtype, "unit", None) or getattr(getattr(src_dtype, "pyarrow_dtype", None), "unit", None)
+                if isinstance(src_dtype, options.np.dtype) and src_dtype.kind == "M":
+                    np_col = _cast_datetime64(df_col.to_numpy(), np_type, col_name)
+                elif src_unit:
+                    np_col = _cast_datetime64(df_col.to_numpy(dtype=f"datetime64[{src_unit}]"), np_type, col_name)
+                else:
+                    np_col = df_col.to_numpy(dtype=np_type)
                 int_col = np_col.astype("int64")
                 if df_col.hasnans:
                     nat_mask = options.pd.isnull(df_col).to_numpy()
@@ -284,8 +292,31 @@ class InsertContext(BaseQueryContext):
     def _np_datetime_ticks(self, column: "NDArray[datetime64]", col_name: str, col_type: "ClickHouseType") -> "NDArray[int64]":
         if "date" in col_type.np_type:
             self.column_formats[col_name] = "int"
-            column = column.astype(col_type.np_type, copy=False)
+            column = _cast_datetime64(column, col_type.np_type, col_name)
         return column.view("int64")
 
     def data_error(self, error_message: str) -> DataError:
         return DataError(f"Failed to write column '{self.column_name}': {error_message}")
+
+
+def _cast_datetime64(column, np_type: str, col_name: str):
+    """Cast a datetime64 array to np_type, raising DataError if a value does not fit.
+
+    NumPy before 2.5 wraps the int64 ticks when it casts to a finer unit, so a value
+    outside the target range would be stored as a different time with no error.
+    """
+    np = options.np
+    dst_dtype = np.dtype(np_type)
+    if column.dtype.kind == "M" and column.dtype != dst_dtype and np.can_cast(column.dtype, dst_dtype, "safe"):
+        # The largest target value expressed in the source dtype (unit and multiplier), rounded toward zero.
+        # The range is symmetric because the smallest int64 is NaT.
+        limit = np.array(2**63 - 1, dtype="int64").view(dst_dtype).astype(column.dtype).astype("int64")
+        ticks = column.astype("int64")
+        wrapped = ((ticks > limit) | (ticks < -limit)) & ~np.isnat(column)
+        if wrapped.any():
+            bad = column[wrapped].flat[0]
+            raise DataError(f"Column '{col_name}': datetime value {bad} is out of range for {np_type}")
+    try:
+        return column.astype(np_type, copy=False)
+    except OverflowError as ex:
+        raise DataError(f"Column '{col_name}': datetime value out of range for {np_type}") from ex
