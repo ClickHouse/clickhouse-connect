@@ -104,6 +104,22 @@ def test_names():
     assert array_type.name == ("Array(Enum8('ip_address' = -2, 'user_name' = 1, 'forwarded_ip_address' = 3, 'client_key' = 4))")
 
 
+@pytest.mark.parametrize(
+    ("with_comma", "without_comma"),
+    [
+        ("Tuple(Int8, String,)", "Tuple(Int8, String)"),
+        ("Variant(Int8, String,)", "Variant(Int8, String)"),
+        ("Nested(id Int8,)", "Nested(id Int8)"),
+        ("Enum8('a' = 1,)", "Enum8('a' = 1)"),
+        ("Nullable(Int8,)", "Nullable(Int8)"),
+        ("LowCardinality(Nullable(String,))", "LowCardinality(Nullable(String))"),
+    ],
+)
+def test_type_names_accept_trailing_commas(with_comma, without_comma):
+    expected = gfn(without_comma)
+    assert gfn(with_comma).name == expected.name
+
+
 def test_nested_parse():
     nested_type = gfn("Nested(str1 String, int32 UInt32)")
     assert nested_type.name == "Nested(str1 String, int32 UInt32)"

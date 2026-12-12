@@ -153,6 +153,15 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
             assigned = True
         elif char != " ":
             if char in (",", ")"):
+                if (
+                    char == ")"
+                    and not assigned
+                    and not "".join(value).strip()
+                    and keys
+                    and len(keys) == len(values)
+                    and expr[: pos - 1].rstrip().endswith(",")
+                ):
+                    break
                 values.append(int("".join(value)) if value or assigned else None)
                 value = []
                 assigned = False
@@ -174,7 +183,7 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     return tuple(sorted_keys), tuple(sorted_values)
 
 
-def parse_columns(expr: str, preserve_names: bool = False):
+def parse_columns(expr: str, preserve_names: bool = False, *, allow_trailing_comma: bool = False):
     """
     Parse a ClickHouse column list of the form (col1 String, col2 Array(Tuple(String, Int32))).  This also handles
     unnamed columns (such as Tuple definitions).  Mixed named and unnamed columns are not currently supported.
@@ -223,6 +232,8 @@ def parse_columns(expr: str, preserve_names: bool = False):
                     label = ""
                     continue
                 elif char == ")":
+                    if allow_trailing_comma and not label and not named and columns and columns[-1]:
+                        break
                     if label or named or columns:
                         columns.append(label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label)
                     break
