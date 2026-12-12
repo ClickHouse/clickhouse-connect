@@ -255,3 +255,37 @@ def test_convert_datetime64_in_ns_range_and_coarser_targets_unchanged():
     fine = np.array(["2024-05-06T07:08:09.123456789"], dtype="datetime64[ns]").reshape(1, 1)
     ctx = InsertContext("fake_table", ["d"], [get_from_name("DateTime64(3)")], fine)
     assert ctx._block_rows == [[1714979289123]]
+
+
+@pytest.mark.parametrize("structured", [False, True])
+@pytest.mark.parametrize(
+    "dtype, value",
+    [("datetime64[3ms]", "2263-01-01"), ("datetime64[10s]", "1600-01-01"), ("datetime64[Y]", "2263"), ("datetime64[M]", "1677-08")],
+)
+def test_convert_numpy_datetime64_units_out_of_ns_range_raises(structured, dtype, value):
+    np = pytest.importorskip("numpy")
+    values = np.array([value], dtype=dtype)
+    data = np.array([(v,) for v in values], dtype=[("d", dtype)]) if structured else values.reshape(1, 1)
+    with pytest.raises(DataError, match="out of range"):
+        InsertContext("fake_table", ["d"], [get_from_name("DateTime64(9)")], data)
+
+
+@pytest.mark.parametrize("dtype, value", [("datetime64[Y]", "2262"), ("datetime64[M]", "1678-01"), ("datetime64[3ms]", "2024-05-06")])
+def test_convert_numpy_datetime64_units_in_ns_range(dtype, value):
+    np = pytest.importorskip("numpy")
+    values = np.array([value], dtype=dtype)
+    ctx = InsertContext("fake_table", ["d"], [get_from_name("DateTime64(9)")], values.reshape(1, 1))
+    assert ctx._block_rows == [[int(values.astype("datetime64[ns]").astype("int64")[0])]]
+
+
+def test_convert_pandas_arrow_timestamp_range():
+    pd = pytest.importorskip("pandas")
+    ok = pd.DataFrame({"d": pd.Series(["2024-05-06 07:08:09", None], dtype="timestamp[s][pyarrow]")})
+    ctx = InsertContext("fake_table", ["d"], [get_from_name("Nullable(DateTime64(9))")], ok)
+    assert ctx._block_columns == [[1714979289000000000, None]]
+    np = pytest.importorskip("numpy")
+    pa = pytest.importorskip("pyarrow")
+    aware = pa.array(np.array(["2263-01-01"], dtype="datetime64[s]"), pa.timestamp("s", tz="UTC"))
+    bad = pd.DataFrame({"d": pd.Series(pd.arrays.ArrowExtensionArray(aware))})
+    with pytest.raises(DataError, match="out of range"):
+        InsertContext("fake_table", ["d"], [get_from_name("DateTime64(9, 'UTC')")], bad)
