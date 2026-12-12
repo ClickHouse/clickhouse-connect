@@ -214,3 +214,44 @@ def test_convert_numpy_datetime64_3d_array_column():
     values = np.array([[[0, 1, 2]], [[3, 4, 5]]], dtype="datetime64[s]")
     ctx = InsertContext("fake_table", ["a"], [get_from_name("Array(DateTime)")], values)
     assert ctx._block_rows == [[[0, 1, 2]], [[3, 4, 5]]]
+
+
+OUT_OF_NS_RANGE = ["2263-01-01T00:00:00", "1600-01-01T00:00:00", "9999-12-31T23:59:59"]
+
+
+@pytest.mark.parametrize("value", OUT_OF_NS_RANGE)
+@pytest.mark.parametrize("type_name", ["DateTime64(9, 'UTC')", "Nullable(DateTime64(9))"])
+def test_convert_pandas_datetime64_out_of_ns_range_raises(type_name, value):
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"d": np.array(["2262-04-11T23:47:16", value], dtype="datetime64[s]")})
+    with pytest.raises(DataError, match="out of range"):
+        InsertContext("fake_table", ["d"], [get_from_name(type_name)], source)
+    aware = source.assign(d=source["d"].dt.tz_localize("UTC"))
+    with pytest.raises(DataError, match="out of range"):
+        InsertContext("fake_table", ["d"], [get_from_name(type_name)], aware)
+
+
+@pytest.mark.parametrize("value", OUT_OF_NS_RANGE)
+@pytest.mark.parametrize("structured", [False, True])
+def test_convert_numpy_datetime64_out_of_ns_range_raises(structured, value):
+    np = pytest.importorskip("numpy")
+    values = np.array(["2262-04-11T23:47:16", value], dtype="datetime64[us]")
+    if structured:
+        data = np.array([(v,) for v in values], dtype=[("d", "datetime64[us]")])
+    else:
+        data = values.reshape(2, 1)
+    with pytest.raises(DataError, match="out of range"):
+        InsertContext("fake_table", ["d"], [get_from_name("DateTime64(9)")], data)
+
+
+def test_convert_datetime64_in_ns_range_and_coarser_targets_unchanged():
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    values = np.array(["2262-04-11T23:47:16", "1677-09-21T00:12:44", "NaT"], dtype="datetime64[s]")
+    ctx = InsertContext("fake_table", ["d"], [get_from_name("Nullable(DateTime64(9))")], pd.DataFrame({"d": values}))
+    assert ctx._block_columns == [[9223372036000000000, -9223372036000000000, None]]
+    # a cast to a coarser unit truncates and must not be reported as out of range
+    fine = np.array(["2024-05-06T07:08:09.123456789"], dtype="datetime64[ns]").reshape(1, 1)
+    ctx = InsertContext("fake_table", ["d"], [get_from_name("DateTime64(3)")], fine)
+    assert ctx._block_rows == [[1714979289123]]
