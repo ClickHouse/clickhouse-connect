@@ -822,7 +822,9 @@ def test_nullable_time_buffers(core, monkeypatch, type_name, dtype, ticks, wrapp
     assert converter.needs_arrow is False
     monkeypatch.setattr(rustnumpy.options, "arrow", None)
     (result,) = rustnumpy._convert_block(batch, [converter])
-    if as_pandas:
+    if as_pandas and not extended and nulls == "all":
+        assert result == [None] * len(values)
+    elif as_pandas:
         expected = np.array(values, dtype=dtype)
         if not extended and int(pd.__version__.split(".", 1)[0]) < 3:
             expected = expected.astype("timedelta64[ns]")
@@ -1302,6 +1304,8 @@ def test_dictionary_time_buffers_chunks_without_arrow(core, monkeypatch, nulls, 
     for result in results:
         if nullable and not as_pandas:
             _assert_duration_tree(result, rows, "s")
+        elif as_pandas and not extended and nulls == "all":
+            assert result == [None] * len(rows)
         else:
             assert result.dtype == np.dtype("timedelta64[s]") and result.dtype.byteorder == "="
             np.testing.assert_array_equal(result, np.array(rows, dtype="timedelta64[s]"))
