@@ -44,9 +44,14 @@ class TestConfig(NamedTuple):
     interface: str
     __test__ = False
 
+    def __repr__(self) -> str:
+        fields = ", ".join(f"{name}={'***' if name == 'password' and value else value!r}" for name, value in self._asdict().items())
+        return f"TestConfig({fields})"
+
     @property
     def tcp_port(self) -> int:
-        return 9440 if self.cloud else 9000
+        port = int(os.environ.get("CLICKHOUSE_CONNECT_TEST_TCP_PORT", "0"))
+        return port or (9440 if self.cloud else 9000)
 
     def endpoint(self, interface: str) -> dict[str, Any]:
         if interface not in ("http", "https", "tcp", "tcps"):

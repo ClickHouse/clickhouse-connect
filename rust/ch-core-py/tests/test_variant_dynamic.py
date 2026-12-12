@@ -1,3 +1,6 @@
+from copy import copy
+from types import SimpleNamespace
+
 from helpers import (
     ZoneInfo,
     _build_low_cardinality_body_no_prefix,
@@ -31,9 +34,24 @@ def _basic_variant_block(discriminators, string_values, uint_values):
     body.extend(discriminators)
     body.extend(_encode_plain_body("String", string_values))
     body.extend(_encode_plain_body("UInt64", uint_values))
-    return build_native_block_from_bodies(
-        [("v", "Variant(String, UInt64)", bytes(body))], len(discriminators)
-    )
+    return build_native_block_from_bodies([("v", "Variant(String, UInt64)", bytes(body))], len(discriminators))
+
+
+@pytest.fixture
+def reversed_variant_order(monkeypatch):
+    from clickhouse_connect.datatypes import registry
+
+    get_from_name = registry.get_from_name
+
+    def get_type_with_reversed_order(type_name):
+        ch_type = get_from_name(type_name)
+        if ch_type.base_type != "Variant":
+            return ch_type
+        variant = copy(ch_type)
+        variant.element_types = ch_type.element_types[::-1]
+        return variant
+
+    monkeypatch.setattr(registry, "get_from_name", get_type_with_reversed_order)
 
 
 class TestVariant:
@@ -62,6 +80,107 @@ class TestVariant:
 
         spaced = _ch_core.encode_native_block(["v"], ["Variant( UInt64 , String )"], [values], len(values))
         assert spaced == encoded
+
+    def test_encode_variant_member_order(self):
+        from clickhouse_connect.datatypes.dynamic import typed_variant
+
+        wire_type = "Variant(Tuple(a UInt8), Tuple(`values` UInt8))"
+        logical_type = "Variant(Tuple(`values` UInt8), Tuple(a UInt8))"
+        legacy_type = "Variant(Tuple(a UInt8), Tuple(values UInt8))"
+        values = [typed_variant((13,), "Tuple(a UInt8)"), typed_variant((79,), "Tuple(values UInt8)")]
+        encoded = _ch_core.encode_native_block(
+            ["wire", "logical", "legacy"],
+            [wire_type, wire_type, legacy_type],
+            [values, values, values],
+            len(values),
+            type_names_from_server=[True, False, True],
+        )
+        wire_body = bytes(8) + bytes([0, 1, 13, 79])
+        logical_body = bytes(8) + bytes([1, 0, 79, 13])
+        assert encoded == build_native_block_from_bodies(
+            [("wire", wire_type, wire_body), ("logical", logical_type, logical_body), ("legacy", wire_type, wire_body)],
+            len(values),
+        )
+
+    def test_encode_type_origins_length_must_match_columns(self):
+        with pytest.raises(ValueError, match="type_names_from_server has 0 entries but column_type_names has 1"):
+            _ch_core.encode_native_block(["v"], ["UInt8"], [[13]], 1, type_names_from_server=[])
+
+    @pytest.mark.parametrize(
+        "container, member",
+        [
+            ("{}", "JSON(SKIP {})"),
+            ("Array(Tuple({}))", "JSON(SKIP {})"),
+            ("Map(String, {})", "JSON(SKIP {})"),
+            ("Nested(v {})", "JSON(SKIP {})"),
+            ("Nullable(Tuple({}))", "JSON(SKIP {})"),
+            ("SimpleAggregateFunction(anyLast, Tuple({}))", "JSON(SKIP {})"),
+            ("JSON(p {})", "JSON(SKIP {})"),
+            ("{}", "Tuple(x JSON(SKIP {}))"),
+            ("{}", "Map(String, JSON(SKIP {}))"),
+        ],
+    )
+    @pytest.mark.usefixtures("reversed_variant_order")
+    def test_encode_declared_variant_order_mismatch(self, container, member):
+        first, second = member.format("a"), member.format("b")
+        type_name = container.format(f"Variant({first}, {second})")
+        with pytest.raises(NotImplementedError, match="Variant member order"):
+            _ch_core.encode_native_block(["v"], [type_name], [[]], 0)
+        assert _ch_core.encode_native_block(["v"], [type_name], [[]], 0, type_names_from_server=[True])
+
+    def test_encode_declared_variant_json_skip_order(self):
+        assert _ch_core.encode_native_block(["v"], ["Variant(JSON(SKIP a), JSON(SKIP skip))"], [[]], 0)
+
+    def test_encode_consistent_variant_aliases(self):
+        encoded = _ch_core.encode_native_block(["v"], ["Variant(Bool, Boolean, String)"], [[True, "user_1"]], 2)
+        batch = _ch_core.ColBatch.decode_native(encoded)
+        assert batch.column_type_names == ["Variant(Bool, String)"]
+        assert list(batch.column_data(0)) == [True, "user_1"]
+
+    @pytest.mark.usefixtures("reversed_variant_order")
+    def test_encode_variant_order_mismatch_checks_other_declarations_before_fallback(self):
+        from clickhouse_connect.driver.exceptions import NotSupportedError
+
+        with pytest.raises(NotSupportedError, match="Variant member order"):
+            _ch_core.encode_native_block(
+                ["unsupported", "json", "aliases"],
+                ["Object('json')", "Variant(JSON(SKIP a), JSON(SKIP b))", "Variant(Bool, Boolean, String)"],
+                [[], [], []],
+                0,
+            )
+
+    def test_older_driver_rejects_variant_dispatch_in_a_different_order(self, monkeypatch):
+        from clickhouse_connect.datatypes import registry
+        from clickhouse_connect.datatypes.dynamic import typed_variant
+
+        get_from_name = registry.get_from_name
+
+        def legacy_get_from_name(type_name):
+            ch_type = get_from_name(type_name)
+            if ch_type.base_type != "Variant":
+                return ch_type
+            members = sorted(ch_type.element_types, key=lambda member: member.name)
+            return SimpleNamespace(
+                element_types=members,
+                _python_map=ch_type._python_map,
+                _name_index={member.name: i for i, member in enumerate(members)},
+            )
+
+        assert callable(registry._get_from_server_name)
+        monkeypatch.delattr(registry, "_get_from_server_name")
+        monkeypatch.setattr(registry, "get_from_name", legacy_get_from_name)
+
+        values = [typed_variant((13,), "Tuple(A UInt8)"), typed_variant((79,), "Tuple(UInt8)")]
+        with pytest.raises(ValueError, match="cannot preserve the Variant member order"):
+            _ch_core.encode_native_block(["v"], ["Variant(Tuple(A UInt8), Tuple(UInt8))"], [values], len(values))
+
+        for type_name, value, expected in (
+            ("Variant(String, UInt64)", "user_1", "user_1"),
+            ("Geometry", typed_variant((13.0, 79.0), "Point"), (13.0, 79.0)),
+        ):
+            encoded = _ch_core.encode_native_block(["v"], [type_name], [[value]], 1)
+            batch = _ch_core.ColBatch.decode_native(encoded)
+            assert list(batch.column_data(0)) == [expected]
 
     def test_typed_variant_resolves_ambiguous_python_types(self):
         from clickhouse_connect.datatypes.dynamic import TypedVariant, typed_variant
@@ -183,9 +302,7 @@ class TestVariant:
     def test_zero_rows_and_multiple_blocks(self):
         empty = _ch_core.encode_native_block(["v"], ["Variant(String, UInt64)"], [[]], 0)
         assert empty == build_native_block([("v", "Variant(String, UInt64)", [])])
-        all_null = _ch_core.encode_native_block(
-            ["v"], ["Variant(String, UInt64)"], [[None, None, None]], 3
-        )
+        all_null = _ch_core.encode_native_block(["v"], ["Variant(String, UInt64)"], [[None, None, None]], 3)
         assert all_null == _basic_variant_block([255, 255, 255], [], [])
         assert list(_ch_core.ColBatch.decode_native(all_null).column_data(0)) == [None, None, None]
         first = _basic_variant_block([0, 1], ["a"], [13])
@@ -360,6 +477,28 @@ _DYNAMIC_TIME = bytes.fromhex(
 _JSON_DESCRIPTOR_TAIL = b"\x00\x80\x08\x20\x00\x00\x00"
 # One JSON value with a single Int64 path: {"value": 79}.
 _JSON_VALUE_79 = b"\x01\x05value\x0a" + struct.pack("<q", 79)
+_JSON_DESCRIPTOR = b"\x30" + _JSON_DESCRIPTOR_TAIL
+_JSON_CELL_79 = _JSON_DESCRIPTOR + _JSON_VALUE_79
+_ARRAY_JSON_CELL = b"\x1e" + _JSON_DESCRIPTOR + b"\x01" + _JSON_VALUE_79
+_JSON_ITEMS = b"\x01\x05items" + _ARRAY_JSON_CELL
+_JSON_ITEMS_EXPECTED = {"items": [{"value": 79}]}
+_DYNAMIC_DESCRIPTOR = b"\x2b\x20"
+_ARRAY_DYNAMIC_DESCRIPTOR = b"\x1e" + _DYNAMIC_DESCRIPTOR
+_JSON_TYPED_DYNAMIC_DESCRIPTOR = b"\x30\x00\x80\x08\x20\x01\x01a" + _DYNAMIC_DESCRIPTOR + b"\x00\x00"
+_SHARED_INT = b"\x01\x0d"
+_SHARED_STRING = b"\x15\x01x"
+_SHARED_NULL = b"\x00"
+
+
+def _nested_dynamic_cell(levels):
+    return (_ARRAY_DYNAMIC_DESCRIPTOR + b"\x01") * levels + _SHARED_INT
+
+
+def _deep_array_json_cell():
+    nested = b"\x0a" + struct.pack("<q", 79)
+    for _ in range(51):
+        nested = b"\x1e" + _JSON_DESCRIPTOR + b"\x01\x01\x01a" + nested
+    return nested
 
 
 class TestDynamic:
@@ -402,6 +541,9 @@ class TestDynamic:
             # Named Tuple(a Bool, b String)
             b"\x20\x02\x01a\x2d\x01b\x15" + b"\x01" + b"\x01x",
             b"\x26\x15\x02lc",  # LowCardinality(String), no framing
+            _JSON_CELL_79,
+            _JSON_CELL_79[:-8] + struct.pack("<q", 13),
+            _JSON_DESCRIPTOR + _JSON_ITEMS,
             None,
         ]
         expected = [
@@ -411,6 +553,9 @@ class TestDynamic:
             [1, None],
             {"a": True, "b": "x"},
             "lc",
+            {"value": 79},
+            {"value": 13},
+            _JSON_ITEMS_EXPECTED,
             None,
         ]
         batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block(cells))
@@ -438,43 +583,169 @@ class TestDynamic:
         agg_cell = bytes([0x25, 0x00, 0x03]) + b"sum" + bytes([0x00, 0x01, 0x04]) + struct.pack("<Q", 79)
         json_cell = b"\x30\x01\x02\x03"  # JSON: unsupported descriptor
         variant_cell = b"\x2a\x02\x15\x04" + b"\x00\x01x"  # Variant value encoding is undefined here
+        array_variant_cell = b"\x1e\x2a\x02\x15\x04\x00"  # Empty Array(Variant(String, UInt64))
         # Variant(DateTime('Bad/Zone'), String): the bytes fallback must not
         # run context preparation, which would raise for the unknown zone.
         bad_tz_cell = b"\x2a\x02\x12\x08Bad/Zone\x15" + b"\x00"
         unknown_tag_cell = b"\xfe"  # tag past every descriptor ClickHouse defines
         empty_cell = b""
-        cells = [agg_cell, json_cell, variant_cell, bad_tz_cell, unknown_tag_cell, empty_cell]
+        cells = [agg_cell, json_cell, variant_cell, array_variant_cell, bad_tz_cell, unknown_tag_cell, empty_cell]
         batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block(cells))
         assert list(batch.column_data(0)) == cells
 
     @pytest.mark.parametrize(
+        "cell, expected",
+        [
+            pytest.param(
+                _ARRAY_DYNAMIC_DESCRIPTOR + b"\x03" + _SHARED_INT + _SHARED_STRING + _SHARED_NULL,
+                [13, "x", None],
+                id="Array",
+            ),
+            pytest.param(
+                b"\x27\x15" + _DYNAMIC_DESCRIPTOR + b"\x02\x01a" + _SHARED_STRING + b"\x01b" + _SHARED_NULL,
+                {"a": "x", "b": None},
+                id="Map",
+            ),
+            pytest.param(
+                b"\x1f\x02" + _DYNAMIC_DESCRIPTOR + b"\x15" + _SHARED_INT + b"\x01x",
+                (13, "x"),
+                id="Tuple",
+            ),
+            pytest.param(_JSON_TYPED_DYNAMIC_DESCRIPTOR + b"\x01\x01a" + _SHARED_INT, {"a": 13}, id="JSON-typed"),
+            # An absent binary path gets the default. The server usually writes the path with Nothing.
+            pytest.param(_JSON_TYPED_DYNAMIC_DESCRIPTOR + b"\x00", {"a": None}, id="JSON-missing"),
+            pytest.param(
+                _JSON_DESCRIPTOR + b"\x01\x01a" + _ARRAY_DYNAMIC_DESCRIPTOR + b"\x01" + _JSON_CELL_79,
+                {"a": [{"value": 79}]},
+                id="JSON-nested",
+            ),
+        ],
+    )
+    def test_shared_cells_decode_nested_dynamic(self, cell, expected):
+        # The repeated descriptor also exercises the prepared context cache.
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell, cell]))
+        assert list(batch.to_python_rows()) == [(expected,), (expected,)]
+        assert list(batch.column_data(0)) == [expected, expected]
+
+    def test_shared_dynamic_cache_with_different_inner_types(self):
+        prefix = _ARRAY_DYNAMIC_DESCRIPTOR + b"\x01"
+        cells = [prefix + _SHARED_INT, prefix + _SHARED_STRING, prefix + _SHARED_NULL]
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block(cells))
+        assert list(batch.column_data(0)) == [[13], ["x"], [None]]
+
+    def test_shared_nested_dynamic_cumulative_depth(self):
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([_nested_dynamic_cell(50)]))
+        value = batch.column_data(0)[0]
+        assert isinstance(value, list)
+        for _ in range(50):
+            (value,) = value
+        assert value == 13
+
+        cell = _nested_dynamic_cell(51)
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell]))
+        assert list(batch.column_data(0)) == [cell]
+
+    @pytest.mark.parametrize(
         "cell",
         [
-            pytest.param(b"\x30" + _JSON_DESCRIPTOR_TAIL + _JSON_VALUE_79, id="JSON"),
-            pytest.param(b"\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01" + _JSON_VALUE_79, id="Array(JSON)"),
+            pytest.param(_ARRAY_DYNAMIC_DESCRIPTOR + b"\x01" + _deep_array_json_cell(), id="deep-json"),
+            pytest.param(_ARRAY_DYNAMIC_DESCRIPTOR + b"\x02" + _SHARED_INT + b"\x09\x01", id="truncated-element"),
+            pytest.param(_ARRAY_DYNAMIC_DESCRIPTOR + b"\x01\xfe", id="unknown-tag"),
+        ],
+    )
+    def test_undecodable_shared_dynamic_cell_stays_bytes(self, cell):
+        good = _ARRAY_DYNAMIC_DESCRIPTOR + b"\x01" + _SHARED_INT
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell, good, cell]))
+        assert list(batch.to_python_rows()) == [(cell,), ([13],), (cell,)]
+        assert list(batch.column_data(0)) == [cell, [13], cell]
+
+    @pytest.mark.parametrize(
+        "cell, expected",
+        [
             pytest.param(
-                b"\x1e\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x01" + _JSON_VALUE_79,
+                b"\x1e\x1e" + _JSON_DESCRIPTOR + b"\x01\x01" + _JSON_ITEMS,
+                [[_JSON_ITEMS_EXPECTED]],
                 id="Array(Array(JSON))",
             ),
             pytest.param(
-                b"\x1e\x23\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x00" + _JSON_VALUE_79,
+                b"\x1e\x23" + _JSON_DESCRIPTOR + b"\x02\x00" + _JSON_ITEMS + b"\x01",
+                [_JSON_ITEMS_EXPECTED, None],
                 id="Array(Nullable(JSON))",
             ),
             pytest.param(
-                b"\x1f\x02\x0a\x30" + _JSON_DESCRIPTOR_TAIL + struct.pack("<q", 13) + _JSON_VALUE_79,
+                b"\x1f\x02\x0a" + _JSON_DESCRIPTOR + struct.pack("<q", 13) + _JSON_ITEMS,
+                (13, _JSON_ITEMS_EXPECTED),
                 id="Tuple(Int64, JSON)",
             ),
             pytest.param(
-                b"\x27\x15\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01\x01k" + _JSON_VALUE_79,
+                b"\x27\x15" + _JSON_DESCRIPTOR + b"\x01\x01k" + _JSON_ITEMS,
+                {"k": _JSON_ITEMS_EXPECTED},
                 id="Map(String, JSON)",
             ),
         ],
     )
-    def test_shared_json_cells_stay_bytes(self, cell):
-        # Server-written cells for {"value": 79}. The driver decodes JSON
-        # shared cells itself, so the binding passes them through.
+    def test_dynamic_shared_json_cells_decode(self, cell, expected):
         batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell]))
-        assert list(batch.column_data(0)) == [cell]
+        assert list(batch.column_data(0)) == [expected]
+
+    @pytest.mark.parametrize(
+        "cell, good, expected",
+        [
+            pytest.param(_deep_array_json_cell(), _ARRAY_JSON_CELL, [{"value": 79}], id="depth"),
+            pytest.param(
+                _JSON_DESCRIPTOR + b"\x02\x01a\x01\x0d\x03a.b\x01\x4f",
+                _JSON_CELL_79,
+                {"value": 79},
+                id="overlapping-paths",
+            ),
+        ],
+    )
+    def test_dynamic_shared_json_keeps_undecodable_cells(self, cell, good, expected):
+        batch = _ch_core.ColBatch.decode_native(_shared_dynamic_block([cell, good, cell]))
+        assert list(batch.column_data(0)) == [cell, expected, cell]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_dynamic_typed_json_decodes_its_shared_data(self, nested):
+        type_name = "Array(Dynamic)" if nested else "Dynamic"
+        body = struct.pack("<QB", 2, 1) + _encode_varint_string("JSON(max_dynamic_paths=0)") + bytes(8)
+        body += struct.pack("<QB", 2, 0)
+        if nested:
+            body += struct.pack("<Q", 1)
+        body += struct.pack("<BQ", 0, 1)
+        body += _encode_varint_string("items") + _encode_varint(len(_ARRAY_JSON_CELL)) + _ARRAY_JSON_CELL
+        native = build_native_block_from_bodies([("v", type_name, body)], 1)
+        batch = _ch_core.ColBatch.decode_native(native)
+        expected = [_JSON_ITEMS_EXPECTED] if nested else _JSON_ITEMS_EXPECTED
+        assert list(batch.column_data(0)) == [expected]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_json_dynamic_path_keeps_shared_json_cell(self, nested):
+        type_name = "Array(JSON)" if nested else "JSON"
+        body = struct.pack("<QB", 2, 1) + _encode_varint_string("items")
+        body += struct.pack("<QBQ", 2, 0, 0)
+        if nested:
+            body += struct.pack("<Q", 1)
+        body += b"\x00" + _encode_varint(len(_ARRAY_JSON_CELL)) + _ARRAY_JSON_CELL + bytes(8)
+        native = build_native_block_from_bodies([("v", type_name, body)], 1)
+        batch = _ch_core.ColBatch.decode_native(native)
+        expected = {"items": _ARRAY_JSON_CELL}
+        assert list(batch.column_data(0)) == [[expected] if nested else expected]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_json_shared_data_cell_stays_bytes(self, nested):
+        cell = b"\x1e\x30" + _JSON_DESCRIPTOR_TAIL + b"\x01" + _JSON_VALUE_79
+        type_name = "JSON(max_dynamic_paths=0)"
+        expected = {"shared": cell}
+        body = struct.pack("<Q", 2) + b"\x00"
+        if nested:
+            type_name = f"Array({type_name})"
+            expected = [expected]
+            body += struct.pack("<Q", 1)
+        body += struct.pack("<Q", 1)
+        body += _encode_varint_string("shared") + _encode_varint(len(cell)) + cell
+        native = build_native_block_from_bodies([("v", type_name, body)], 1)
+        batch = _ch_core.ColBatch.decode_native(native)
+        assert list(batch.column_data(0)) == [expected]
 
     @pytest.mark.parametrize(
         "cell",

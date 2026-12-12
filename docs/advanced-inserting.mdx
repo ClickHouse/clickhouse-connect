@@ -31,6 +31,8 @@ assert qr.row_count == 4
 assert qr.first_row[0] == 113
 ```
 
+If you construct an `InsertContext` directly, use column types that match the target table, including the `Variant` member order.
+
 `InsertContext`s include mutable state that is updated during the insert process, so they're not thread safe.
 
 ### Insert retries and deduplication {#insert-retries-and-deduplication}

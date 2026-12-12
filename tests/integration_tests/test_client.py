@@ -169,12 +169,12 @@ def test_client_name(param_client, client_mode, call, test_config):
     if test_config.interface == "tcp":
         assert isinstance(param_client, TcpClient if client_mode == "sync" else TcpAsyncClient)
         name = call(param_client.query, "SELECT client_name FROM system.processes WHERE query_id = currentQueryID()").first_row[0]
-        assert f"int_tests/param_{client_mode}" in name
-        return
-    user_agent = param_client.headers["User-Agent"]
-    assert "test" in user_agent or "param" in user_agent
-    assert "py/" in user_agent
-    assert f"mode:{client_mode}" in user_agent
+    else:
+        name = param_client.headers["User-Agent"]
+    assert name.startswith(f"int_tests/param_{client_mode} ")
+    assert "py/" in name
+    assert f"mode:{client_mode};" in name
+    assert f"protocol:{test_config.interface};" in name
 
 
 def test_transport_settings(param_client, call):
@@ -325,6 +325,31 @@ def test_get_columns_only(param_client, call):
 
     call(param_client.query, "CREATE TABLE IF NOT EXISTS test_zero_insert (v Int8) ENGINE MergeTree() ORDER BY tuple()")
     call(param_client.query, "INSERT INTO test_zero_insert SELECT 1 LIMIT 0")
+
+
+@pytest.mark.local_only
+def test_query_limit_does_not_limit_insert_select(client_factory, call):
+    client = client_factory(query_limit=1)
+    table = f"insert_select_limit_{uuid.uuid4().hex}"
+    call(client.command, f"CREATE TABLE {table} (value UInt64) ENGINE Memory")
+    try:
+        call(client.query, f"INSERT INTO {table} SELECT number FROM numbers(5)")
+        assert call(client.query, f"SELECT value FROM {table} ORDER BY value LIMIT 10").result_rows == [(i,) for i in range(5)]
+        assert call(client.query, f"SELECT value FROM {table} ORDER BY value").result_rows == [(0,)]
+    finally:
+        call(client.command, f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.local_only
+def test_query_limit_does_not_change_inline_insert_data(client_factory, call):
+    client = client_factory(query_limit=2)
+    table = f"inline_insert_limit_{uuid.uuid4().hex}"
+    call(client.command, f"CREATE TABLE {table} (value String) ENGINE Memory")
+    try:
+        call(client.query, f"INSERT INTO {table} FORMAT TabSeparated\nSELECT value_1")
+        assert call(client.query, f"SELECT value FROM {table} LIMIT 10").result_rows == [("SELECT value_1",)]
+    finally:
+        call(client.command, f"DROP TABLE IF EXISTS {table}")
 
 
 @pytest.mark.parametrize(

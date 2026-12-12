@@ -55,6 +55,8 @@ REQUIRED_COLUMN_BUFFER_API_VERSION = 1
 DEFAULT_TIMEZONE_API_VERSION = 1
 # Optional capability for NumPy and pandas leaf conversion.
 LEAF_MATERIALIZER_API_VERSION = 1
+# Optional capability for preserving server-ordered Variant types during inserts.
+VARIANT_WIRE_ORDER_API_VERSION = 1
 
 _versions_logged = False
 
@@ -74,13 +76,15 @@ def _log_versions_once(resolved: str, core: Any) -> None:
         return
     _versions_logged = True
     logger.info(
-        "native_codec=%s using clickhouse-connect-core %s (binding API %s, column buffer API %s, default timezone API %s, leaf materializer API %s), clickhouse-connect %s",
+        "native_codec=%s using clickhouse-connect-core %s (binding API %s, column buffer API %s, default timezone API %s, "
+        "leaf materializer API %s, Variant wire order API %s), clickhouse-connect %s",
         resolved,
         getattr(core, "__version__", "unknown"),
         getattr(core, "BINDING_API_VERSION", 0),
         getattr(core, "COLUMN_BUFFER_API_VERSION", 0),
         getattr(core, "DEFAULT_TIMEZONE_API_VERSION", 0),
         getattr(core, "LEAF_MATERIALIZER_API_VERSION", 0),
+        getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0),
         common.version(),
     )
 
@@ -418,7 +422,7 @@ class _RustNativeTransform:
         renamer = context.column_renamer
         try:
             names = tuple(renamer(name) if renamer is not None else name for name in first.column_names)
-            col_types = tuple(registry.get_from_name(type_name) for type_name in first.column_type_names)
+            col_types = tuple(registry._get_from_server_name(type_name) for type_name in first.column_type_names)
         except Exception:
             read_source.close()
             raise
@@ -574,9 +578,25 @@ class _RustNativeTransform:
 
         column_names = list(context.column_names)
         type_names = [col_type.name for col_type in context.column_types]
+        server_names = [col_type._server_type_name for col_type in context.column_types]
+        type_options: dict[str, Any] = {}
+        if any(server_names):
+            if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) >= VARIANT_WIRE_ORDER_API_VERSION:
+                type_names = [server_name or name for server_name, name in zip(server_names, type_names)]
+                type_options["type_names_from_server"] = [name is not None for name in server_names]
+            elif any(
+                server_name is not None and registry.get_from_name(server_name).name != name
+                for server_name, name in zip(server_names, type_names)
+            ):
+                if self.strict:
+                    raise NotSupportedError(
+                        'native_codec="rust_strict" requires a newer clickhouse-connect-core to insert server-ordered Variant types'
+                    )
+                logger.info("Native codec fallback to Python for insert: server-ordered Variant type")
+                return NativeTransform.build_insert(context, error_handler)
         revision = context.protocol_revision
         try:
-            core.encode_native_block(column_names, type_names, [[] for _ in column_names], 0, None)
+            core.encode_native_block(column_names, type_names, [[] for _ in column_names], 0, None, **type_options)
         except NotImplementedError as ex:
             if self.strict:
                 raise NotSupportedError(
@@ -592,12 +612,13 @@ class _RustNativeTransform:
             for block in context.next_block():
                 try:
                     names = list(block.column_names)
-                    types = [col_type.name for col_type in block.column_types]
                     columns = list(block.column_data)
                     if revision:
-                        output = core.encode_native_block(names, types, columns, block.row_count, prefix=None, protocol_revision=revision)
+                        output = core.encode_native_block(
+                            names, type_names, columns, block.row_count, prefix=None, protocol_revision=revision, **type_options
+                        )
                     else:
-                        output = core.encode_native_block(names, types, columns, block.row_count, block.prefix)
+                        output = core.encode_native_block(names, type_names, columns, block.row_count, block.prefix, **type_options)
                 except Exception as ex:
                     logger.error("Error serializing insert with Rust Native encoder", exc_info=True)
                     if not isinstance(ex, Error):

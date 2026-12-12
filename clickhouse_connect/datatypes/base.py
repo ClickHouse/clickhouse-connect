@@ -68,6 +68,7 @@ class ClickHouseType(ABC):  # noqa: B024
 
     __slots__ = "nullable", "low_card", "wrappers", "type_def", "__dict__"
     _name_suffix = ""
+    _server_type_name: str | None = None
     encoding = "utf8"
     np_type = "O"  # Default to Numpy Object type
     nano_divisor = 0  # Only relevant for date like objects
@@ -135,8 +136,8 @@ class ClickHouseType(ABC):  # noqa: B024
         return name
 
     @property
-    def insert_name(self):
-        return self.name
+    def insert_name(self) -> str:
+        return self._server_type_name or self.name
 
     def data_size(self, sample: Collection) -> int:
         if self.low_card:

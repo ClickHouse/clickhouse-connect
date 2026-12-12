@@ -10,9 +10,11 @@ from clickhouse_connect.cc_sqlalchemy.alembic.adapter import (
 
 __all__ = ["make_include_name", "make_include_object", "prevent_empty_migrations"]
 
+_VIEW_TYPES = ("view", "materialized_view")
+
 
 def make_include_name(
-    include_schemas: frozenset[str] | None = None, exclude_mv_pattern: str = "_mv", default_schema: str = "default"
+    include_schemas: frozenset[str] | None = None, exclude_mv_pattern: str | None = "_mv", default_schema: str = "default"
 ) -> Callable:
     """Factory for include_name callback"""
 
@@ -23,8 +25,8 @@ def make_include_name(
                 return schema_name in include_schemas
             return True
 
-        if type_ == "table":
-            if isinstance(name, str) and name.endswith(exclude_mv_pattern):
+        if type_ == "table" or type_ in _VIEW_TYPES:
+            if type_ == "table" and exclude_mv_pattern is not None and isinstance(name, str) and name.endswith(exclude_mv_pattern):
                 return False
             schema = parent_names.get("schema_name") or default_schema
             if include_schemas is not None:
@@ -39,7 +41,7 @@ def make_include_name(
 def make_include_object(
     exclude_tables: frozenset[str] | None = None,
     include_schemas: frozenset[str] | None = None,
-    exclude_mv_pattern: str = "_mv",
+    exclude_mv_pattern: str | None = "_mv",
     base_include_object_fn: Callable | None = None,
 ) -> Callable:
     """Factory for include_object callback"""
@@ -51,11 +53,14 @@ def make_include_object(
         if not base_include_object(object_, name, type_, reflected, compare_to):
             return False
 
+        if type_ in _VIEW_TYPES and include_schemas and object_.schema is not None and object_.schema not in include_schemas:
+            return False
+
         if type_ == "table":
             if include_schemas and object_.schema not in include_schemas:
                 return False
 
-            if isinstance(name, str) and name.endswith(exclude_mv_pattern):
+            if exclude_mv_pattern is not None and isinstance(name, str) and name.endswith(exclude_mv_pattern):
                 return False
 
             if exclude_tables:

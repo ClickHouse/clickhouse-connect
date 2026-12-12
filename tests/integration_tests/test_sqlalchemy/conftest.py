@@ -2,6 +2,7 @@ import sys
 import sysconfig
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -9,12 +10,23 @@ from pytest import fixture
 from sqlalchemy import text
 from sqlalchemy.engine import URL, create_engine
 from sqlalchemy.engine.base import Connection, Engine
+from sqlalchemy.exc import DatabaseError
 
 from tests.integration_tests.conftest import TestConfig
 
 # greenlet hides suspended frames from the free-threaded GC before 3.15, so asyncio SQLAlchemy can use freed memory
 _GREENLET_FRAMES_HIDDEN_FROM_GC = bool(sysconfig.get_config_var("Py_GIL_DISABLED")) and sys.version_info < (3, 15)
 _CLIENT_ONLY_FIXTURES = {"param_client", "client_factory"}
+
+
+@contextmanager
+def skip_if_sql_security_none_denied(mode: str | None) -> Iterator[None]:
+    try:
+        yield
+    except DatabaseError as exc:
+        if mode == "NONE" and getattr(exc.orig, "code", None) == 497 and "ALLOW SQL SECURITY NONE" in str(exc.orig):
+            pytest.skip("ClickHouse user lacks ALLOW SQL SECURITY NONE")
+        raise
 
 
 def _uses_async_sqlalchemy(item: pytest.Item) -> bool:

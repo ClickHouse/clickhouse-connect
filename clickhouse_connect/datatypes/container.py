@@ -43,6 +43,8 @@ class Array(ClickHouseType):
 
     @property
     def insert_name(self):
+        if self._server_type_name is not None and not _contains_dynamic(self.element_type):
+            return self._server_type_name
         return self._insert_name
 
     def __init__(self, type_def: TypeDef):
@@ -125,6 +127,8 @@ class Tuple(ClickHouseType):
 
     @property
     def insert_name(self):
+        if self._server_type_name is not None and not _contains_dynamic(self):
+            return self._server_type_name
         name = self._insert_name
         # write_column_data writes the NULL map of a Nullable(Tuple(...)), so the insert name keeps the wrapper
         for wrapper in reversed(self.wrappers):
@@ -288,6 +292,8 @@ class Map(ClickHouseType):
 
     @property
     def insert_name(self):
+        if self._server_type_name is not None and not _contains_dynamic(self):
+            return self._server_type_name
         return self._insert_name
 
     def __init__(self, type_def: TypeDef):
@@ -366,7 +372,7 @@ class Nested(ClickHouseType):
     def insert_name(self) -> str:
         if self._has_dynamic:
             return self.tuple_array.insert_name
-        return self.name
+        return super().insert_name
 
     def __init__(self, type_def):
         self.element_names = type_def.keys

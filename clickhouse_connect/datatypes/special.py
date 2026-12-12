@@ -109,7 +109,7 @@ class SimpleAggregateFunction(ClickHouseType):
             for wrapper in reversed(self.wrappers):
                 name = f"{wrapper}({name})"
             return name
-        return self.name
+        return super().insert_name
 
     def __init__(self, type_def: TypeDef):
         self.element_type: ClickHouseType = get_from_name(type_def.values[1])

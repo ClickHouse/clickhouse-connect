@@ -8,6 +8,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.compare import COMPARE_TABLE_OPTIO
 from clickhouse_connect.cc_sqlalchemy.alembic.entities import (
     COMPARE_ENTITIES_OPT,
     DROP_UNDECLARED_FUNCTIONS_OPT,
+    DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT,
     DROP_UNDECLARED_VIEWS_OPT,
     ENTITY_SCRATCH_VIEWS_OPT,
     EntityComparisonError,
@@ -49,7 +50,13 @@ from clickhouse_connect.cc_sqlalchemy.alembic.utils import (
     make_include_object,
     prevent_empty_migrations,
 )
-from clickhouse_connect.cc_sqlalchemy.ddl.entity import ClickHouseEntity, ClickHouseFunction, ClickHouseView, register_entities
+from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
+    ClickHouseEntity,
+    ClickHouseFunction,
+    ClickHouseMaterializedView,
+    ClickHouseView,
+    register_entities,
+)
 
 __all__ = [
     "AddClickHouseIndexOp",
@@ -81,6 +88,7 @@ __all__ = [
     "COMPARE_PROJECTIONS_OPT",
     "COMPARE_ENTITIES_OPT",
     "DROP_UNDECLARED_FUNCTIONS_OPT",
+    "DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT",
     "DROP_UNDECLARED_VIEWS_OPT",
     "ENTITY_SCRATCH_VIEWS_OPT",
     "EntityComparisonError",
@@ -98,6 +106,7 @@ __all__ = [
     "ClickHouseRefresh",
     "ClickHouseEntity",
     "ClickHouseFunction",
+    "ClickHouseMaterializedView",
     "ClickHouseView",
     "register_entities",
     "TableOptionDrift",

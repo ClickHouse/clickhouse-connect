@@ -30,6 +30,7 @@ from clickhouse_connect.cc_sqlalchemy.datatypes.base import (
 from clickhouse_connect.cc_sqlalchemy.ddl.index import ClickHouseIndex
 from clickhouse_connect.cc_sqlalchemy.ddl.projection import ClickHouseProjection
 from clickhouse_connect.cc_sqlalchemy.inspector import (
+    _CATALOG_LIMIT,
     _INTERNAL_QUERY_OPTION,
     _INTERNAL_QUERY_SENTINEL,
     ChInspector,
@@ -533,15 +534,15 @@ class ClickHouseDialect(DefaultDialect):
 
     def get_view_names(self, connection: Connection, schema: str | None = None, **kw: Any) -> list[str]:
         query = text(
-            "SELECT name FROM system.tables WHERE database = :database AND engine IN ('View', 'WindowView') ORDER BY name"
+            "SELECT name FROM system.tables WHERE database = :database AND engine IN ('View', 'WindowView') ORDER BY name" + _CATALOG_LIMIT
         ).bindparams(bindparam("database", type_=String()))
         rows = connection.execute(with_internal_query_formats(query), {"database": _database_name(connection, schema)})
         return [row.name for row in rows]
 
     def get_materialized_view_names(self, connection: Connection, schema: str | None = None, **kw: Any) -> list[str]:
-        query = text("SELECT name FROM system.tables WHERE database = :database AND engine = 'MaterializedView' ORDER BY name").bindparams(
-            bindparam("database", type_=String())
-        )
+        query = text(
+            "SELECT name FROM system.tables WHERE database = :database AND engine = 'MaterializedView' ORDER BY name" + _CATALOG_LIMIT
+        ).bindparams(bindparam("database", type_=String()))
         rows = connection.execute(with_internal_query_formats(query), {"database": _database_name(connection, schema)})
         return [row.name for row in rows]
 

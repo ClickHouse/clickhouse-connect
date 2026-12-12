@@ -1,7 +1,6 @@
 use std::error::Error;
 
-use ch_core_rs::native::decode::decode_next_block;
-use ch_core_rs::native::varint::ByteReader;
+use ch_core_rs::native::decode::native_header_columns;
 use ch_tcp_proto::{
     ClientHello, Connection, Event, FailureKind, InsertBlockError, ProtocolError, Query,
     ServerHello, SettingKind, State, DEFAULT_MAX_BLOCK_BYTES,
@@ -53,7 +52,8 @@ fn command_err(error: ProtocolError) -> PyErr {
             InsertBlockError::Truncated
             | InsertBlockError::TrailingBytes { .. }
             | InsertBlockError::NoColumns
-            | InsertBlockError::TooLarge { .. },
+            | InsertBlockError::TooLarge { .. }
+            | InsertBlockError::VariantOrderMismatch { .. },
         ) => PyValueError::new_err(protocol_error_message(&error)),
         ProtocolError::InsertOutputAllocationFailed { .. } => {
             PyMemoryError::new_err(protocol_error_message(&error))
@@ -164,20 +164,11 @@ impl TcpConnection {
                         .ok_or_else(|| PyRuntimeError::new_err("Missing TCP revision"))
                         .and_then(|revision| {
                             let options = decode_options(false, Some(revision));
-                            decode_next_block(&mut ByteReader::new(&block), &options)
-                                .map_err(decode_err)?
-                                .ok_or_else(|| {
-                                    PyRuntimeError::new_err("Missing INSERT schema block")
-                                })
+                            py.detach(|| native_header_columns(&block, &options))
+                                .map_err(decode_err)
                         });
                     let fields = match schema {
-                        Ok(batch) => {
-                            let fields = PyList::empty(py);
-                            for field in batch.schema.fields {
-                                fields.append((field.name, field.ch_type.to_string()))?;
-                            }
-                            Some(fields)
-                        }
+                        Ok(fields) => Some(fields),
                         Err(error) => {
                             conversion_error.get_or_insert(error);
                             None

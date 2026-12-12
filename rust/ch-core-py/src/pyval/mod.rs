@@ -257,7 +257,14 @@ type DictSlotCache = Vec<Option<Py<PyAny>>>;
 /// Descriptor bytes -> parsed type plus prepared context for SharedVariant
 /// and JSON shared-data cells. Distinct descriptors per block are typically
 /// single digits, so a linear scan beats hashing.
-type SharedCtxCache<'py> = Vec<(Vec<u8>, ChType, ColumnCtx<'py>)>;
+type SharedCtxCache<'py> = Vec<SharedCtx<'py>>;
+
+struct SharedCtx<'py> {
+    descriptor: Vec<u8>,
+    ch_type: ChType,
+    ctx: ColumnCtx<'py>,
+    fallback_on_error: bool,
+}
 
 /// Per-fill cache for a JSON column inside an Array element chain: the
 /// resolved `json.loads`, prepared dynamic/shared paths, shared-cell

@@ -477,7 +477,7 @@ async def test_idle_socket_probe(setup, monkeypatch, state):
             else:
                 loop.call_soon(loop.call_soon, loop.call_soon, deliver)
         elif state in ("unavailable", "closing"):
-            monkeypatch.setattr(case.writer, "get_extra_info", lambda _: SimpleNamespace(fileno=lambda: -1))
+            sock.close()
             if state == "unavailable":
                 loop.call_soon(loop.call_soon, case.reader.feed_eof)
             else:
@@ -671,6 +671,43 @@ async def test_tcp_insert_producer_abort_retires_connection(setup, monkeypatch, 
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await case.backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct_shutdown", [True, False], ids=["direct", "duplicate"])
+async def test_insert_upload_error_shuts_down_socket_before_raising(setup, monkeypatch, direct_shutdown):
+    sock, peer = socket.socketpair()
+    with sock, peer, peer.makefile("rb") as received:
+        peer.settimeout(1)
+        _, writer = await asyncio.open_connection(sock=sock)
+        if not direct_shutdown:
+            transport_socket = writer.get_extra_info("socket")
+            restricted_socket = SimpleNamespace(
+                fileno=transport_socket.fileno,
+                shutdown=Mock(side_effect=TypeError("transport socket does not support shutdown")),
+                dup=transport_socket.dup,
+            )
+            monkeypatch.setattr(writer, "get_extra_info", lambda _: restricted_socket)
+        case = setup(timeout=5)
+        case.connection.writer = writer
+        context = InsertContext("test", ["n"], [get_from_name("UInt8")], data=[(13,)])
+        context._fresh_insert_schema = True
+        error = DataError("bad value")
+        encode = Mock(side_effect=error)
+
+        async def body():
+            yield encode()
+
+        try:
+            with pytest.raises(DataError, match="bad value") as caught:
+                await case.backend.execute_data_insert(context, QueryRuntime(), body(), None)
+            assert caught.value is error
+            assert received.read(5) == b"query"
+            assert received.read(1) == b""
+        finally:
+            await case.backend.close()
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), 5)
 
 
 @pytest.mark.asyncio
