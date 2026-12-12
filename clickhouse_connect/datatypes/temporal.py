@@ -143,7 +143,7 @@ class Date(ClickHouseType):
         np = options.np
         is_null = np.frombuffer(source.read_bytes(num_rows), dtype=np.bool_)
         column = self._read_column_binary(source, num_rows, ctx, read_state)
-        column[is_null] = np.datetime64("NaT")
+        column[is_null] = np.datetime64("NaT", self._null_time_unit)
         return column
 
     def _active_null(self, ctx: QueryContext):
