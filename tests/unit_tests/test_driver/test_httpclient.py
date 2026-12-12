@@ -1629,6 +1629,16 @@ class TestRawQuerySemicolonPreparation:
         "query, fmt, expected_query, expected_calls",
         [
             ("SELECT 13", None, "SELECT 13", 0),
+            ("INSERT INTO tbl FORMAT TabSeparated\nvalue_1;;", None, "INSERT INTO tbl FORMAT TabSeparated\nvalue_1;;", 0),
+            ("INSERT INTO tbl FORMAT TabSeparated;", None, "INSERT INTO tbl FORMAT TabSeparated", 0),
+            ("INSERT INTO tbl SELECT format AS value;", None, "INSERT INTO tbl SELECT format AS value", 0),
+            ("INSERT INTO tbl VALUES ('value;');", None, "INSERT INTO tbl VALUES ('value;')", 0),
+            (
+                'INSERT INTO db.format (s) FORMAT "TabSeparated"\r\n;',
+                None,
+                'INSERT INTO db.format (s) FORMAT "TabSeparated"\r\n;',
+                0,
+            ),
             ("SELECT 13;", "TabSeparated", "SELECT 13\n FORMAT TabSeparated", 0),
             ("SELECT 13; -- trailing", "TabSeparated", "SELECT 13 -- trailing\n FORMAT TabSeparated", 1),
             ("SHOW TABLES; -- trailing", "TabSeparated", "SHOW TABLES -- trailing\n FORMAT TabSeparated", 1),

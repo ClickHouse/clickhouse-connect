@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 from clickhouse_connect.driver import tzutil
 from clickhouse_connect.driver.binding import (
+    _bind_query_for_execution,
     _binding_has_binary_values,
     _binding_keeps_query_structure,
     _needs_trailing_semicolon_lexer,
@@ -15,7 +16,6 @@ from clickhouse_connect.driver.binding import (
     _sql_opaque_regions,
     _sql_opaque_start_re,
     _strip_trailing_semicolons,
-    bind_query,
 )
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, _close_async, dict_copy, empty_gen, get_rename_method
 from clickhouse_connect.driver.context import BaseQueryContext
@@ -311,7 +311,7 @@ class QueryContext(BaseQueryContext):
                 # into an insert whose inline data must stay untouched.
                 if leading_select_re.search(uncommented_template) is not None and _needs_trailing_semicolon_lexer(query):
                     query_to_bind = _strip_trailing_semicolons(query)
-            self.final_query, self.bind_params = bind_query(query_to_bind, self.parameters, self.server_tz)
+            self.final_query, self.bind_params = _bind_query_for_execution(query_to_bind, self.parameters, self.server_tz)
             if isinstance(self.final_query, bytes):
                 # Mixed binary and client-side binds cannot be safely classified after binding.
                 self.uncommented_query = uncommented_template or remove_sql_comments(query)
@@ -333,7 +333,7 @@ class QueryContext(BaseQueryContext):
         self._is_insert = is_insert_template
         if not is_insert_template and _needs_trailing_semicolon_lexer(query):
             query = _strip_trailing_semicolons(query)
-        self.final_query, self.bind_params = bind_query(query, self.parameters, self.server_tz)
+        self.final_query, self.bind_params = _bind_query_for_execution(query, self.parameters, self.server_tz)
 
 
 class QueryResult(Closable):

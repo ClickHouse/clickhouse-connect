@@ -355,15 +355,23 @@ def _is_ascii_bareword_char(char: str) -> bool:
     return char == "$" or _is_ascii_word_char(char)
 
 
-def _next_keyword_is_into(query: str, index: int, heredoc_ends: dict[str, int]) -> bool:
+def _skip_sql_trivia(query: str, index: int) -> int:
     end = len(query)
     while index < end:
-        token, token_end = _next_sql_token(query, index, heredoc_ends)
-        if token == _SQL_TOKEN_TRIVIA:
-            index = token_end
-            continue
-        return token == _SQL_TOKEN_WORD and query[index:token_end].upper() == "INTO"
-    return False
+        token, token_end = _next_sql_token(query, index, {})
+        if token != _SQL_TOKEN_TRIVIA:
+            break
+        index = token_end
+    return index
+
+
+def _insert_into_end(query: str, index: int) -> int:
+    index = _skip_sql_trivia(query, index)
+    if index < len(query):
+        token, token_end = _next_sql_token(query, index, {})
+        if token == _SQL_TOKEN_WORD and query[index:token_end].upper() == "INTO":
+            return token_end
+    return 0
 
 
 _INSERT_BOUNDARY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$")
@@ -388,6 +396,10 @@ def _query_is_insert(query: str) -> bool:
     Keywords are not reserved, so a bareword INSERT counts only when followed
     by INTO, a pair identifiers can never legally form.
     """
+    return bool(_query_insert_target_offset(query))
+
+
+def _query_insert_target_offset(query: str) -> int:
     index = 0
     end = len(query)
 
@@ -398,19 +410,19 @@ def _query_is_insert(query: str) -> bool:
             index = token_end
             continue
         if token != _SQL_TOKEN_WORD:
-            return False
+            return 0
         keyword = query[index:token_end].upper()
         if keyword == "INSERT":
-            return _next_keyword_is_into(query, token_end, {})
+            return _insert_into_end(query, token_end)
         if keyword != "WITH":
-            return False
+            return 0
         index = token_end
         break
     else:
-        return False
+        return 0
 
     if not _contains_insert_bareword(query):
-        return False
+        return 0
     heredoc_ends = (
         {match.group(1): match.start() for match in _heredoc_start_re.finditer(query, index)} if query.find("$", index) != -1 else {}
     )
@@ -418,7 +430,7 @@ def _query_is_insert(query: str) -> bool:
     while index < end:
         token, token_end = _next_sql_token(query, index, heredoc_ends)
         if token == _SQL_TOKEN_INVALID:
-            return False
+            return 0
         if token == _SQL_TOKEN_OPEN_PAREN:
             depth += 1
             index = token_end
@@ -427,14 +439,56 @@ def _query_is_insert(query: str) -> bool:
             depth = max(0, depth - 1)
             index = token_end
             continue
-        if (
-            token == _SQL_TOKEN_WORD
-            and not depth
-            and query[index:token_end].upper() == "INSERT"
-            and _next_keyword_is_into(query, token_end, heredoc_ends)
-        ):
-            return True
+        if token == _SQL_TOKEN_WORD and not depth and query[index:token_end].upper() == "INSERT":
+            into_end = _insert_into_end(query, token_end)
+            if into_end:
+                return into_end
         index = token_end
+    return 0
+
+
+def _has_inline_insert_format(query: str) -> bool:
+    """Check whether a direct INSERT ... FORMAT extends past its format name."""
+    target = _query_insert_target_offset(query)
+    if not target:
+        return False
+
+    index = _skip_sql_trivia(query, target)
+    depth = 0
+    target_name = True
+    while index < len(query):
+        # A heredoc in a table function or settings can contain SQL keywords.
+        opener = _heredoc_re.match(query, index) if query[index] == "$" else None
+        if opener is not None:
+            end = query.find(opener.group(), opener.end())
+            if end != -1:
+                index = end + len(opener.group())
+                continue
+        token, end = _next_sql_token(query, index, {})
+        if token in (_SQL_TOKEN_INVALID, _SQL_TOKEN_SEMICOLON):
+            return False
+        if token == _SQL_TOKEN_TRIVIA:
+            index = end
+            continue
+        if token == _SQL_TOKEN_OPEN_PAREN:
+            depth += 1
+        elif token == _SQL_TOKEN_CLOSE_PAREN:
+            depth -= 1
+        elif not depth and token == _SQL_TOKEN_WORD and not target_name:
+            keyword = query[index:end].upper()
+            if keyword in ("SELECT", "WITH", "VALUES", "FROM"):
+                return False
+            if keyword == "FORMAT":
+                name = _skip_sql_trivia(query, end)
+                if name < len(query):
+                    name_token, name_end = _next_sql_token(query, name, {})
+                    if name_token == _SQL_TOKEN_WORD or (name_token == _SQL_TOKEN_OTHER and query[name] in ('"', "`", "\u201c", "{")):
+                        # No remaining text means the stripped semicolon immediately
+                        # followed the format name. Separating whitespace can introduce
+                        # inline data, including a row consisting of ";".
+                        return name_end < len(query) and query[name_end] != ";"
+        target_name = query[index:end] == "." or (target_name and query[index:end].upper() in ("TABLE", "FUNCTION"))
+        index = end
     return False
 
 
@@ -1262,6 +1316,20 @@ def bind_query(
     if binary_binds:
         return _splice_binary_binds(query, binary_binds, client_params, server_tz), bound_params
     return query, bound_params
+
+
+def _bind_query_for_execution(
+    query: str,
+    parameters: Sequence | dict[str, Any] | None,
+    server_tz: tzinfo | None,
+) -> tuple[str | bytes, dict[str, str]]:
+    bound_query, bind_params = bind_query(query, parameters, server_tz)
+    if query.endswith(";"):
+        sql = bound_query if isinstance(bound_query, str) else bound_query.decode("utf-8", errors="surrogateescape")
+        if _has_inline_insert_format(sql):
+            suffix = query[len(query.rstrip(";")) :]
+            bound_query = bound_query + suffix if isinstance(bound_query, str) else bound_query + suffix.encode()
+    return bound_query, bind_params
 
 
 # Server-side bind parameters are urlencoded into the request URL. Once the encoded length
