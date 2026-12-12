@@ -12,7 +12,6 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
-- Async TCP now reports `mode:async` in the client name. HTTP and native TCP add `protocol:http` and `protocol:tcp` to their client names.
 - Alembic autogenerate raises `UnsupportedTableChangeError` when a column's `CODEC`, `TTL`, `ALIAS`, or `MATERIALIZED` option differs from the server. This includes options the model omits, and models without a declared engine. Before, autogenerate reported no change. Declare the server value or pass `clickhousedb_compare_table_options=False` to skip the check. If the server cannot normalize an option, for example under `readonly = 1` or without the `CREATE TEMPORARY TABLE` grant, the error marks it as unverified and names the server error.
 - `make_include_name` and `make_include_object` accept `exclude_mv_pattern=None` to disable suffix filtering. The worked example uses it so regular tables whose names end in `_mv` are compared.
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.
@@ -56,7 +55,9 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Improvements
 
+- The generated HTTP User-Agent includes `protocol:http`.
 - Added an experimental native TCP interface for the synchronous and asynchronous clients. Select it with `get_client(interface="tcp")`, `get_async_client(interface="tcp")`, or a `tcp://` DSN. The default port is 9000. Enable TLS with `secure=True`, `interface="tcps"`, a `tcps://` DSN, or port 9440. TLS defaults to port 9440 and accepts `verify`, `ca_cert`, `client_cert`, `client_cert_key`, `server_host_name`, and `tls_mode`. A client certificate needs a `username` unless `tls_mode` is `"strict"` or `"proxy"`, as on HTTPS. `tls_mode` has no other effect on TCP, because the server always tries the client certificate first. It needs `clickhouse-connect-core` 0.3.0 or later, installed with `pip install clickhouse-connect[tcp]`, and uses the Rust codec unless `native_codec="python"` is set. It supports queries, streaming, NumPy and Pandas results, `insert`, `insert_df`, `command`, `ping`, settings, and query parameters. Token authentication, raw and Arrow methods, `insert_file`, and external data raise `NotSupportedError` for now. An insert without `column_types`, `column_type_names` or `context` can upload without waiting for the server schema. Inserts with explicit types or a supplied insert context wait for the schema. TCP requests ZSTD responses by default. Use `compress=False` to disable TCP compression. Client settings are sent with `SET` on each new connection, and a reconnect runs the last `USE` again but loses `SET` state and temporary tables. On ClickHouse before 26.7, a query parameter name that conflicts with a server setting raises the server error and retires the connection so the next operation reconnects. On both TCP clients, `close_connections()` closes an idle connection at once, or closes it after the active operation finishes or its stream is closed. Defaults such as compression, `command()` result rendering, error naming, and reconnect behavior may change. See [Native TCP interface](docs/driver-api.mdx#native-tcp-interface).
+  The native client name includes `protocol:tcp` and `mode:sync` or `mode:async`.
 
 ### Compatibility
 
