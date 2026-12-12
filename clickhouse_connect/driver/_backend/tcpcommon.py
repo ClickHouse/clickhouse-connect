@@ -415,25 +415,33 @@ def engine_factory() -> Callable[..., Any]:
     return core.TcpConnection
 
 
-def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | None]:
-    """Resolve the compress option to (compression enabled, requested response method)."""
+def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | None, bool]:
+    """Resolve compression to (enabled, response method, explicit method)."""
     if compress in ("lz4", "zstd"):
-        return True, compress.upper()
+        return True, compress.upper(), True
     if coerce_bool(compress):
-        return True, None
+        return True, "ZSTD", False
     if not compress or compress in ("False", "false", "0"):
-        return False, None
+        return False, None, False
     raise ProgrammingError(f"Unsupported TCP compression method {compress!r}. Supported methods: lz4, zstd")
 
 
-def pin_tcp_response_method(client: Client, response_method: str | None, logger: logging.Logger) -> None:
+def tcp_response_method_override(client: Client, response_method: str | None, logger: logging.Logger, *, explicit: bool) -> str | None:
     name = _NETWORK_COMPRESSION_METHOD
     setting = client.server_settings.get(name)
     if response_method and name not in (client._initial_settings or {}) and (setting is None or setting.value.upper() != response_method):
         if client._setting_status(name).is_writable:
-            client.set_client_setting(name, response_method)
-        else:
-            logger.warning("Cannot select %s for TCP responses. The server controls network_compression_method.", response_method)
+            return response_method
+        logger.log(
+            logging.WARNING if explicit else logging.DEBUG,
+            "Cannot select %s for TCP responses. The server controls network_compression_method.",
+            response_method,
+        )
+    return None
+
+
+def is_compression_setting_rejection(error: DatabaseError) -> bool:
+    return type(error) is DatabaseError and error.code in (164, 452)  # READONLY, SETTING_CONSTRAINT_VIOLATION
 
 
 def socket_read_state(data: bytes | None) -> Literal["dead", "alive", "pending"]:

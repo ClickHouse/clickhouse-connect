@@ -9,7 +9,7 @@ doc_type: 'reference'
 
 ## Raw API {#raw-api}
 
-For use cases which don't require transformation between ClickHouse data and native or third party data types and structures, the ClickHouse Connect client provides methods for direct usage of the ClickHouse connection.
+Use the raw API on HTTP or HTTPS to send or receive data in a ClickHouse format such as CSV or JSONEachRow.
 
 ### Client `raw_query` method {#client-rawquery-method}
 
@@ -55,20 +55,14 @@ You can stream files directly from ClickHouse to the local file system using the
 ```python
 import clickhouse_connect
 
-if __name__ == "__main__":
-    client = clickhouse_connect.get_client()
-    query = (
-        "SELECT number, toString(number) AS number_as_str "
-        "FROM system.numbers LIMIT 5"
-    )
-    stream = client.raw_stream(query=query, fmt="CSVWithNames")
-    try:
-        with open("output.csv", "wb") as file:
-            for chunk in stream:
-                file.write(chunk)
-    finally:
-        stream.close()
-        client.close()
+query = "SELECT number, toString(number) AS number_as_str FROM system.numbers LIMIT 5"
+with (
+    clickhouse_connect.get_client(interface="http") as client,
+    client.raw_stream(query=query, fmt="CSVWithNames") as stream,
+    open("output.csv", "wb") as file,
+):
+    for chunk in stream:
+        file.write(chunk)
 ```
 
 The code above yields an `output.csv` file with the following content:
@@ -137,7 +131,7 @@ async with await client.query_rows_stream(
 
 Unlike the synchronous factory, `get_async_client` disables automatic HTTP session IDs by default so concurrent coroutines can share a client. Pass an explicit `session_id` or `autogenerate_session_id=True` only when you need session state and will avoid concurrent queries in that session.
 
-`get_async_client(interface="tcp")` returns an async native TCP client. It needs only the `tcp` extra, not aiohttp. It has the same limits and event loop rules as the [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface).
+Install the `tcp` extra to use `get_async_client(interface="tcp")`. A native TCP client runs one operation at a time. Use separate clients for queries that must run concurrently. See the [async TCP example and session rules](/integrations/language-clients/python/driver-api#native-tcp-interface).
 
 ## Managing ClickHouse session IDs {#managing-clickhouse-session-ids}
 
@@ -158,6 +152,7 @@ from clickhouse_connect import common
 common.set_setting("autogenerate_session_id", False)
 client = clickhouse_connect.get_client(
     host="somehost.com",
+    secure=True,
     username="dbuser",
     password="password",
 )

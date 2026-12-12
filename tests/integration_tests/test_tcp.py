@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import logging
 import os
 import select
 import ssl
@@ -16,6 +17,8 @@ from pandas.testing import assert_frame_equal
 
 from clickhouse_connect import common, get_async_client, get_client
 from clickhouse_connect.datatypes.format import set_default_formats
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.common import coerce_bool
 from clickhouse_connect.driver.exceptions import (
     DatabaseError,
@@ -616,14 +619,50 @@ def test_tcp_readonly(tcp_factory, test_client, test_db):
 
 
 @pytest.mark.local_only
-@pytest.mark.parametrize("compress,profile", [("zstd", "LZ4"), ("lz4", "ZSTD")])
-def test_tcp_response_method_readonly(tcp_client_factory, call, test_client, caplog, compress, profile):
+@pytest.mark.parametrize(
+    "compress,profile,level", [(True, "LZ4", logging.DEBUG), ("zstd", "LZ4", logging.WARNING), ("lz4", "ZSTD", logging.WARNING)]
+)
+def test_tcp_response_method_readonly(tcp_client_factory, call, client_mode, test_client, caplog, compress, profile, level):
     user = f"tcp_compression_{uuid4().hex}"
     test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS readonly=1, network_compression_method='{profile}'")
     try:
-        tcp = tcp_client_factory(username=user, password="", database="default", compress=compress)
-        assert call(tcp.command, "SELECT upper(getSetting('network_compression_method'))") == profile
-        assert sum("network_compression_method" in message for message in caplog.messages) == 1
+        logger = TcpAsyncClient.__module__ if client_mode == "async" else TcpClient.__module__
+        with caplog.at_level(logging.DEBUG, logger=logger):
+            tcp = tcp_client_factory(username=user, password="", database="default", compress=compress)
+            assert call(tcp.command, "SELECT upper(getSetting('network_compression_method'))") == profile
+        levels = [
+            record.levelno for record in caplog.records if record.name == logger and "network_compression_method" in record.getMessage()
+        ]
+        assert levels == [level]
+    finally:
+        test_client.command(f"DROP USER {user}")
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("compress", [True, "zstd"], ids=["default", "explicit"])
+def test_tcp_response_method_constraint(tcp_client_factory, call, client_mode, test_client, caplog, compress):
+    user = f"tcp_compression_{uuid4().hex}"
+    name = "network_compression_method"
+    test_client.command(f"CREATE USER {user} IDENTIFIED WITH no_password SETTINGS {name} = 'LZ4' MIN 'LZ4' MAX 'LZ4'")
+    try:
+        options = {"username": user, "password": "", "database": "default", "compress": compress, "settings": {"max_threads": 3}}
+        if compress == "zstd":
+            with pytest.raises(DatabaseError) as error:
+                tcp_client_factory(**options)
+            assert error.value.code == 452
+            return
+
+        logger = f"clickhouse_connect.driver._backend.tcp_{client_mode}"
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=logger):
+            tcp = tcp_client_factory(**options)
+            assert call(tcp.command, f"SELECT upper(getSetting('{name}'))") == "LZ4"
+            assert call(tcp.command, "SELECT getSetting('max_threads')") == 3
+        assert tcp.server_settings[name].readonly == 0
+        assert tcp.get_client_setting(name) is None
+        levels = [record.levelno for record in caplog.records if record.name == logger and name in record.getMessage()]
+        assert levels == [logging.DEBUG]
+        assert not any(record.levelno >= logging.WARNING for record in caplog.records if record.name.startswith("clickhouse_connect."))
     finally:
         test_client.command(f"DROP USER {user}")
 
@@ -761,12 +800,12 @@ def observe_tcp_wire(monkeypatch):
 
 @pytest.mark.local_only
 @pytest.mark.parametrize("tls", [False, True], ids=["plain", "tls"])
-@pytest.mark.parametrize("compress,method", [(False, None), ("lz4", "LZ4"), ("zstd", "ZSTD")], ids=["off", "lz4", "zstd"])
+@pytest.mark.parametrize(
+    "compress,method", [(False, None), (True, "ZSTD"), ("lz4", "LZ4"), ("zstd", "ZSTD")], ids=["off", "default", "lz4", "zstd"]
+)
 def test_tcp_engine_compression(tcp_client_factory, request, call, consume_stream, tls, compress, method, observe_tcp_wire):
     factory = request.getfixturevalue("tcp_tls_factory") if tls else tcp_client_factory
     tcp = factory(compress=compress, **({"ca_cert": _CA_CERT} if tls else {}))
-    if method:
-        assert call(tcp.command, "SELECT upper(getSetting('network_compression_method'))") == method
     call(tcp.command, "CREATE TEMPORARY TABLE compression_data (id UInt64, label String) ENGINE = Memory")
 
     wire = observe_tcp_wire(tcp)
@@ -783,9 +822,10 @@ def test_tcp_engine_compression(tcp_client_factory, request, call, consume_strea
     assert [row for block in blocks for row in block] == [(0, payload), *((n, "short") for n in range(1, 7))]
 
     received = len(wire.received)
-    if compress:
+    if method:
         has_zstd = b"\x28\xb5\x2f\xfd" in wire.received
-        assert has_zstd == (compress == "zstd")
+        assert has_zstd == (method == "ZSTD")
+        assert call(tcp.command, "SELECT upper(getSetting('network_compression_method'))") == method
     wire.sent = 0
     summary = call(
         tcp.insert,
