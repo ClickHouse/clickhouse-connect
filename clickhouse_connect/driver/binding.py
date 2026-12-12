@@ -896,6 +896,49 @@ def _legacy_naive_datetime_binding() -> bool:
     return common.get_setting("naive_datetime_binding") == "legacy"
 
 
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _wall_clock_is_repeated(value: datetime) -> bool:
+    """True in the repeated hour of a fall-back change, where one wall clock names two instants.
+    False for naive values and for the nonexistent wall clock of a spring-forward change."""
+    earlier = value.replace(fold=0).utcoffset()
+    later = value.replace(fold=1).utcoffset()
+    return earlier is not None and later is not None and earlier > later
+
+
+def _unix_nanoseconds(value: datetime) -> int:
+    # Integer arithmetic keeps every digit. The epoch has a different tzinfo, so the subtraction
+    # uses the offset that fold selects.
+    delta = value - _UNIX_EPOCH
+    microseconds = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return microseconds * 1000 + getattr(value, "nanosecond", 0)
+
+
+def _unix_time_text(value: datetime) -> str:
+    """Unix time with the fraction digits that DT64Param._render sends."""
+    nanoseconds = _unix_nanoseconds(value)
+    sign = "-" if nanoseconds < 0 else ""
+    seconds, rest = divmod(abs(nanoseconds), 1_000_000_000)
+    text = f"{sign}{seconds}.{rest // 1000:06d}"
+    if rest % 1000:
+        text += f"{rest % 1000:03d}"
+    return text
+
+
+def _repeated_hour_as_unix_time(type_str: str) -> bool:
+    """True for DateTime and DateTime64 placeholders, also inside Nullable, LowCardinality and Array.
+    The server reads digit text for these types as Unix time. Other types keep the wall clock."""
+    try:
+        base_name, values = _unwrap_outer(type_str)
+    except Exception:
+        return False
+    base_name = base_name.lower()
+    if base_name in ("datetime", "datetime32", "datetime64"):
+        return True
+    return base_name == "array" and len(values) == 1 and _repeated_hour_as_unix_time(str(values[0]))
+
+
 class DT64Param:
     tz: tzinfo | None = None
 
@@ -904,6 +947,9 @@ class DT64Param:
         self.tz = tz
 
     def format(self, tz: tzinfo | None, top_level: bool) -> str:
+        return self._render(self._converted(tz), top_level)
+
+    def _converted(self, tz: tzinfo | None) -> datetime:
         if self.tz is not None:
             tz = self.tz
         value = self.value
@@ -912,7 +958,7 @@ class DT64Param:
                 value = value.astimezone(tz)
         elif tz is not None and _datetime_is_aware(value):
             value = value.astimezone(tz)
-        return self._render(value, top_level)
+        return value
 
     @staticmethod
     def _render(value: datetime, top_level: bool) -> str:
@@ -1256,7 +1302,8 @@ def bind_query(
                     if hint_tz is not None:
                         tz = hint_tz
                     v = _promote_datetime64(param_type, v)
-                bound_params[f"param_{k}"] = format_bind_value(v, tz)
+                unix_time = param_type is not None and _repeated_hour_as_unix_time(param_type)
+                bound_params[f"param_{k}"] = format_bind_value(v, tz, repeated_hour_as_unix_time=unix_time)
     else:
         query, bound_params = finalize_query(query, parameters, server_tz), {}
     if binary_binds:
@@ -1397,17 +1444,24 @@ def str_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     return str(format_query_value(value, server_tz))
 
 
-def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_level: bool = True):
+def format_bind_value(
+    value: Any,
+    server_tz: tzinfo | None = timezone.utc,
+    top_level: bool = True,
+    repeated_hour_as_unix_time: bool = False,
+):
     """
     Format Python values in a ClickHouse query
     :param value: Python object
     :param server_tz: Server timezone for adjusting datetime values
     :param top_level: Flag for top level for nested structures
+    :param repeated_hour_as_unix_time: Send a datetime in the repeated hour of a fall-back change as
+      Unix time. Its wall clock names two instants, and the server reads the earlier one.
     :return: Literal string for python value
     """
 
     def recurse(x):
-        return format_bind_value(x, server_tz, False)
+        return format_bind_value(x, server_tz, False, repeated_hour_as_unix_time)
 
     if value is None:
         # Top-level NULL bind parameters use the escaped-text sentinel. Nested
@@ -1423,11 +1477,21 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
             return escape_bytes(value)
         return f"'{escape_bytes(value)}'"
     if isinstance(value, DT64Param):
+        if repeated_hour_as_unix_time:
+            converted = value._converted(server_tz)
+            if _wall_clock_is_repeated(converted):
+                val = _unix_time_text(converted)
+                return val if top_level else f"'{val}'"
         return value.format(server_tz, top_level)
     if isinstance(value, datetime):
         if _legacy_naive_datetime_binding() or _datetime_is_aware(value):
             value = value.astimezone(server_tz)
         val = value.strftime("%Y-%m-%d %H:%M:%S")
+        if repeated_hour_as_unix_time and _wall_clock_is_repeated(value):
+            seconds = _unix_nanoseconds(value) // 1_000_000_000
+            # DateTime has no instant before 1970, and the server rejects negative Unix time for it.
+            if seconds >= 0:
+                val = str(seconds)
         if top_level:
             return val
         return f"'{val}'"
@@ -1450,7 +1514,7 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
         pairs = [recurse(k) + ":" + recurse(v) for k, v in value.items()]
         return f"{{{', '.join(pairs)}}}"
     if isinstance(value, Enum):
-        return format_bind_value(value.value, server_tz, top_level)
+        return format_bind_value(value.value, server_tz, top_level, repeated_hour_as_unix_time)
     if isinstance(value, (uuid.UUID, ipaddress.IPv4Address, ipaddress.IPv6Address)):
         if top_level:
             return str(value)
