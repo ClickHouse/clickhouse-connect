@@ -22,7 +22,7 @@ from clickhouse_connect.driver._backend.models import ClientConfig, QueryRuntime
 from clickhouse_connect.driver._backend.operations import CommandOp, Operation, QueryOp, RawQueryOp
 from clickhouse_connect.driver._backend.orchestration import init_sequence, insert_context_sequence, run_async
 from clickhouse_connect.driver.binding import _qualified_table, _query_is_read_only, bind_query
-from clickhouse_connect.driver.client import _INTERNAL_QUERY_FORMATS, Client, _apply_arrow_tz_policy
+from clickhouse_connect.driver.client import _INTERNAL_QUERY_FORMATS, Client, _apply_arrow_tz_policy, _arrow_insert_names
 from clickhouse_connect.driver.common import StreamContext, _close_async
 from clickhouse_connect.driver.ctypes import RespBuffCls
 from clickhouse_connect.driver.exceptions import DataError, Error, NotSupportedError, OperationalError, ProgrammingError
@@ -878,6 +878,7 @@ class AsyncBackendClient(Client):
             return column_names, insert_block
 
         column_names, insert_block = await self._run_arrow_preparation(encode_arrow)
+        column_names = _arrow_insert_names(column_names)
         return await self.raw_insert(full_table, column_names, insert_block, settings, "Arrow", transport_settings=transport_settings)
 
     async def insert_df_arrow(  # type: ignore[override]
