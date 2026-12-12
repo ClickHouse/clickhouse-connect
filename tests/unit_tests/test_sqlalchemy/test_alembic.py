@@ -1284,6 +1284,28 @@ def test_positional_engine_autogenerate_render():
     assert "nullable=True" not in rendered
 
 
+@pytest.mark.parametrize(
+    ("table_kwargs", "expected"),
+    [
+        ({}, "op.create_table('pv_example'\n)"),
+        ({"schema": "db"}, "op.create_table('pv_example',\nschema='db'\n)"),
+        ({"clickhousedb_table_type": "view"}, "op.create_table('pv_example',\nclickhousedb_table_type='view'\n)"),
+    ],
+    ids=["no-options", "schema", "view"],
+)
+def test_create_table_without_columns_renders_valid_python(table_kwargs, expected):
+    table = Table("pv_example", MetaData(), **table_kwargs)
+    context = MigrationContext.configure(dialect=ClickHouseDialect())
+    autogen_context = AutogenContext(
+        context,
+        opts={"sqlalchemy_module_prefix": "sa.", "alembic_module_prefix": "op.", "user_module_prefix": None},
+    )
+
+    rendered = render.render_op_text(autogen_context, ops.CreateTableOp.from_table(table))
+    assert rendered == expected
+    compile(rendered, "<migration>", "eval")
+
+
 def test_dictionary_autogenerate_render():
     metadata = MetaData()
     dictionary = Dictionary(
