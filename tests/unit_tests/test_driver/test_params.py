@@ -187,7 +187,8 @@ def test_path_value_nesting(value, expected):
         for fmt in (format_query_value, format_bind_value):
             assert fmt([value]) == f"['{expected}']"
             assert fmt((value, "user_1")) == f"('{expected}', 'user_1')"
-            assert fmt({"user_1": value}) == f"{{'user_1':'{expected}'}}"
+        assert format_query_value({"user_1": value}) == f"map('user_1', '{expected}')"
+        assert format_bind_value({"user_1": value}) == f"{{'user_1':'{expected}'}}"
     finally:
         common.set_setting("dict_parameter_format", original)
 
@@ -258,9 +259,8 @@ def test_time_value_map_format():
     common.set_setting("dict_parameter_format", "map")
     try:
         value = {"start": dt_time(1, 2, 3), "gap": timedelta(seconds=-2), "end": None}
-        expected = "{'start':'01:02:03', 'gap':'-00:00:02', 'end':NULL}"
-        assert format_query_value(value) == expected
-        assert format_bind_value(value) == expected
+        assert format_query_value(value) == "map('start', '01:02:03', 'gap', '-00:00:02', 'end', NULL)"
+        assert format_bind_value(value) == "{'start':'01:02:03', 'gap':'-00:00:02', 'end':NULL}"
     finally:
         common.set_setting("dict_parameter_format", original)
 
@@ -1486,3 +1486,126 @@ def test_none_offset_tzinfo_is_naive_for_wall_binding():
         assert DT64Param(value).format(berlin, top_level=True) == "2025-01-01 12:00:00.250306"
     finally:
         common.set_setting("naive_datetime_binding", original_setting)
+
+
+@pytest.fixture(name="map_format")
+def map_format_fixture():
+    original = common.get_setting("dict_parameter_format")
+    common.set_setting("dict_parameter_format", "map")
+    yield
+    common.set_setting("dict_parameter_format", original)
+
+
+@pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ({"user_1": 1}, "map('user_1', 1)"),
+        ({"user_1": 1, "user_2": None}, "map('user_1', 1, 'user_2', NULL)"),
+        ({}, "map()"),
+        ({"user_1": {"a": 1}}, "map('user_1', map('a', 1))"),
+        ([{"a": 1}, {}], "[map('a', 1), map()]"),
+        (({"a": [1, 2]}, "user_1"), "(map('a', [1, 2]), 'user_1')"),
+    ],
+)
+def test_format_query_value_map_is_an_expression(value, expected):
+    # In SQL text, "{" starts a query parameter, so a client-side Map must be a map() call
+    assert format_query_value(value) == expected
+
+
+@pytest.mark.usefixtures("map_format")
+def test_finalize_query_map_in_expression_and_values():
+    parameters = {"m": {"user_1": 1}}
+    assert finalize_query("SELECT %(m)s", parameters) == "SELECT map('user_1', 1)"
+    # The Values format types a Map literal from its column, which a map() call does not
+    assert finalize_query("INSERT INTO t (m) VALUES (%(m)s)", parameters) == "INSERT INTO t (m) VALUES ({'user_1':1})"
+    rows = {"m": {"user_1": 1, "user_2": None}, "e": {}, "a": [{"k": {"x": 2}}]}
+    insert = "WITH 1 AS one INSERT INTO t VALUES (%(m)s, %(e)s, %(a)s)"
+    assert finalize_query(insert, rows) == "WITH 1 AS one INSERT INTO t VALUES ({'user_1':1, 'user_2':NULL}, {}, [{'k':{'x':2}}])"
+    assert finalize_query("INSERT INTO t VALUES (%s)", [{"user_1": 1}]) == "INSERT INTO t VALUES ({'user_1':1})"
+    assert finalize_query("INSERT INTO t FORMAT Values (%(m)s)", parameters) == "INSERT INTO t FORMAT Values ({'user_1':1})"
+
+
+@pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "query, parameters, expected",
+    [
+        ("INSERT INTO t SELECT %(m)s", {"m": {"a": 1}}, "INSERT INTO t SELECT map('a', 1)"),
+        (
+            "INSERT INTO t SELECT * FROM values('m Map(String, UInt8)', %(m)s)",
+            {"m": {"a": 1}},
+            "INSERT INTO t SELECT * FROM values('m Map(String, UInt8)', map('a', 1))",
+        ),
+        (
+            "WITH %(m)s AS x INSERT INTO t VALUES (x, %(n)s)",
+            {"m": {"a": 1}, "n": {"b": 2}},
+            "WITH map('a', 1) AS x INSERT INTO t VALUES (x, {'b':2})",
+        ),
+        (
+            "WITH %s AS x INSERT INTO t (k, values) VALUES (x, %s), ('%%', %s)",
+            [{"a": 1}, {"b": 2}, {}],
+            "WITH map('a', 1) AS x INSERT INTO t (k, values) VALUES (x, {'b':2}), ('%', {})",
+        ),
+    ],
+)
+def test_finalize_query_map_literal_only_in_values_data(query, parameters, expected):
+    # Only the VALUES data is read by the Values format; the rest of an INSERT is SQL text
+    assert finalize_query(query, parameters) == expected
+
+
+@pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "query, expected",
+    [
+        ("INSERT INTO select VALUES (%(m)s)", "INSERT INTO select VALUES ({'a':1})"),
+        ("INSERT INTO with (m) VALUES (%(m)s)", "INSERT INTO with (m) VALUES ({'a':1})"),
+        ("INSERT INTO format.t VALUES (%(m)s)", "INSERT INTO format.t VALUES ({'a':1})"),
+        ("INSERT INTO TABLE format FORMAT Values (%(m)s)", "INSERT INTO TABLE format FORMAT Values ({'a':1})"),
+        ("INSERT INTO db . select VALUES (%(m)s)", "INSERT INTO db . select VALUES ({'a':1})"),
+        ("INSERT INTO values SELECT %(m)s", "INSERT INTO values SELECT map('a', 1)"),
+        ("INSERT INTO select.values (m) WITH %(m)s AS x SELECT x", "INSERT INTO select.values (m) WITH map('a', 1) AS x SELECT x"),
+        (
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') SELECT %(m)s",
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') SELECT map('a', 1)",
+        ),
+        (
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') VALUES (%(m)s)",
+            "INSERT INTO FUNCTION null('m Map(String, UInt8)') VALUES ({'a':1})",
+        ),
+        (
+            "INSERT INTO FUNCTION `null`('m Map(String, UInt8)') VALUES (%(m)s)",
+            "INSERT INTO FUNCTION `null`('m Map(String, UInt8)') VALUES ({'a':1})",
+        ),
+        (
+            "INSERT INTO FUNCTION file('f', 'Values', 'from String, m Map(String, UInt8)') PARTITION BY from VALUES ('a', %(m)s)",
+            "INSERT INTO FUNCTION file('f', 'Values', 'from String, m Map(String, UInt8)') PARTITION BY from VALUES ('a', {'a':1})",
+        ),
+    ],
+)
+def test_finalize_query_reads_the_insert_target_as_a_name(query, expected):
+    # Keywords are not reserved, so a table, database, function or column can be named select, with, values, format or from
+    assert finalize_query(query, {"m": {"a": 1}}) == expected
+
+
+@pytest.mark.usefixtures("map_format")
+def test_bind_query_with_a_binary_bind_keeps_the_values_map_literal():
+    query, _ = bind_query("INSERT INTO t VALUES (%(m)s, $blob$)", {"m": {"a": 1}, "$blob$": b"13"})
+    assert query == b"INSERT INTO t VALUES ({'a':1}, $blob$13$blob$)"
+
+
+@pytest.mark.usefixtures("map_format")
+def test_format_bind_value_map_keeps_the_text_form():
+    # Server-side binding sends the Map text form, which the server parses
+    assert format_bind_value({"user_1": 1}) == "{'user_1':1}"
+    assert format_bind_value({}) == "{}"
+    assert bind_query("SELECT {m:Map(String, UInt8)}", {"m": {"user_1": 1}})[1] == {"param_m": "{'user_1':1}"}
+
+
+def test_format_query_value_json_mode_is_unchanged():
+    original = common.get_setting("dict_parameter_format")
+    common.set_setting("dict_parameter_format", "json")
+    try:
+        assert format_query_value({"user_1": 1}) == "'{\"user_1\":1}'"
+        assert format_query_value({}) == "'{}'"
+    finally:
+        common.set_setting("dict_parameter_format", original)
