@@ -491,6 +491,13 @@ class TestChdbCommand:
 
 
 class TestChdbInsert:
+    def test_inferred_columns_with_query_settings(self, client):
+        client.command("CREATE TABLE ins_metadata (value UInt32, computed UInt32 MATERIALIZED value + 1) ENGINE=Memory")
+        settings = {"max_threads": 1, "describe_compact_output": 1}
+        client.insert("ins_metadata", [[7]], settings=settings)
+        assert client.query("SELECT value, computed FROM ins_metadata").result_rows == [(7, 8)]
+        assert client.query("DESCRIBE TABLE ins_metadata", settings=settings).column_names == ("name", "type")
+
     def test_insert_and_read(self, client):
         client.command("CREATE TABLE ins_basic (a UInt32, b String) ENGINE MergeTree ORDER BY a")
         summary = client.insert("ins_basic", [[1, "x"], [2, "y"]], column_names=["a", "b"])

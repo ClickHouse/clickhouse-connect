@@ -180,7 +180,7 @@ def insert_context_sequence(
     column_defs: list[ColumnDef] = []
     if column_types is None and column_type_names is None:
         # An empty query_id overrides client defaults and tells the server to generate a new ID.
-        describe_settings = {**(settings or {}), "query_id": ""}
+        describe_settings = {**(settings or {}), "query_id": "", "describe_compact_output": 0}
         describe_result = yield QueryOp(f"DESCRIBE TABLE {full_table}", settings=describe_settings)
         column_defs = [
             ColumnDef(**row)
