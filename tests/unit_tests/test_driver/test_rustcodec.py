@@ -8,7 +8,8 @@ import pytest
 
 from clickhouse_connect import common
 from clickhouse_connect.common import _native_codec_env_default
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.dynamic import typed_variant
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
 from clickhouse_connect.driver import rustcodec, rustnumpy, tzutil
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
@@ -229,6 +230,7 @@ def test_resolve_rust_logs_versions_once(monkeypatch, caplog, reset_version_log)
     assert f"binding API {_PresentCore.BINDING_API_VERSION}" in message
     assert f"column buffer API {_PresentCore.COLUMN_BUFFER_API_VERSION}" in message
     assert "default timezone API 0" in message
+    assert "Variant wire order API 0" in message
     assert common.version() in message
 
 
@@ -423,6 +425,31 @@ def test_build_insert_probe_not_implemented_non_strict(monkeypatch):
     assert rust_out == python_out
     assert len(calls) == 1  # only the probe ran
     assert rust_ctx.insert_exception is None
+
+
+def test_build_insert_legacy_core_variant_order(monkeypatch):
+    calls = []
+
+    class FakeCore:
+        @staticmethod
+        def encode_native_block(names, types, columns, row_count, prefix):
+            calls.append(types)
+            return b"encoded"
+
+    monkeypatch.setitem(sys.modules, "_ch_core", FakeCore)
+    modern = _get_from_server_name("Variant(String, UInt8)")
+    simple = InsertContext("t", ["v"], [modern], [(13,)])
+    assert b"".join(_RustNativeTransform(strict=True).build_insert(simple)) == b"encoded"
+    assert calls == [[modern.name], [modern.name]]
+
+    legacy = _get_from_server_name("Variant(Tuple(a UInt8), Tuple(values String))")
+    rows = [(typed_variant((13,), "Tuple(a UInt8)"),)]
+    context = InsertContext("t", ["v"], [legacy], rows)
+    with pytest.raises(NotSupportedError, match="requires a newer clickhouse-connect-core"):
+        _RustNativeTransform(strict=True).build_insert(context)
+    python_context = InsertContext("t", ["v"], [legacy], rows)
+    assert b"".join(_RustNativeTransform().build_insert(context)) == b"".join(NativeTransform.build_insert(python_context))
+    assert len(calls) == 2
 
 
 def test_build_insert_python_fallback_forwards_error_handler(monkeypatch):

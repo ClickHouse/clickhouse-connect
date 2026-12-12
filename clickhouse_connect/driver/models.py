@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from typing import NamedTuple
 
 from clickhouse_connect.datatypes.base import ClickHouseType
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.registry import _get_from_server_name
 
 _DESCRIBE_OPEN_INDENT = re.compile(r"\(\n +")
 _DESCRIBE_COMMA_INDENT = re.compile(r",\n +")
@@ -34,7 +34,7 @@ class ColumnDef(NamedTuple):
 
     @property
     def ch_type(self) -> ClickHouseType:
-        return get_from_name(self.type_name)
+        return _get_from_server_name(self.type_name)
 
 
 class SettingDef(NamedTuple):

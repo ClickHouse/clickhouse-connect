@@ -182,6 +182,7 @@ def run_migrations_online() -> None:
             include_schemas=True,
             include_name=ch_alembic.make_include_name(
                 include_schemas=frozenset({default_schema}),
+                exclude_mv_pattern=None,
                 default_schema=default_schema,
             ),
             compare_server_default=True,
@@ -206,6 +207,12 @@ For ClickHouse specifically, this version of `env.py`:
 - `make_include_name(...)` limits autogenerate to the active database
 - `clickhouse_writer(...)` ensures generated revisions include required ClickHouse imports
 - `version_table="alembic_version"` configures a compatible version table
+
+The default suffix filter hides tables whose names end in `_mv`. This example turns it off.
+
+Changes to a column's `CODEC`, `TTL`, `ALIAS`, or `MATERIALIZED` expression require
+an explicit migration. Autogenerate raises `UnsupportedTableChangeError`.
+Pass `clickhousedb_compare_table_options=False` to skip the table and column option checks.
 
 On ClickHouse Cloud, add `alter_sync=2` to the migration engine URL so schema
 changes finish across replicas before reflection. This matters if a connection is
@@ -676,7 +683,7 @@ op.reset_clickhouse_table_settings(
 
 `MODIFY SETTING` is its own statement and is never combined with schema alters, because replicated databases reject a statement that mixes settings changes with schema changes. Settings fixed at creation, such as `index_granularity` and `index_granularity_bytes`, are read-only on the server and cannot be modified. Autogenerate emits these helpers when the `settings` declared on the table engine differ from the server, and refuses read-only settings as unsupported changes. Settings omitted from the model, including settings removed after an earlier migration, stay unchanged because reflection cannot distinguish them from server-injected settings. Use an explicit reset operation to remove them.
 
-### Autogenerate ordinary views and SQL functions
+### Autogenerate views and SQL functions
 
 Add declarations to the `target_metadata` in `env.py`.
 
@@ -698,9 +705,35 @@ Run `alembic revision --autogenerate` to create the function before the view. `m
 
 Pass `clickhousedb_entity_scratch_views=True` on each autogenerate run for views that call SQL functions. Read-only comparison raises `EntityComparisonError` when the definition differs from the stored expanded body. The error exposes `kind`, `name`, `schema`, `declared`, `reflected`, and `reason`. The connection needs `CREATE VIEW` and `DROP VIEW` in its default database, access to the source objects, and catalog read access. Allow about one second per scratch comparison on Cloud. For `value IN table`, qualify the table name to avoid a recurring difference in read-only mode. Specify `ALL` or `DISTINCT` for `INTERSECT` and `EXCEPT`. ClickHouse can store the bare operators with `ALL`, which also produces a recurring difference.
 
-Registering a view lets Alembic drop undeclared views in the default database, schemas selected through `include_schemas`, and each declared view's schema. Alembic excludes the system and information schema databases. Alembic keeps undeclared functions by default. Use `clickhousedb_drop_undeclared_views` and `clickhousedb_drop_undeclared_functions` to override these defaults. `False` keeps undeclared objects and `True` drops them. Call `register_entities(target_metadata, [])` to keep the drop options active after you remove the last declaration. Use `include_name` or `include_object` to protect specific objects, or pass `clickhousedb_compare_entities=False` to disable comparison. The object filter receives a declared entity or a reflected entity built from the catalog.
+Registering a view lets Alembic drop undeclared views in the default database, schemas selected through `include_schemas`, and each declared view's schema. Alembic excludes the system and information schema databases. Alembic keeps undeclared functions by default. Use `clickhousedb_drop_undeclared_views` and `clickhousedb_drop_undeclared_functions` to override these defaults. `False` keeps undeclared objects and `True` drops them. Call `register_entities(target_metadata, [])` to keep the drop options active after you remove the last declaration. Use `include_name` or `include_object` to protect specific objects, or pass `clickhousedb_compare_entities=False` to disable comparison. The object filter receives a declared entity or a reflected entity built from the catalog. Schema allowlists from `make_include_name` and `make_include_object` also apply to ordinary and materialized views. Use `make_include_name` with `default_schema` to apply an allowlist to unqualified views.
 
-Alembic orders view drops, function creates and replacements, table operations, view creates and replacements, then function drops. It uses `depends_on` for ordering. With scratch comparison enabled, a change to a declared dependency can trigger a view replacement in the same run, including through intermediate dependencies. Undeclared dependents are left alone. Replacements carry over unspecified view security and definers. Alembic compares the SELECT and any declared security, definer, column names, and column types. Downgrades use server text, which can contain qualified names and expanded function bodies. An autogenerated replacement drops the view-level `COMMENT`. The downgrade also omits that comment.
+Alembic orders ordinary and materialized view drops, function creates and replacements, other table operations, ordinary and materialized view creates and edits, table drops, then function drops. A table whose name a new view reuses is dropped after the other view edits and before the new view and its declared dependents are created. It uses `depends_on` for ordering. Table and dictionary drops also follow the server's loading dependencies, so a dictionary drops before the table it reads. With scratch comparison enabled, a change to a declared dependency can trigger a view edit in the same run, including through intermediate dependencies. Undeclared dependents are left alone. Replacements carry over unspecified view security and definers. Alembic compares the SELECT and any declared security, definer, column names, and column types. Downgrades use server text, which can contain qualified names and expanded function bodies. When the stored SQL refers to the database where the revision was generated, Alembic checks that database before any downgrade DDL. An autogenerated ordinary view replacement drops the view-level `COMMENT`. The downgrade also omits that comment.
+
+Register a materialized view against source and target tables that already exist or are part of the migration. This example uses `reporting.events` and `reporting.event_copy_target`.
+
+```python
+from clickhouse_connect.cc_sqlalchemy import ClickHouseMaterializedView
+
+register_entities(target_metadata, [
+    ClickHouseMaterializedView(
+        "event_copy",
+        "SELECT id FROM reporting.events",
+        schema="reporting",
+        to_table="event_copy_target",
+        to_schema="reporting",
+    ),
+])
+```
+
+Pass `engine` in place of `to_table` for a view with an inner table. Pass `refresh=ClickHouseRefresh(...)` for a refreshable view. Unqualified targets and refresh dependencies use the session database. A refresh dependency on another registered materialized view also sets the operation order. Dependency cycles raise `EntityComparisonError`. For a materialized view outside the session database, qualify source names in its SELECT so in-place edits resolve them correctly. ClickHouse resolves unqualified source names in `MODIFY QUERY` against the view's database. For a refresh edit on a view declared with a schema, Alembic qualifies bare dependency names with the database used for autogenerate. For a view without a schema, Alembic qualifies them with the session database when the migration runs. Offline SQL keeps them bare, which leaves the view waiting for its dependencies on ClickHouse 26.3. Qualify them in offline migrations for that version.
+
+The same SELECT comparison and scratch option apply to materialized views. The filters receive `type_="materialized_view"`. Registering one materialized view enables undeclared materialized view drops in compared schemas by default. Use `clickhousedb_drop_undeclared_materialized_views=False` to keep them or `True` to manage drops even after the last declaration is removed.
+
+Alembic modifies the SELECT, refresh schedule, and existing security clause in place when possible. The target, declared column names and types, `APPEND`, `all_replicas`, and switching between regular and refreshable mode require a drop and create for a view with a target table. Autogenerate raises `EntityComparisonError` for structural changes to an inner-engine view or for switching between forms. It also raises when you declare `sql_security` or `definer` and there is no stored security clause, including when other changes require a drop and create. A re-create carries over undeclared security, definer, and comment. Alembic does not compare `comment`, `empty`, the inner engine, or column properties other than name and type. Reordering refresh settings produces one `MODIFY REFRESH`.
+
+Autogenerate raises `EntityComparisonError` when comparing a declared materialized view with a stored `APPEND INCREMENTAL` clause. Undeclared incremental views follow the usual drop rules. It also raises when a declared ordinary or materialized view has the name of a stored view of the other kind that this revision does not drop.
+
+Downgrades for drops and refresh changes use `op.execute` with catalog SQL and the same database check. When running offline SQL, stop on the first error. Autogenerate raises `EntityComparisonError` when the downgrade needs catalog SQL containing `\:` or a bind-like sequence with `$` next to a colon. This also applies to drops of undeclared views. Exclude the affected view with an entity filter and use an explicit migration. Recreating a dropped refreshable view starts a refresh immediately because the server does not store `EMPTY`. Recreating a dropped inner-engine view creates an empty inner table. If the same revision removes a source column and changes the materialized view query that reads it, ClickHouse can fail with code 524. Run the query edit first or split the revision.
 
 ### Manual operations for ordinary views and SQL functions
 
@@ -802,7 +835,7 @@ For non-APPEND refreshable views, target replication must match the database. A 
 
 Dropping an inner-engine view removes its inner table and all its data. Dropping a TO-form view preserves the target table. Automatic reversal of create uses a guarded drop. For an inner-engine view this also discards data, as reversing `create_table` does. Inner-engine or refreshable creates with `if_not_exists=True` refuse automatic reversal because the prior state is unknown. The plain TO form retains its guarded-drop reversal. Modify operations need the prior definition for automatic reversal. Hand-written downgrades should supply the previous SELECT, refresh schedule, or security definition. To reverse to `DEFINER`, include the previous definer.
 
-These operations work online, offline, and through async `run_sync`. They do not add autogenerate comparison or dependency ordering. `create_clickhouse_materialized_view` does not accept `clickhouse_settings`, because ClickHouse parses `SETTINGS` after `AS SELECT` as part of the stored SELECT definition rather than as one-shot DDL settings. Use `op.execute` for `SYSTEM ... VIEW` commands.
+These operations work online, offline, and through async `run_sync`. Register entities for autogenerate comparison and dependency ordering. `create_clickhouse_materialized_view` does not accept `clickhouse_settings`, because ClickHouse parses `SETTINGS` after `AS SELECT` as part of the stored SELECT definition rather than as one-shot DDL settings. Use `op.execute` for `SYSTEM ... VIEW` commands.
 
 ### Dictionaries
 
@@ -1003,12 +1036,12 @@ are uppercase. If you supply only `definer`, the operation's `sql_security` fiel
 stays `None` and ClickHouse applies `DEFINER`. Materialized-view
 creation exposes `name`, `schema`, `to_table`, `to_schema`, `select`,
 `if_not_exists`, `engine`, `refresh`, `empty`, and `comment`. Refresh modification
-exposes `name`, `schema`, `refresh`, and optional `existing_refresh`. Query
+exposes `name`, `schema`, `refresh`, and optional `existing_refresh` or `existing_sql`. Query
 modification exposes `name`, `schema`, `select`, and optional `existing_select`. Dictionary creation exposes `name`, `schema`, a `columns` tuple,
 `primary_key`, `source`, `layout`, `lifetime`, `comment`, `if_not_exists`, and
 `clickhouse_settings`. View, function, materialized-view, and dictionary drops expose
 `name` and `if_exists`, plus `schema` and `clickhouse_settings` where accepted by
-the constructor. Dictionary reload exposes `name` and `schema`. SQL fragments
+the constructor. Materialized-view drops also expose optional `existing_sql`. Dictionary reload exposes `name` and `schema`. SQL fragments
 remain strings. Mappings retain their supplied values. Reverse operations can
 require prior definitions or raise `NotImplementedError`. A reversible definition
 does not restore materialized data.
@@ -1118,4 +1151,4 @@ kind, schema, table, and name, regardless of adjacency. Grouped additions and al
 unrecognized operations default to review. This recipe supports one engine and
 one operation stream per direction. Using list roots in the classifier does not
 make `clickhouse_writer` a multi-engine hook. An empty generated tree proves only
-that enabled, supported comparisons found no changes. Materialized views, dictionaries, and other unsupported comparisons still need explicit migrations.
+that enabled, supported comparisons found no changes. Dictionaries and unsupported changes still need explicit migrations.

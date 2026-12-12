@@ -1102,6 +1102,7 @@ def test_close_interrupts_read_and_stale_source_cannot_close_replacement(scripte
     with ThreadPoolExecutor() as threads:
         reading = threads.submit(next, stale.source.gen)
         assert in_recv.wait(5)
+        backend.close_connections()
         backend.close()
         replacement = _query(backend, "SELECT 79")
         stale.source.close()
@@ -1111,6 +1112,69 @@ def test_close_interrupts_read_and_stale_source_cannot_close_replacement(scripte
         assert list(replacement.source.gen) == [_ROWS]
         replacement.source.close()
         assert backend.ping()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["query", "stream"])
+def test_close_connections_retires_active_query(scripted, streaming):
+    backend, peer = scripted
+    backend._io_timeout = 10
+    armed = Event()
+    reading = Event()
+    finish = Event()
+    last_rows = _block(1, ("n", "UInt8", b"\x4f"))
+
+    def observe_read(_sock):
+        if armed.is_set():
+            reading.set()
+
+    def respond(sock, engine):
+        sock.settimeout(10)
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_data(_ROWS))
+        assert finish.wait(10)
+        sock.sendall(_data(last_rows) + _END)
+        assert sock.recv(1) == b""
+
+    def redial(sock, engine):
+        _request(sock, engine, "SELECT 79")
+        sock.sendall(_END)
+
+    def consume():
+        result = _query(backend, streaming=streaming)
+        try:
+            assert next(result.source.gen) == _ROWS
+            armed.set()
+            return list(result.source.gen)
+        finally:
+            result.source.close()
+
+    closed = peer(respond, on_recv=observe_read)
+    with ThreadPoolExecutor() as threads:
+        query = threads.submit(consume)
+        try:
+            assert reading.wait(10)
+            threads.submit(backend.close_connections).result(timeout=10)
+            assert not query.done()
+        finally:
+            finish.set()
+        assert query.result(timeout=10) == [last_rows]
+    closed.result(timeout=5)
+    peer(redial)
+    assert _query(backend, "SELECT 79").columns == []
+
+
+def test_close_connections_closes_idle_connection(scripted):
+    backend, peer = scripted
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_END)
+        assert sock.recv(1) == b""
+
+    closed = peer(respond)
+    assert _query(backend).columns == []
+    backend.close_connections()
+    closed.result(timeout=5)
 
 
 def test_stream_keeps_exchange_after_read_ahead_reaches_end(scripted):

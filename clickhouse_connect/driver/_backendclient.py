@@ -82,6 +82,7 @@ class SyncBackendClient(Client):
             logger.debug("No data included in insert, skipping")
             return QuerySummary()
 
+        self._validate_insert_variant_order(context)
         self._prepare_insert_context(context)
         context.insert_exception = None
         runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)

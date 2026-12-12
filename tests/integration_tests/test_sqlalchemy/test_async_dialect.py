@@ -1,6 +1,5 @@
 import asyncio
 import gc
-import time
 import uuid
 import weakref
 from contextlib import AsyncExitStack
@@ -292,29 +291,19 @@ async def test_async_sqlalchemy_server_binds_and_native_client_surface(test_conf
 @pytest.mark.asyncio(loop_scope="function")
 async def test_async_session_stream_is_buffered_but_iterable(test_config: TestConfig) -> None:
     engine = create_async_engine(_async_url(test_config))
+    query = "SELECT number FROM numbers(5) ORDER BY number SETTINGS max_block_size=1"
+    rowcounts = []
+
+    @sa.event.listens_for(engine.sync_engine, "after_cursor_execute")
+    def record_rowcount(conn, cursor, statement, parameters, context, executemany):
+        if statement == query:
+            rowcounts.append(cursor.rowcount)
 
     try:
-        async with engine.connect() as connection:
-            raw_connection = await connection.get_raw_connection()
-            client = raw_connection.driver_connection
-            async with await client.query_row_block_stream(
-                "SELECT number, sleepEachRow(0.2) FROM numbers(5) SETTINGS max_block_size=1"
-            ) as stream:
-                block_sizes = [len(block) async for block in stream]
-            assert block_sizes == [1, 1, 1, 1, 1]
-
         async with AsyncSession(engine) as session:
-            await_started = time.monotonic()
-            result = await session.stream(sa.text("SELECT number, sleepEachRow(0.2) FROM numbers(5) SETTINGS max_block_size=1"))
-            await_elapsed = time.monotonic() - await_started
-
-            consume_started = time.monotonic()
-            rows = [row async for row in result]
-            consume_elapsed = time.monotonic() - consume_started
-
-            assert rows == [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
-            assert await_elapsed >= 0.7
-            assert consume_elapsed < 0.25
+            result = await session.stream(sa.text(query))
+            assert rowcounts == [5]
+            assert [row async for row in result] == [(0,), (1,), (2,), (3,), (4,)]
     finally:
         await asyncio.wait_for(engine.dispose(), 10.0)
 

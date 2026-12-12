@@ -1326,8 +1326,8 @@ def format_str(value: str):
 _CH_STRING_ESCAPES = {"\\": "\\", "'": "'", '"': '"', "`": "`", "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "0": "\0"}
 
 
-def _decode_ch_string_literal(literal: str) -> str:
-    inner = literal[1:-1].replace("''", "'")
+def _decode_ch_string_literal(literal: str, *, quote: str = "'") -> str:
+    inner = literal[1:-1].replace(quote * 2, quote)
     out: list[str] = []
     i = 0
     while i < len(inner):

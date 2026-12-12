@@ -1001,6 +1001,7 @@ class AsyncBackendClient(Client):
             logger.debug("No data included in insert, skipping")
             return QuerySummary()
 
+        self._validate_insert_variant_order(context)
         self._prepare_insert_context(context)
         context.insert_exception = None
         native = bool(context.protocol_revision)

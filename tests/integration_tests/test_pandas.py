@@ -788,10 +788,8 @@ def test_pandas_timestamp_datetime64_insert_nanoseconds(param_client: Client, ca
         assert result.result_rows == [(value, value[:-3], value) for value in values]
 
 
-def test_pandas_map_values(param_client: Client, call, test_config):
+def test_pandas_map_values(param_client: Client, call):
     """Map columns in query_df match the decoded keys and values across blocks, including NULL values."""
-    if test_config.native_codec != "python":
-        pytest.skip("The Rust codec returns Python ints for Map values instead of NumPy scalars")
     query = (
         "SELECT map('k', number, 'v', number * 13) AS m,"
         " CAST(if(number % 2 = 0, map(), map('n', if(number = 1, NULL, number))), 'Map(String, Nullable(Int32))') AS nm"
@@ -853,9 +851,7 @@ def test_pandas_nullable_int(param_client: Client, call, type_name: str, dtype: 
 
 
 @pytest.mark.parametrize("block_size", [1, 2, 7])
-def test_pandas_nullable_uint64_precision(param_client: Client, call, test_config, block_size):
-    if test_config.native_codec != "python":
-        pytest.skip("The Rust codec still rounds large nested nullable UInt64 values")
+def test_pandas_nullable_uint64_precision(param_client: Client, call, block_size):
     query = (
         "SELECT x, [x] AS a, tuple(x) AS t, [tuple(x)] AS at, map('value', x) AS m FROM "
         "(SELECT CAST([9007199254740993, 9223372036854775808, NULL, 18446744073709551615], "
@@ -891,9 +887,7 @@ def test_pandas_nullable_datetime_null_blocks(param_client: Client, call, consum
 
 @pytest.mark.parametrize("scale,unit", [(3, "ms"), (6, "us")])
 @pytest.mark.parametrize("timezone", ["Asia/Tokyo", "America/New_York"])
-def test_pandas_nullable_datetime64_beyond_nanoseconds(param_client: Client, call, test_config, scale, unit, timezone):
-    if test_config.native_codec != "python":
-        pytest.skip("The Rust codec still converts nullable datetimes through nanoseconds on pandas 2")
+def test_pandas_nullable_datetime64_beyond_nanoseconds(param_client: Client, call, scale, unit, timezone):
     query = f"SELECT arrayJoin([toDateTime64('2299-01-01 12:34:56.123', {scale}, '{timezone}'), NULL]) AS dt"
     df = call(param_client.query_df, query)
     assert str(df["dt"].dtype) == f"datetime64[{unit}, {timezone}]"
