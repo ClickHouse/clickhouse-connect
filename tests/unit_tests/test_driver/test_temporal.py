@@ -515,6 +515,26 @@ def test_time64_np_timedelta_to_ticks_exact(scale, value, expected):
     assert Time64(TypeDef(values=(scale,)))._timedelta_to_ticks(value) == expected
 
 
+# 01:02:03.456789123
+PD_NS = 3723 * 10**9 + 456_789_123
+
+
+@pytest.mark.parametrize(
+    "scale, value, expected",
+    [
+        (9, pd.Timedelta(PD_NS, unit="ns"), PD_NS),
+        (9, pd.Timedelta(-PD_NS, unit="ns"), -PD_NS),
+        (7, pd.Timedelta(PD_NS, unit="ns"), PD_NS // 100),
+        (6, pd.Timedelta(-PD_NS, unit="ns"), -(PD_NS // 1000)),
+        (8, pd.Timedelta(-15, unit="ns"), -1),
+        (0, pd.Timedelta(-999_999_999, unit="ns"), 0),
+    ],
+)
+def test_time64_pandas_timedelta_to_ticks_exact(scale, value, expected):
+    # Digits below the scale are truncated toward zero, as the server does for toTime64.
+    assert Time64(TypeDef(values=(scale,)))._timedelta_to_ticks(value) == expected
+
+
 def test_time64_np_timedelta_out_of_range_raises():
     t9 = Time64(TypeDef(values=(9,)))
     with pytest.raises(ValueError):
