@@ -416,6 +416,33 @@ def test_decimal_alias_canonical_precision(size, precision):
 
 
 @pytest.mark.parametrize(
+    "type_name, precision, prefix",
+    [
+        ("Decimal(76, 2)", 76, b""),
+        ("Decimal(77, 2)", 77, b""),
+        ("Decimal(79, 2)", 79, b""),
+        ("Decimal(153, 2)", 153, b""),
+        ("Array(Decimal(77, 2))", 77, struct.pack("<3Q", 1, 2, 3)),
+        ("Tuple(Decimal(77, 2))", 77, b""),
+        ("Array(Tuple(Decimal(77, 2)))", 77, struct.pack("<3Q", 1, 2, 3)),
+        ("Nullable(Decimal(77, 2))", 77, b"\x00" * 3),
+    ],
+)
+def test_native_decimal_precision_limit(type_name, precision, prefix):
+    encoded_type = type_name.encode()
+    values = [100, 200, 300]
+    width = 32 if precision == 76 else 64
+    header = bytes((1, len(values), 1)) + b"d" + bytes((len(encoded_type),)) + encoded_type
+    payload = prefix + b"".join(value.to_bytes(width, "little", signed=True) for value in values)
+    source = bytes_source(header + payload, cls=ctypes.RespBuffCls)
+    if precision > 76:
+        with pytest.raises(ArithmeticError, match=rf"precision {precision}"):
+            parse_response(source)
+    else:
+        assert parse_response(source).result_rows == [(decimal.Decimal(value).scaleb(-2),) for value in values]
+
+
+@pytest.mark.parametrize(
     "element_type, value",
     [
         ("UInt64", None),
