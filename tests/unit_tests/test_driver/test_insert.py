@@ -280,11 +280,11 @@ def test_convert_numpy_datetime64_units_in_ns_range(dtype, value):
 
 def test_convert_pandas_arrow_timestamp_range():
     pd = pytest.importorskip("pandas")
+    np = pytest.importorskip("numpy")
+    pa = pytest.importorskip("pyarrow")
     ok = pd.DataFrame({"d": pd.Series(["2024-05-06 07:08:09", None], dtype="timestamp[s][pyarrow]")})
     ctx = InsertContext("fake_table", ["d"], [get_from_name("Nullable(DateTime64(9))")], ok)
     assert ctx._block_columns == [[1714979289000000000, None]]
-    np = pytest.importorskip("numpy")
-    pa = pytest.importorskip("pyarrow")
     aware = pa.array(np.array(["2263-01-01"], dtype="datetime64[s]"), pa.timestamp("s", tz="UTC"))
     bad = pd.DataFrame({"d": pd.Series(pd.arrays.ArrowExtensionArray(aware))})
     with pytest.raises(DataError, match="out of range"):
