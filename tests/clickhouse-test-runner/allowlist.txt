@@ -5,8 +5,8 @@
 #   # <test>  # [<id>]                known failure of group <id> (see the end
 #                                     of this file); it does not run
 #
-# Running: 10193.
-# Known failures: 631 in 26 groups.
+# Running: 10194.
+# Known failures: 630 in 25 groups.
 
 00001_select_1
 00002_system_numbers
@@ -570,6 +570,7 @@
 00698_validate_array_sizes_for_nested
 00698_validate_array_sizes_for_nested_kshvakov
 00700_decimal_aggregates
+00700_decimal_arithm
 00700_decimal_array_functions
 00700_decimal_bounds
 00700_decimal_casts
@@ -10742,16 +10743,6 @@
 #   Issue: not filed yet
 #   Tests: 1
 # 03036_dynamic_read_shared_subcolumns_small  # [dynamic-shared-variant-raw-bytes]
-
-#-----------------------------------------------------------------------------
-# [decimal-wider-than-precision] client: A Decimal result with more digits than its precision is rounded
-#   No error: the value is wrong.
-#   Reproduction:
-#     c.query("SELECT materialize(toDecimal128('0.42', 38)) + 21")
-#     -- 38 digits (expected: 1.00305798474369219219752355409390731264)
-#   Issue: not filed yet
-#   Tests: 1
-# 00700_decimal_arithm  # [decimal-wider-than-precision]
 
 #-----------------------------------------------------------------------------
 # [shim-output-format] shim: Output formats other than the TabSeparated family and Null

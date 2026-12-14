@@ -46,6 +46,7 @@ EXPRESSIONS = [
     "toFloat32(0.1), toFloat32(3.4028235e38), toFloat32(-1.5e-7), toFloat32(16777217), toBFloat16(1.5), toBFloat16(0.1)",
     "toDecimal32(1.50, 2), toDecimal64(-0.001, 5), toDecimal128(100, 3), toDecimal256('1.5', 10), toDecimal32(0, 4)",
     "toDecimal128('-12345678901234567890123456789.123456789', 9), toDecimal256('1234567890123456789012345678901234567890.123456789012', 30)",
+    "materialize(toDecimal128('0.42', 38)) + 21",
     "'a\\tb\\\\c\\nd''e\\0\\b\\f\\v\\x01\\r', toFixedString('ab', 4), '', 'Привет'",
     "true, false, NULL, CAST(NULL AS Nullable(String)), [NULL, 1], tuple(NULL)",
     "toDate('2020-01-02'), toDate32('1900-01-01'), toDate32('2299-12-31'), toDate('2149-06-06'), toDateTime('2020-01-01 10:00:00', 'UTC')",
@@ -124,8 +125,6 @@ CLIENT_BUGS = {
     "[1::Variant(String, UInt64)]::Dynamic(max_types=0)": "dynamic-shared-variant-raw-bytes",
     # QBit(T, dimension, stride): the stride is dropped and the values are wrong.
     "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]::QBit(Float32, 16, 8)": "qbit-stride",
-    # A Decimal value with more digits than its precision (Decimal(38, 38) arithmetic) is rounded.
-    "materialize(toDecimal128('0.42', 38)) + 21": "decimal-wider-than-precision",
     # Client.query adds FORMAT Native to the query text, and the server reads FORMAT as a column.
     "1,": "query-format-native",
 }
@@ -166,6 +165,7 @@ CLIENT_BUG_SCRIPTS = {
         "float32-bfloat16",
         "decimals",
         "wide-decimals",
+        "decimal-precision",
         "strings",
         "null-bool",
         "dates",
@@ -236,7 +236,6 @@ def test_render_matches_server(expr):
         "dynamic-datetime-type",
         "dynamic-shared-variant",
         "qbit-stride",
-        "decimal-precision",
         "query-trailing-comma",
     ],
 )

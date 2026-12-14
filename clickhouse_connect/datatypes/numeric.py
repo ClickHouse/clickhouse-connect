@@ -486,11 +486,11 @@ class BigDecimal(Decimal, registered=False):
             for _ in range(num_rows):
                 app(dec(ifb(source.read_bytes(sz), "little", signed=True)))
             return column
-        # localcontext with ctx.prec = self.prec is required because scaleb()
-        # rounds to context precision. Default prec is 28 which would silently
-        # truncate Decimal128 (prec up to 38) and Decimal256 (prec up to 76) values.
+        # scaleb rounds to the context precision. The signed storage integer can
+        # hold one more digit than the maximum declared precision for its width.
         with decimal.localcontext() as ctx:
-            ctx.prec = self.prec
+            ctx.prec = decimal_prec[sz * 8] + 1
+            ctx.clamp = 0
             for _ in range(num_rows):
                 app(dec(ifb(source.read_bytes(sz), "little", signed=True)).scaleb(-scale))
         return column

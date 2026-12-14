@@ -144,3 +144,13 @@ def test_decimal_truncates_extra_digits(param_client, call, table_context: Calla
     with table_context("decimal_truncation", [f"value {type_name}"], order_by="tuple()"):
         call(param_client.insert, "decimal_truncation", [[value]])
         assert call(param_client.query, "SELECT value FROM decimal_truncation").result_rows == [(expected,)]
+
+
+def test_decimal_read_beyond_declared_precision(param_client, call):
+    # Multiplication by an integer keeps the Decimal type even when the product has more digits.
+    result = call(
+        param_client.query,
+        "WITH materialize(CAST('99999999999999999999.99' AS Decimal(22, 2))) * 1001 AS v SELECT v, toNullable(v), [v], tuple(v), [tuple(v)]",
+    )
+    expected = Decimal("100099999999999999999989.99")
+    assert result.result_rows == [(expected, expected, [expected], (expected,), [(expected,)])]

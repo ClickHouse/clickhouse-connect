@@ -408,6 +408,29 @@ def test_nullable_tuple_scalar_defaults_and_inference(element_type, value, all_n
     assert dest == (b"\x01\x01" + default * 2 if all_null else b"\x01\x00" + default + plain)
 
 
+@pytest.mark.parametrize("bits", [128, 256])
+def test_decimal_read_full_storage_width(bits):
+    ch_type = registry.get_from_name(f"Decimal{bits}(2)")
+    limit = 1 << (bits - 1)
+    coefficients = [-limit, limit - 1]
+    payload = b"".join(value.to_bytes(bits // 8, "little", signed=True) for value in coefficients)
+    source = bytes_source(payload, cls=ctypes.RespBuffCls)
+    expected = [decimal.Decimal(f"{value}e-2") for value in coefficients]
+    assert ch_type.read_column(source, len(coefficients), QueryContext()) == expected
+
+
+def test_decimal_read_clamped_context():
+    ch_type = registry.get_from_name("Decimal(39, 2)")
+    coefficient = 10**39 + 1
+    source = bytes_source(coefficient.to_bytes(32, "little", signed=True), cls=ctypes.RespBuffCls)
+    with decimal.localcontext() as ctx:
+        ctx.Emax = 50
+        ctx.clamp = 1
+        (value,) = ch_type.read_column(source, 1, QueryContext())
+        assert ctx.clamp == 1
+    assert value.as_tuple() == decimal.Decimal(f"{coefficient}e-2").as_tuple()
+
+
 @pytest.mark.parametrize("size, precision", [(32, 9), (64, 18), (128, 38), (256, 76)])
 def test_decimal_alias_canonical_precision(size, precision):
     ch_type = registry.get_from_name(f"Decimal{size}(2)")
