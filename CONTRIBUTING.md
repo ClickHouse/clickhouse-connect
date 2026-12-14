@@ -48,10 +48,10 @@ To compile the extensions, run the following command:
 python setup.py build_ext --inplace
 ```
 
-Additionally, this command is required to provide SQLAlchemy entrypoints:
+Additionally, install the package in editable mode to register the SQLAlchemy entry points:
 
 ```bash
-python setup.py develop
+pip install --no-build-isolation -e .
 ```
 
 ### Add /etc/hosts entry
