@@ -1,5 +1,4 @@
 import os
-import re
 
 from setuptools import Extension, setup
 
@@ -52,19 +51,5 @@ else:
         c_module.optional = not require_c
 
 
-def read_version() -> str:
-    project_dir = os.path.abspath(os.path.dirname(__file__))
-    dev_version_path = os.path.join(project_dir, ".dev_version")
-    if os.path.isfile(dev_version_path):
-        with open(dev_version_path, encoding="utf-8") as version_file:
-            return version_file.readline()
-    with open(os.path.join(project_dir, "clickhouse_connect", "_version.py"), encoding="utf-8") as version_file:
-        file_version = version_file.read().strip()
-    match = re.search(r"version\s*=\s*['\"](.+)['\"]", file_version)
-    if match is None:
-        raise ValueError(f"invalid version {file_version} in clickhouse_connect/_version.py")
-    return match.group(1)
-
-
-# The project metadata is in `pyproject.toml`. This file only adds what needs code: the version and the Cython extensions.
-setup(version=read_version(), ext_modules=c_modules)
+# The project metadata is in `pyproject.toml`. This file only adds the Cython extensions, because they need code.
+setup(ext_modules=c_modules)
