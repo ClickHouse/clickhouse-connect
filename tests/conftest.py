@@ -18,7 +18,7 @@ def clean_global_state():
     tzutil.local_tz = timezone.utc
 
 
-def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+def pytest_terminal_summary(terminalreporter) -> None:
     """Print the PQ-TLS lines that the TLS tests record. The xdist workers do not show test logs."""
     lines = [
         value
