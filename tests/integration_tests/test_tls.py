@@ -7,6 +7,7 @@ import ssl
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 import pytest
@@ -23,6 +24,9 @@ cert_dir = f"{PROJECT_ROOT_DIR}/.docker/clickhouse/single_node_tls/certificates/
 host = "server1.clickhouse.test"
 
 HYBRID_GROUP = "X25519MLKEM768"
+# TLS code points of the group and of the supported_groups extension
+HYBRID_GROUP_ID = 0x11EC
+SUPPORTED_GROUPS = 10
 # Cloud service hosts are <id>.<region>.<provider>.clickhouse.cloud
 CLOUD_HOST = re.compile(r"[^.]+\.(?P<region>[^.]+)\.(?P<provider>[^.]+)\.clickhouse\.cloud")
 # The OpenSSL configuration from the ClickHouse docs that requires the hybrid key exchange.
@@ -102,15 +106,15 @@ def test_hybrid_tls_key_exchange(client_factory, call, monkeypatch):
 
 
 def record_tls(patch: Callable[[Any, str, Any], None], server_hostname: str) -> list:
-    """Collect the TLS connections, sync and async, that clients open to server_hostname."""
+    """Collect the contexts and TLS connections, sync and async, that clients open to server_hostname."""
     connections = []
     for name in ("wrap_socket", "wrap_bio"):
         original = getattr(ssl.SSLContext, name)
 
         def record(context, *args, _original=original, **kwargs):
             connection = _original(context, *args, **kwargs)
-            if connection.server_hostname == server_hostname:
-                connections.append(connection)
+            if (connection.server_hostname or "").lower() == server_hostname.lower():
+                connections.append((context, connection))
             return connection
 
         patch(ssl.SSLContext, name, record)
@@ -118,7 +122,32 @@ def record_tls(patch: Callable[[Any, str, Any], None], server_hostname: str) -> 
 
 
 def tls_versions(connections: list) -> list[str]:
-    return [connection.version() for connection in connections if connection.version()]
+    return [connection.version() for _, connection in connections if connection.version()]
+
+
+def offered_groups(context: ssl.SSLContext) -> list[int]:
+    """The supported_groups extension of the ClientHello that the context sends."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    with suppress(ssl.SSLWantReadError):
+        context.wrap_bio(incoming, outgoing, server_hostname="client-hello.invalid").do_handshake()
+    hello = outgoing.read()
+    # Skip the record and handshake headers, the version and the random, then the session ID,
+    # the cipher suites and the compression methods.
+    position = 5 + 4 + 2 + 32
+    position += 1 + hello[position]
+    position += 2 + int.from_bytes(hello[position : position + 2], "big")
+    position += 1 + hello[position]
+    end = position + 2 + int.from_bytes(hello[position : position + 2], "big")
+    position += 2
+    while position < end:
+        extension = int.from_bytes(hello[position : position + 2], "big")
+        length = int.from_bytes(hello[position + 2 : position + 4], "big")
+        position += 4
+        if extension == SUPPORTED_GROUPS:
+            groups = hello[position + 2 : position + length]
+            return [int.from_bytes(groups[i : i + 2], "big") for i in range(0, len(groups), 2)]
+        position += length
+    return []
 
 
 def error_chain(ex: BaseException | None) -> list[str]:
@@ -132,7 +161,11 @@ def error_chain(ex: BaseException | None) -> list[str]:
 
 
 def hybrid_only_probe() -> None:
-    """Run one query in a process that offers only the hybrid group, and print the TLS versions as JSON."""
+    """Run one query in a process that may offer only the hybrid group, and print the result as JSON.
+
+    The client code can change the groups of its context, so the result also gives the groups that
+    each context offers.
+    """
     request = json.load(sys.stdin)
     connections = record_tls(setattr, request["config"]["host"])
 
@@ -148,24 +181,32 @@ def hybrid_only_probe() -> None:
                 versions = tls_versions(connections)
         else:
             versions = asyncio.run(query_async())
-        print(json.dumps({"versions": versions, "error": []}))
+        error = []
     except Exception as ex:  # noqa: BLE001 - the test reports every error of the connection
-        print(json.dumps({"versions": [], "error": error_chain(ex)}))
+        versions, error = [], error_chain(ex)
+    offered = sorted({tuple(offered_groups(context)) for context, _ in connections})
+    print(json.dumps({"versions": versions, "offered": offered, "error": error}))
 
 
-def test_cloud_tls_key_exchange(test_config, client_factory, call, client_mode, monkeypatch, record_property, tmp_path):
+def test_cloud_tls_key_exchange(request, client_factory, call, client_mode, monkeypatch, record_property, tmp_path):
     """The default TLS settings complete a TLS 1.3 handshake with Cloud, hybrid or classical.
 
     Cloud is rolling out X25519MLKEM768 with X25519 as the fallback, so only CH_EXPECT_HYBRID_KEX=1
     requires the hybrid key exchange. Set it only when the service is known to be hybrid.
     """
+    # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
+    test_config = request.getfixturevalue("test_config")
     if not test_config.cloud:
         pytest.skip("Requires ClickHouse Cloud")
     strict = coerce_bool(os.environ.get("CH_EXPECT_HYBRID_KEX", "False"))
     connections = record_tls(monkeypatch.setattr, test_config.host)
-    # A dedicated pool has the default TLS settings, and its first query opens a new connection.
-    client = client_factory(interface="https", dedicated_pool=True)
-    assert call(client.command, "SELECT 1") == 1
+    try:
+        # A dedicated pool has the default TLS settings, and its first query opens a new connection.
+        client = client_factory(interface="https", dedicated_pool=True)
+        result = call(client.command, "SELECT 1")
+    except Exception as ex:  # noqa: BLE001 - the error messages can contain the host name
+        pytest.fail(f"The client did not connect: {' <- '.join(error_chain(ex))}", pytrace=False)
+    assert result == 1
 
     # SSLSocket.group() exists only on Python 3.15 and later. Older versions have no API for the negotiated group.
     group_readable = hasattr(ssl.SSLSocket, "group")
@@ -174,7 +215,7 @@ def test_cloud_tls_key_exchange(test_config, client_factory, call, client_mode, 
     cloud = CLOUD_HOST.fullmatch(test_config.host.lower())
     location = f"{cloud['provider']}/{cloud['region']}" if cloud else "unknown"
     handshakes = [
-        (connection.version(), connection.group() if group_readable else "unknown") for connection in connections if connection.version()
+        (connection.version(), connection.group() if group_readable else "unknown") for _, connection in connections if connection.version()
     ]
 
     def log(version: str, group: str) -> None:
@@ -197,13 +238,14 @@ def test_cloud_tls_key_exchange(test_config, client_factory, call, client_mode, 
         return
 
     # The group is not readable: a client that offers only the hybrid group must connect.
+    # The OpenSSL configuration of that process replaces the system configuration.
     openssl_conf = tmp_path / "openssl-pq.cnf"
     openssl_conf.write_text(HYBRID_ONLY_OPENSSL_CONF)
-    request = {"mode": client_mode, "config": make_client_config(test_config, interface="https")}
+    probe_request = {"mode": client_mode, "config": make_client_config(test_config, interface="https")}
     # stderr is not kept: it can contain the host name.
     probe = subprocess.run(
         [sys.executable, "-c", "from tests.integration_tests.test_tls import hybrid_only_probe; hybrid_only_probe()"],
-        input=json.dumps(request),
+        input=json.dumps(probe_request),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -214,9 +256,10 @@ def test_cloud_tls_key_exchange(test_config, client_factory, call, client_mode, 
     )
     returncode = probe.returncode
     assert returncode == 0, "The hybrid-only client process failed"
-    result = json.loads(probe.stdout)
-    assert not result["error"], f"A client that offers only {HYBRID_GROUP} did not connect: {' <- '.join(result['error'])}"
-    for version in result["versions"]:
+    probe_result = json.loads(probe.stdout)
+    assert not probe_result["error"], f"A client that offers only {HYBRID_GROUP} did not connect: {' <- '.join(probe_result['error'])}"
+    assert probe_result["offered"] == [[HYBRID_GROUP_ID]], "The hybrid-only client offered other groups"
+    for version in probe_result["versions"]:
         log(version, HYBRID_GROUP)
-    assert result["versions"]
-    assert set(result["versions"]) == {"TLSv1.3"}
+    assert probe_result["versions"]
+    assert set(probe_result["versions"]) == {"TLSv1.3"}

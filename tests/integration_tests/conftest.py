@@ -158,22 +158,6 @@ def skip_unsupported_tests(request: pytest.FixtureRequest, test_config: TestConf
             pytest.skip(marker.args[0])
 
 
-def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
-    """Print the PQ-TLS lines that the TLS tests record. The xdist workers do not show test logs."""
-    lines = [
-        value
-        for reports in terminalreporter.stats.values()
-        for report in reports
-        if getattr(report, "when", None) == "call"
-        for name, value in getattr(report, "user_properties", ())
-        if name == "pq_tls"
-    ]
-    if lines:
-        terminalreporter.section("PQ-TLS")
-        for line in lines:
-            terminalreporter.write_line(line)
-
-
 @fixture(scope="session", name="test_db")
 def test_db_fixture(test_config: TestConfig) -> Iterator[str]:
     yield test_config.test_database or "default"
