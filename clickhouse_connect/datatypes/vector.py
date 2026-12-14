@@ -24,9 +24,10 @@ class QBit(ClickHouseType):
     """
     QBit type - represents bit-transposed vectors for efficient vector search operations.
 
-    Syntax: QBit(element_type, dimension)
+    Syntax: QBit(element_type, dimension[, stride])
     - element_type: BFloat16, Float32, or Float64
     - dimension: Number of elements per vector
+    - stride: Elements per bit-plane group, defaults to dimension
 
     Over the Native protocol, ClickHouse transmits QBit columns as bit-transposed Tuples.
 
@@ -38,6 +39,8 @@ class QBit(ClickHouseType):
     __slots__ = (
         "element_type",
         "dimension",
+        "stride",
+        "_num_groups",
         "_bits_per_element",
         "_bytes_per_fixedstring",
         "_tuple_type",
@@ -46,8 +49,9 @@ class QBit(ClickHouseType):
     python_type = list
     _BIT_SHIFTS = [1 << i for i in range(8)]
     _ELEMENT_BITS = {"BFloat16": 16, "Float32": 32, "Float64": 64}
+    _MAX_STRIDE_GROUPS = 1024
     _numpy_warned = False
-    _type_args = _TypeArgs(2, 2, nested=(0,), integer_bounds=((1, 1, None),))
+    _type_args = _TypeArgs(2, 3, nested=(0,), integer_bounds=((1, 1, None), (2, 1, None)))
 
     def __init__(self, type_def: TypeDef):
         super().__init__(type_def)
@@ -63,17 +67,30 @@ class QBit(ClickHouseType):
         if self.dimension <= 0:
             raise ValueError(f"QBit dimension must be greater than 0. Got: {self.dimension}.")
 
+        self.stride = type_def.values[2] if len(type_def.values) > 2 else self.dimension
+        if self.stride <= 0 or self.stride > self.dimension:
+            raise ValueError(f"QBit stride must be greater than 0 and no greater than dimension. Got: {self.stride}.")
+        if self.dimension % self.stride:
+            raise ValueError(f"QBit dimension {self.dimension} must be divisible by stride {self.stride}.")
+        if self.stride < self.dimension and self.stride % 8:
+            raise ValueError(f"QBit stride must be a multiple of 8 when smaller than dimension. Got: {self.stride}.")
+        self._num_groups = self.dimension // self.stride
+        if self._num_groups > self._MAX_STRIDE_GROUPS:
+            raise ValueError(f"QBit must have at most {self._MAX_STRIDE_GROUPS} stride groups. Got: {self._num_groups}.")
+
         self._name_suffix = f"({self.element_type}, {self.dimension})"
+        if self.stride != self.dimension:
+            self._name_suffix = f"({self.element_type}, {self.dimension}, {self.stride})"
         self._bits_per_element = self._ELEMENT_BITS.get(self.element_type, 32)
-        self._bytes_per_fixedstring = ceil(self.dimension / 8)
+        self._bytes_per_fixedstring = ceil(self.stride / 8)
 
         # Create the underlying Tuple type for bit-transposed representation
         # E.g., for Float32 with dim=8: Tuple(FixedString(1), FixedString(1), ... x32)
         fixedstring_type = f"FixedString({self._bytes_per_fixedstring})"
-        tuple_types = ", ".join([fixedstring_type] * self._bits_per_element)
+        tuple_types = ", ".join([fixedstring_type] * (self._bits_per_element * self._num_groups))
         tuple_type_name = f"Tuple({tuple_types})"
         self._tuple_type = get_from_name(tuple_type_name)
-        self.byte_size = self._bits_per_element * self._bytes_per_fixedstring
+        self.byte_size = self._bits_per_element * self._num_groups * self._bytes_per_fixedstring
 
     def read_column_prefix(self, source: ByteSource, ctx: QueryContext):
         return self._tuple_type.read_column_prefix(source, ctx)
@@ -116,7 +133,7 @@ class QBit(ClickHouseType):
 
     def _write_vectors(self, column: Sequence, dest: bytearray, ctx: InsertContext):
         """Writes the vectors.  A None row is hidden by a NULL map and gets the all-zero vector."""
-        null_tuple = tuple(b"\x00" * self._bytes_per_fixedstring for _ in range(self._bits_per_element))
+        null_tuple = tuple(b"\x00" * self._bytes_per_fixedstring for _ in range(self._bits_per_element * self._num_groups))
         tuple_column = [null_tuple if row is None else self._transpose_row(row) for row in column]
 
         self._tuple_type.write_column_data(tuple_column, dest, ctx)
@@ -167,9 +184,10 @@ class QBit(ClickHouseType):
         bit_shifts = self._BIT_SHIFTS
         dim = self.dimension
 
-        # Iterate Planes (MSB -> LSB)
+        # Iterate groups, with each group's planes from MSB to LSB.
         for bit_idx, bit_plane_bytes in enumerate(bit_planes):
-            bit_pos = self._bits_per_element - 1 - bit_idx
+            group_idx, plane_idx = divmod(bit_idx, self._bits_per_element)
+            bit_pos = self._bits_per_element - 1 - plane_idx
             mask = 1 << bit_pos
 
             # Server stores plane bytes reversed (elements 0-7 in the last byte), so iterate in reverse
@@ -178,7 +196,7 @@ class QBit(ClickHouseType):
                 if byte_val == 0:
                     continue
 
-                base_elem_idx = byte_idx << 3
+                base_elem_idx = group_idx * self.stride + (byte_idx << 3)
 
                 # Extract set bits from this byte
                 for bit_in_byte in range(8):
@@ -194,16 +212,16 @@ class QBit(ClickHouseType):
         # 1. Convert tuple of bytes to a single uint8 array
         total_bytes = b"".join(bit_planes)
         planes_uint8 = options.np.frombuffer(total_bytes, dtype=options.np.uint8)
-        planes_uint8 = planes_uint8.reshape(self._bits_per_element, -1)
+        planes_uint8 = planes_uint8.reshape(self._num_groups, self._bits_per_element, self._bytes_per_fixedstring)
         # Server stores plane bytes in reverse order: elements 0-7 in the last byte
-        planes_uint8 = planes_uint8[:, ::-1]
+        planes_uint8 = planes_uint8[:, :, ::-1]
 
         # 2. Unpack bits to get the boolean/integer matrix
-        bits_matrix = options.np.unpackbits(planes_uint8, axis=1, bitorder="little")
+        bits_matrix = options.np.unpackbits(planes_uint8, axis=2, bitorder="little")
 
         # 3. Trim padding if necessary
-        if bits_matrix.shape[1] != self.dimension:
-            bits_matrix = bits_matrix[:, : self.dimension]
+        if bits_matrix.shape[2] != self.stride:
+            bits_matrix = bits_matrix[:, :, : self.stride]
 
         # 4. Reconstruct the integer words
         if self.element_type == "Float64":
@@ -215,7 +233,7 @@ class QBit(ClickHouseType):
             final_dtype = options.np.float32
 
         # Accumulate bits into integers
-        words = options.np.zeros(self.dimension, dtype=int_dtype)
+        words = options.np.zeros((self._num_groups, self.stride), dtype=int_dtype)
 
         for i in range(self._bits_per_element):
             # MSB is at index 0
@@ -223,7 +241,9 @@ class QBit(ClickHouseType):
 
             # If the bit row is 1, add 2^shift to the word
             # Cast bits to the target int type before shifting to avoid overflow
-            words |= bits_matrix[i].astype(int_dtype) << shift
+            words |= bits_matrix[:, i, :].astype(int_dtype) << shift
+
+        words = words.reshape(self.dimension)
 
         # 5. Interpret as Floats
         if self.element_type == "BFloat16":
@@ -254,18 +274,20 @@ class QBit(ClickHouseType):
         bit_shifts = self._BIT_SHIFTS
         bytes_per_fs = self._bytes_per_fixedstring
 
-        for bit_idx in range(self._bits_per_element):
-            bit_pos = self._bits_per_element - 1 - bit_idx
-            mask = 1 << bit_pos
-            plane = bytearray(bytes_per_fs)
+        for group_idx in range(self._num_groups):
+            group_words = words[group_idx * self.stride : (group_idx + 1) * self.stride]
+            for bit_idx in range(self._bits_per_element):
+                bit_pos = self._bits_per_element - 1 - bit_idx
+                mask = 1 << bit_pos
+                plane = bytearray(bytes_per_fs)
 
-            for elem_idx, word in enumerate(words):
-                if word & mask:
-                    plane[elem_idx >> 3] |= bit_shifts[elem_idx & 7]
+                for elem_idx, word in enumerate(group_words):
+                    if word & mask:
+                        plane[elem_idx >> 3] |= bit_shifts[elem_idx & 7]
 
-            # Server stores plane bytes reversed: elements 0-7 in the last byte
-            plane.reverse()
-            bit_planes.append(bytes(plane))
+                # Each group's plane bytes are reversed, not the group order.
+                plane.reverse()
+                bit_planes.append(bytes(plane))
 
         return tuple(bit_planes)
 
@@ -289,13 +311,13 @@ class QBit(ClickHouseType):
             v_int = v_float.view(options.np.uint64)
 
         bits = self._bits_per_element
-        masks = (1 << options.np.arange(bits - 1, -1, -1, dtype=v_int.dtype)).reshape(-1, 1)
+        masks = (1 << options.np.arange(bits - 1, -1, -1, dtype=v_int.dtype)).reshape(1, -1, 1)
 
-        # Extract bits: (Bits, Dim)
-        # v_int broadcasted to (1, Dim)
-        bits_extracted = (v_int & masks) != 0
+        # Extract bits: (Groups, Bits, Stride).
+        bits_extracted = (v_int.reshape(self._num_groups, 1, self.stride) & masks) != 0
 
-        packed = options.np.packbits(bits_extracted.view(options.np.uint8), axis=1, bitorder="little")
+        packed = options.np.packbits(bits_extracted.view(options.np.uint8), axis=2, bitorder="little")
+        packed = packed.reshape(self._num_groups * bits, self._bytes_per_fixedstring)
 
         # Server stores plane bytes in reverse order: elements 0-7 in the last byte
         return tuple(row[::-1].tobytes() for row in packed)
