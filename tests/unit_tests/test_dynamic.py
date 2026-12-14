@@ -350,7 +350,7 @@ def test_dynamic_shared_compound_fallback(encoded, expected):
     assert dynamic.decode_shared_variant_value(encoded, QueryContext()) == expected
 
 
-@pytest.mark.parametrize("prefix", [" ", "#", "&", "'", "+", "0", "-", ","])
+@pytest.mark.parametrize("prefix", [" ", "#", "&", "'", "+", "0", "-", ",", "6", "7"])
 def test_dynamic_shared_plain_string(prefix):
     value = prefix + "user_1"
     assert dynamic.decode_shared_variant_value(value.encode(), QueryContext()) == value

@@ -170,6 +170,7 @@ def test_shared_json_string_format():
         (b"\x1e\x01\x03\x0d\x00\x4f", [13, 0, 79]),
         (b"\x1f\x01\x0e" + bytes(8), (0.0,)),
         (b"\x1f\x01\x2d\x00", (False,)),
+        (b"\x36\x0d\x01\x01" + bytes(4), [0.0]),
     ],
 )
 def test_shared_compound_zero_values(encoded, expected, use_numpy):
@@ -197,8 +198,15 @@ REJECT_CASES = [
     pytest.param(b"\x00", id="bare-nothing"),
     # trailing garbage after a complete value
     pytest.param(b"\x01\x05\xff", id="trailing-bytes"),
-    # unknown type index (0x36 QBit)
-    pytest.param(b"\x36\x0d\x08", id="unsupported-index"),
+    pytest.param(b"\xfe", id="unsupported-index"),
+    pytest.param(b"\x36\x01\x01\x01\x0d", id="qbit-invalid-element"),
+    pytest.param(b"\x36\x0d\x00\x00", id="qbit-zero-dimension"),
+    pytest.param(b"\x36\x0d\x02\x01" + bytes(4), id="qbit-dimension-mismatch"),
+    pytest.param(b"\x37\x07\x10\x00\x10" + bytes(16), id="qbit-zero-stride"),
+    pytest.param(b"\x37\x07\x0c\x08\x0c" + bytes(12), id="qbit-uneven-groups"),
+    pytest.param(b"\x37\x07\x08\x04\x08" + bytes(8), id="qbit-unaligned-stride"),
+    pytest.param(b"\x1e\x37\x07" + _leb128(8 * 1025) + b"\x08\x00", id="qbit-too-many-groups"),
+    pytest.param(b"\x36\x0e" + _leb128(2**40) * 2, id="qbit-count-exceeds-input"),
     pytest.param(b"\x16\x20", id="fixed-string-value-exceeds-input"),
     pytest.param(b"\x1e\x16" + _leb128(0x1000000) + b"\x00", id="fixed-string-width-exceeds-limit"),
     pytest.param(b"\x30\x00\x00\x00\x00\x00\x00" + _leb128(2**40), id="json-value-path-count"),
@@ -225,6 +233,8 @@ def test_decode_binary_value_rejects(encoded: bytes):
         pytest.param(b"\x1e\x09\x02" + _i32(1), id="truncated-value"),
         # Array type encoding with no element type
         pytest.param(b"\x1e", id="truncated-type"),
+        pytest.param(b"\x36\x0d\x08", id="qbit-missing-count"),
+        pytest.param(b"\x36\x0e\x01\x01" + bytes(7), id="qbit-truncated-value"),
     ],
 )
 def test_decode_binary_value_truncated(encoded: bytes):
@@ -236,7 +246,7 @@ def test_decode_binary_value_truncated(encoded: bytes):
     "encoded",
     [
         pytest.param(b"\x1e\x1f\x00" + _leb128(MAX_ZERO_WIDTH_ELEMENTS + 1), id="zero-width-bomb"),
-        pytest.param(b"\x36\x0d\x08", id="unsupported-index"),
+        pytest.param(b"\x36\x0d\x08", id="qbit-missing-count"),
         pytest.param(b"\x1e\x09\x02" + _i32(1), id="truncated-value"),
     ],
 )
@@ -265,6 +275,12 @@ def test_decimal_single_values(index, precision, size, scale, decoder):
         (b"\x2c\x04Ring\x01" + struct.pack("<dd", 1.5, -2.5), [(1.5, -2.5)]),
         (b"\x2c\x0aMultiPoint\x01" + struct.pack("<dd", 1.5, -2.5), [(1.5, -2.5)]),
         (b"\x1f\x01\x16\x01x", (b"x",)),
+        (b"\x36\x0d\x04\x04" + struct.pack("<4f", 1, 2, 3, 4), [1.0, 2.0, 3.0, 4.0]),
+        (b"\x36\x0e\x02\x02" + struct.pack("<2d", 0.5, -1.25), [0.5, -1.25]),
+        (b"\x37\x07\x10\x08\x10" + struct.pack("<16b", *range(-8, 8)), list(range(-8, 8))),
+        (b"\x1e\x36\x31\x01\x02\x01\xc0\x3f\x01\x00\xc0", [[1.5], [-2.0]]),
+        (b"\x1e\x1f\x02\x36\x07\x01\x01\x01\x01\xff\x0d", [([-1], 13)]),
+        (b"\x23\x36\x0d" + _leb128(128) + b"\x01", None),
     ],
 )
 def test_shared_scalar_prefixes(encoded, expected):
