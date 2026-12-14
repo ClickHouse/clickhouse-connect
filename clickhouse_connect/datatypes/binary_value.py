@@ -91,6 +91,7 @@ LOW_CARDINALITY = 0x26
 MAP = 0x27
 DYNAMIC = 0x2B
 CUSTOM = 0x2C
+SIMPLE_AGGREGATE_FUNCTION = 0x2E
 JSON = 0x30
 TIME64 = 0x34
 
@@ -242,6 +243,17 @@ def _read_encoded_type(source: ByteSource, limits: _Limits) -> _Node:
 
     if idx == LOW_CARDINALITY:
         # LowCardinality delegates to the dictionary type's serializeBinary
+        return _read_encoded_type(source, limits)
+
+    if idx == SIMPLE_AGGREGATE_FUNCTION:
+        _read_bounded_string(source, limits)  # function name
+        for _ in range(_read_element_count(source, False, limits, "Aggregate parameter")):
+            # UInt64 and ZigZag Int64 Field parameters both use a varint payload.
+            if source.read_byte() not in (0x01, 0x02):
+                raise UnsupportedBinaryTypeError("Unsupported SimpleAggregateFunction parameter")
+            source.read_leb128()
+        if _read_element_count(source, False, limits, "Aggregate argument") != 1:
+            raise UnsupportedBinaryTypeError("SimpleAggregateFunction requires one storage type for decoding")
         return _read_encoded_type(source, limits)
 
     if idx == MAP:

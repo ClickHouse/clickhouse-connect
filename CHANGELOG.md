@@ -12,6 +12,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- The Python codec now decodes single-storage-type `SimpleAggregateFunction` values in Dynamic shared storage, including integer-parameterized functions and nested values. Previously it returned the type encoding and payload as text or bytes. Unsupported metadata keeps the existing fallback.
 - Alembic autogenerate raises `UnsupportedTableChangeError` when a column's `CODEC`, `TTL`, `ALIAS`, or `MATERIALIZED` option differs from the server. This includes options the model omits, and models without a declared engine. Before, autogenerate reported no change. Declare the server value or pass `clickhousedb_compare_table_options=False` to skip the check. If the server cannot normalize an option, for example under `readonly = 1` or without the `CREATE TEMPORARY TABLE` grant, the error marks it as unverified and names the server error.
 - `make_include_name` and `make_include_object` accept `exclude_mv_pattern=None` to disable suffix filtering. The worked example uses it so regular tables whose names end in `_mv` are compared.
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.
