@@ -1360,6 +1360,8 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
         return "NULL"
     if isinstance(value, str):
         return format_str(value)
+    if isinstance(value, memoryview):
+        value = value.tobytes()
     if isinstance(value, (bytes, bytearray)):
         return f"'{escape_bytes(value)}'"
     if isinstance(value, DT64Param):
@@ -1418,6 +1420,8 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
             # At the top levels, strings must not be surrounded by quotes
             return escape_str(value)
         return format_str(value)
+    if isinstance(value, memoryview):
+        value = value.tobytes()
     if isinstance(value, (bytes, bytearray)):
         if top_level:
             return escape_bytes(value)
