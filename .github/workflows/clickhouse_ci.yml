@@ -72,9 +72,8 @@ jobs:
       - name: Install test dependencies
         run: |
           pip install -r tests/test_requirements.txt maturin
-          pip install -e . --no-deps
-      - name: Build Cython extensions
-        run: python setup.py build_ext --inplace
+      - name: Install clickhouse-connect and build the Cython extensions
+        run: pip install --no-build-isolation --no-deps -e .
       - name: Build and install the clickhouse-connect-core wheel
         run: |
           maturin build --release --locked -m rust/ch-core-py/Cargo.toml -o core-wheelhouse
