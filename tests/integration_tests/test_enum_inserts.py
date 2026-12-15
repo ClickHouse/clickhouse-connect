@@ -15,6 +15,17 @@ class EnumCode(IntEnum):
 
 
 @pytest.mark.local_only
+def test_insert_enum_literal_type_hint(param_client, call, table_context):
+    table = "test_enum_literal_hint"
+    with table_context(table, ["status Enum8('a'=5, 'b'=-6)"], order_by="tuple()"):
+        call(
+            param_client.insert, table, [["a"], ["b"]], column_names=["status"], column_type_names=["Enum8(x'61'=0b101, B'01100010'=-0x6)"]
+        )
+        result = call(param_client.query, f"SELECT status, toInt8(status) FROM {table} ORDER BY status DESC")
+        assert result.result_rows == [("a", 5), ("b", -6)]
+
+
+@pytest.mark.local_only
 @pytest.mark.parametrize("enum_name", ["Enum8", "Enum16"])
 @pytest.mark.parametrize(
     "wrapper, wrap_value",
