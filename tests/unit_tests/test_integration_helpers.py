@@ -334,5 +334,58 @@ def test_record_tls_hello_retry_request(monkeypatch):
     assert list(handshakes.values()) == [("TLSv1.3", "secp256r1")]
 
 
+@pytest.mark.parametrize(
+    "server_group, maximum_version, expected, server_hellos",
+    [
+        # A group with a key share in the default offer: one ServerHello
+        ("X25519", ssl.TLSVersion.TLSv1_3, ("TLSv1.3", "X25519"), 1),
+        # A group of the default offer with no key share: a HelloRetryRequest, then the ServerHello
+        ("prime256v1", ssl.TLSVersion.TLSv1_3, ("TLSv1.3", "secp256r1"), 2),
+        # A TLS 1.2 ServerHello has no key_share: the group is in a later message
+        ("secp384r1", ssl.TLSVersion.TLSv1_2, ("TLSv1.2", "unknown"), 1),
+    ],
+    ids=["key_share", "hello_retry_request", "tls1.2"],
+)
+def test_record_tls_completed_handshake(monkeypatch, server_group, maximum_version, expected, server_hellos):
+    """The recorder of the Cloud test reads the TLS version and the group of a complete handshake between a client
+    with the default settings and a local server that allows only server_group.
+
+    The server can select no other group, its version() is the version that it negotiated, and its own message
+    callback counts the ServerHello messages that it sent (a HelloRetryRequest has the same message type).
+    """
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    server_context.maximum_version = maximum_version
+    try:
+        server_context.set_ecdh_curve(server_group)
+    except (ValueError, ssl.SSLError):
+        # Python 3.10, and a Python with OpenSSL 1.1.1, set the group through an EC key, and X25519 has none
+        pytest.skip(f"set_ecdh_curve() of this Python cannot select {server_group}")
+    sent = []
+
+    def count_server_hellos(_connection, direction, _version, content_type, message_type, _data):
+        if direction == "write" and content_type == 22 and message_type == 2:
+            sent.append(message_type)
+
+    server_context._msg_callback = count_server_hellos
+    client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
+    # Before record_tls, so that the server keeps its own message callback
+    server = server_context.wrap_bio(server_in, server_out, server_side=True)
+    handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
+    client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
+    # A fixed number of rounds: a handshake that does not end in them fails below, it does not wait
+    for _ in range(5):
+        with contextlib.suppress(ssl.SSLWantReadError):
+            client.do_handshake()
+        server_in.write(client_out.read())
+        with contextlib.suppress(ssl.SSLWantReadError):
+            server.do_handshake()
+        client_in.write(server_out.read())
+    assert (client.version(), server.version()) == (expected[0], expected[0])
+    assert len(sent) == server_hellos
+    assert list(handshakes.values()) == [expected]
+    assert list(offers) == list(handshakes)
+
+
 def test_option_failure_ca_cert_without_file():
     assert option_failure("ca_cert", [], [], 0, None, "service.example.test") == "The ca_cert case has no CA file."
