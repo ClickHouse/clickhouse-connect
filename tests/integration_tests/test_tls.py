@@ -9,6 +9,7 @@ import platform
 import re
 import socket
 import ssl
+import tempfile
 import threading
 import time
 
@@ -41,6 +42,8 @@ TLS_ALERT = 21
 TLS_HANDSHAKE = 22
 TLS_CLIENT_HELLO = 1
 TLS_SERVER_HELLO = 2
+TLS_CERTIFICATE = 11
+TLS_COMPRESSED_CERTIFICATE = 25
 TLS_FINISHED = 20
 # The alert that a client sends when no CA certificate that it trusts is the root of the certificate chain of the server
 TLS_ALERT_UNKNOWN_CA = 48
@@ -242,10 +245,11 @@ def on_tls_messages(monkeypatch: pytest.MonkeyPatch, on_message) -> None:
 def record_trust(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> dict:
     """Record what each TLS connection with one of server_hostnames decided about the certificate of the server.
 
-    Maps a connection to a dict: "server_hello" is True when the client read a ServerHello, "alerts" are the
-    descriptions of the alerts that the client sent, and "finished" is True when the client sent its Finished
-    message. A client sends its Finished only after it accepted the certificate chain of the server, and it sends the
-    alert unknown_ca when no CA certificate that it trusts is the root of the chain.
+    Maps a connection to a dict: "certificate" is True when the client read the Certificate message of the server
+    (also a compressed one), "alerts" are the descriptions of the alerts that the client sent, and "finished" is True
+    when the client sent its Finished message. The client decides on the certificate chain when it reads it. It sends
+    its Finished only after it accepted the chain, and the alert unknown_ca when no CA certificate that it trusts is
+    the root of the chain.
     """
     events = {}
     names = {name.rstrip(".").lower() for name in server_hostnames}
@@ -253,9 +257,9 @@ def record_trust(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> dic
     def on_message(connection, direction, _version, content_type, message_type, _data):
         if server_name(connection) not in names:
             return
-        event = events.setdefault(connection, {"server_hello": False, "alerts": [], "finished": False})
-        if direction == "read" and content_type == TLS_HANDSHAKE and message_type == TLS_SERVER_HELLO:
-            event["server_hello"] = True
+        event = events.setdefault(connection, {"certificate": False, "alerts": [], "finished": False})
+        if direction == "read" and content_type == TLS_HANDSHAKE and message_type in (TLS_CERTIFICATE, TLS_COMPRESSED_CERTIFICATE):
+            event["certificate"] = True
         elif direction == "write" and content_type == TLS_ALERT:
             event["alerts"].append(int(message_type))
         elif direction == "write" and content_type == TLS_HANDSHAKE and message_type == TLS_FINISHED:
@@ -275,15 +279,15 @@ def wait_for_trust_decisions(events: dict, pause, seconds: float = SERVER_HELLO_
 def ca_refusal_failure(events: dict) -> str | None:
     """Why the client did not refuse the certificate of Cloud with a CA file that has only a new root, or None.
 
-    events are the records of record_trust. No connection may send its Finished, and each connection that read a
-    ServerHello must send the alert unknown_ca. A connection with no ServerHello made no decision, but at least one
-    connection must read a ServerHello.
+    events are the records of record_trust. No connection may send its Finished, and each connection that read the
+    certificate of Cloud must send the alert unknown_ca. A connection that ended before the certificate, for example
+    after a network error, made no decision, but at least one connection must read the certificate.
     """
     if any(event["finished"] for event in events.values()):
         return "A TLS connection accepted the certificate of Cloud with a ca_cert file that has only a new root: the client trusts more than its ca_cert file."
-    decided = [event for event in events.values() if event["server_hello"]]
+    decided = [event for event in events.values() if event["certificate"]]
     if not decided:
-        return "No TLS connection to Cloud read a ServerHello."
+        return "No TLS connection to Cloud read the certificate of Cloud."
     for event in decided:
         if TLS_ALERT_UNKNOWN_CA not in event["alerts"]:
             alerts = ", ".join(map(str, event["alerts"])) or "none"
@@ -409,13 +413,13 @@ def ca_file_with_test_root(directory, with_certifi: bool = True) -> str:
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
-    path = os.path.join(directory, "ca.pem")
     bundle = b""
     if with_certifi:
         with open(certifi.where(), "rb") as certifi_file:
             bundle = certifi_file.read() + b"\n"
-    # A new file: open() fails when the path exists
-    with open(path, "xb") as ca_file:
+    # A new file with a name of its own: no other process can have written it
+    descriptor, path = tempfile.mkstemp(prefix="ca-", suffix=".pem", dir=directory)
+    with os.fdopen(descriptor, "wb") as ca_file:
         ca_file.write(bundle + root.public_bytes(serialization.Encoding.PEM))
     return path
 
@@ -709,7 +713,7 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
 
 def test_cloud_tls_ca_cert_refused(request, client_mode, client_factory, call, monkeypatch, tmp_path):
     """With a ca_cert file that has only a new root, the client refuses the certificate of Cloud: each TLS connection
-    to Cloud that reads a ServerHello sends the alert unknown_ca and no Finished, and the query fails.
+    to Cloud that reads the certificate sends the alert unknown_ca and no Finished, and the query fails.
 
     The case ca_cert of test_cloud_tls_key_exchange checks the CA certificates that each connection loaded. A client
     that also trusts other CA certificates, for example its defaults or a CA directory, which OpenSSL loads only when

@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import socket
 import ssl
@@ -295,12 +296,10 @@ def test_option_failure(tls_options, ca_files, tunnels, shared_pool_size, expect
 
 def test_ca_file_with_test_root(tmp_path):
     """The file has the CA certificates of certifi and one more, or only the one more."""
-    for name in ("with_certifi", "root_only"):
-        (tmp_path / name).mkdir()
-    loaded = set(tls_context(ca_file_with_test_root(tmp_path / "with_certifi")).get_ca_certs(binary_form=True))
+    loaded = set(tls_context(ca_file_with_test_root(tmp_path)).get_ca_certs(binary_form=True))
     from_certifi = set(tls_context(certifi.where()).get_ca_certs(binary_form=True))
     assert from_certifi < loaded and len(loaded - from_certifi) == 1
-    root_only = set(tls_context(ca_file_with_test_root(tmp_path / "root_only", with_certifi=False)).get_ca_certs(binary_form=True))
+    root_only = set(tls_context(ca_file_with_test_root(tmp_path, with_certifi=False)).get_ca_certs(binary_form=True))
     assert len(root_only) == 1 and not root_only & from_certifi
     # Each call makes a new root
     assert root_only != loaded - from_certifi
@@ -480,9 +479,13 @@ def local_handshake(transport: str, server_context, client_context, server_hostn
 
     thread = threading.Thread(target=accept, daemon=True)
     thread.start()
-    client.do_handshake()
-    thread.join(10)
-    assert not thread.is_alive() and not errors
+    try:
+        client.do_handshake()
+    finally:
+        # Also after a failed client handshake: the server must end before the stack closes its socket
+        thread.join(10)
+        assert not thread.is_alive()
+    assert not errors
     return client, server, recorded
 
 
@@ -646,8 +649,8 @@ def test_wait_for_server_hellos():
 def test_record_trust(monkeypatch, tmp_path, transport, trusted):
     """The recorder of the refusal test sees whether the client accepted the certificate of a local server: a Finished
     and no alert when the client trusts the CA of the server, the alert unknown_ca and no Finished when it trusts only
-    a new root. The memory transport goes through wrap_bio (the async client), the socket transport through
-    wrap_socket (the sync client)."""
+    a new root. Both read the certificate. The memory transport goes through wrap_bio (the async client), the socket
+    transport through wrap_socket (the sync client)."""
     server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
     ca_file = TEST_CA if trusted == "server_ca" else ca_file_with_test_root(tmp_path, with_certifi=False)
@@ -665,15 +668,75 @@ def test_record_trust(monkeypatch, tmp_path, transport, trusted):
                 local_handshake(transport, server_context, client_context, "server1.clickhouse.test", stack, record)
     (events,) = recorded
     if trusted == "server_ca":
-        assert list(events.values()) == [{"server_hello": True, "alerts": [], "finished": True}]
+        assert list(events.values()) == [{"certificate": True, "alerts": [], "finished": True}]
         assert "accepted the certificate" in ca_refusal_failure(events)
     else:
-        assert list(events.values()) == [{"server_hello": True, "alerts": [TLS_ALERT_UNKNOWN_CA], "finished": False}]
+        assert list(events.values()) == [{"certificate": True, "alerts": [TLS_ALERT_UNKNOWN_CA], "finished": False}]
         assert ca_refusal_failure(events) is None
 
 
-def trust(server_hello: bool, alerts: tuple = (), finished: bool = False) -> dict:
-    return {"server_hello": server_hello, "alerts": list(alerts), "finished": finished}
+def test_record_trust_ends_before_the_certificate(monkeypatch, tmp_path):
+    """A connection that ends after the ServerHello, before the Certificate of the server, made no decision on the
+    certificate: the refusal test does not count it as a refusal, nor as a connection that did not refuse."""
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    client_context = ssl.create_default_context(cafile=ca_file_with_test_root(tmp_path, with_certifi=False))
+    bios = [ssl.MemoryBIO() for _ in range(4)]
+    server = server_context.wrap_bio(bios[2], bios[3], server_side=True)
+    events = record_trust(monkeypatch, "server1.clickhouse.test")
+    client = client_context.wrap_bio(bios[0], bios[1], server_hostname="server1.clickhouse.test")
+    with pytest.raises(ssl.SSLWantReadError):
+        client.do_handshake()
+    bios[2].write(bios[1].read())
+    with pytest.raises(ssl.SSLWantReadError):
+        server.do_handshake()
+    flight = bios[3].read()
+    # The first TLS record of the server has its ServerHello. The connection ends after it.
+    first_record = flight[: 5 + int.from_bytes(flight[3:5], "big")]
+    assert first_record[0] == 22 and first_record[5] == 2
+    bios[0].write(first_record)
+    bios[0].write_eof()
+    with pytest.raises(ssl.SSLError):
+        client.do_handshake()
+    (event,) = events.values()
+    assert event["certificate"] is False and event["finished"] is False
+    assert ca_refusal_failure(events) == "No TLS connection to Cloud read the certificate of Cloud."
+
+
+@pytest.mark.parametrize("transport", ["memory", "socket"])
+@pytest.mark.parametrize(
+    "server_hostname, recorded",
+    [
+        ("server1.clickhouse.test", True),
+        # The second name of record_trust
+        ("127.0.0.1", True),
+        # The same name with a trailing dot and in capitals
+        ("SERVER1.clickhouse.test.", True),
+        ("server2.clickhouse.test", False),
+    ],
+    ids=["name", "address", "name_with_dot", "other_name"],
+)
+def test_record_trust_server_names(monkeypatch, transport, server_hostname, recorded):
+    """The recorder of the refusal test records the TLS connections to each of its names, and no connection to
+    another name. Its names and the server names of the connections compare with no trailing dot and in lower case."""
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    client_context = ssl.create_default_context(cafile=TEST_CA)
+    # The certificate is for server1.clickhouse.test: the client checks its CA, not its name
+    client_context.check_hostname = False
+    found = []
+
+    def record():
+        found.append(record_trust(monkeypatch, "Server1.clickhouse.test.", "127.0.0.1"))
+
+    with contextlib.ExitStack() as stack:
+        local_handshake(transport, server_context, client_context, server_hostname, stack, record)
+    (events,) = found
+    assert list(events.values()) == ([{"certificate": True, "alerts": [], "finished": True}] if recorded else [])
+
+
+def trust(certificate: bool, alerts: tuple = (), finished: bool = False) -> dict:
+    return {"certificate": certificate, "alerts": list(alerts), "finished": finished}
 
 
 @pytest.mark.parametrize(
@@ -681,13 +744,15 @@ def trust(server_hello: bool, alerts: tuple = (), finished: bool = False) -> dic
     [
         ([trust(True, (TLS_ALERT_UNKNOWN_CA,))], None),
         ([trust(True, (TLS_ALERT_UNKNOWN_CA,)), trust(True, (TLS_ALERT_UNKNOWN_CA,))], None),
-        # A connection that the client ended before its ServerHello made no decision
+        # A connection that ended before the certificate made no decision, also with an alert of its own
         ([trust(False), trust(True, (TLS_ALERT_UNKNOWN_CA,))], None),
-        ([], "No TLS connection to Cloud read a ServerHello"),
-        ([trust(False)], "No TLS connection to Cloud read a ServerHello"),
+        ([trust(False, (50,)), trust(True, (TLS_ALERT_UNKNOWN_CA,))], None),
+        ([], "No TLS connection to Cloud read the certificate"),
+        ([trust(False)], "No TLS connection to Cloud read the certificate"),
+        ([trust(False, (50,))], "No TLS connection to Cloud read the certificate"),
         ([trust(True, finished=True)], "accepted the certificate"),
         ([trust(True, (TLS_ALERT_UNKNOWN_CA,)), trust(True, finished=True)], "accepted the certificate"),
-        # A Finished with no ServerHello is still a Finished
+        # A Finished with no certificate record is still a Finished
         ([trust(False, finished=True), trust(True, (TLS_ALERT_UNKNOWN_CA,))], "accepted the certificate"),
         ([trust(True)], "Its alerts: none"),
         # bad_certificate and handshake_failure are other refusals: not of the CA
@@ -701,6 +766,31 @@ def test_ca_refusal_failure(events, expected):
         assert failure is None
     else:
         assert failure is not None and expected in failure
+
+
+@pytest.mark.parametrize("client_mode", ["sync", "async"])
+def test_pause_for(client_mode):
+    """The pause of the Cloud tests waits for its time, and for the async client it runs the event loop, so that
+    a task of the client goes on during the pause."""
+    loop = asyncio.new_event_loop()
+    try:
+        done = []
+        loop.call_soon(done.append, True)
+        calls = []
+
+        def call(function, *args):
+            calls.append(function)
+            return loop.run_until_complete(function(*args))
+
+        start = time.monotonic()
+        cloud_tls.pause_for(client_mode, call)(0.1)
+        assert 0.1 <= time.monotonic() - start < 2
+        if client_mode == "async":
+            assert calls == [asyncio.sleep] and done == [True]
+        else:
+            assert calls == [] and done == []
+    finally:
+        loop.close()
 
 
 def test_wait_for_trust_decisions():
