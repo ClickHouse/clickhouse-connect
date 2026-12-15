@@ -1,8 +1,10 @@
+import ssl
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlencode, urlsplit
 
+import certifi
 import pytest
 
 from clickhouse_connect.driver.models import SettingDef
@@ -11,10 +13,14 @@ from tests.integration_tests.test_http_retries import _RetryHandler, _RetryProxy
 from tests.integration_tests.test_tls import (
     HYBRID_GROUP,
     HYBRID_KEX_DEFAULT_SINCE,
+    ca_cert_failure,
+    cert_dir,
     connection_failure,
     expected_hybrid_support,
     handshake_failure,
 )
+
+TEST_CA = f"{cert_dir}ca.crt"
 
 
 @pytest.mark.parametrize("value", ["0", "1"])
@@ -196,6 +202,34 @@ def test_handshake_failure(hybrid_support, group, offered, expected):
 )
 def test_connection_failure(handshakes, offers, expected):
     failure = connection_failure(handshakes, offers, "yes", "OpenSSL 3.5.5 Python 3.12", "OpenSSL 3.5.5 27 Jan 2026")
+    if expected is None:
+        assert failure is None
+    else:
+        assert failure is not None and expected in failure
+
+
+def tls_context(*ca_files: str) -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    for ca_file in ca_files:
+        context.load_verify_locations(cafile=ca_file)
+    return context
+
+
+@pytest.mark.parametrize(
+    "ca_files, expected",
+    [
+        ([(certifi.where(),)], None),
+        ([(certifi.where(),), (certifi.where(),)], None),
+        ([], None),
+        # No CA certificates, other ones, or more than those of the option
+        ([()], "did not use the CA certificates of the ca_cert option"),
+        ([(certifi.where(),), (TEST_CA,)], "did not use the CA certificates of the ca_cert option"),
+        ([(certifi.where(), TEST_CA)], "did not use the CA certificates of the ca_cert option"),
+    ],
+)
+def test_ca_cert_failure(ca_files, expected):
+    connections = [SimpleNamespace(context=tls_context(*files)) for files in ca_files]
+    failure = ca_cert_failure(connections, certifi.where())
     if expected is None:
         assert failure is None
     else:

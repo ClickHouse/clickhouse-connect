@@ -6,6 +6,7 @@ import re
 import ssl
 import time
 
+import certifi
 import pytest
 
 from clickhouse_connect.driver import httputil
@@ -49,6 +50,10 @@ OPENSSL_RELEASE = re.compile(r"OpenSSL (\d+)\.(\d+)\.(\d+)[a-z]{0,2}(?: +FIPS)? 
 # The Cloud test waits this time after its query, so that it also checks a connection that the client starts after
 # the query ends (in the background)
 LATE_CONNECTION_WAIT_SECONDS = 0.5
+# Client options that select a TLS code path of their own, each with a value that works with Cloud. With each of
+# them, the sync client makes a pool of its own in place of the shared pool. The async client loads the CA file
+# into its TLS context for ca_cert, and passes the server name with each request for server_host_name.
+CLOUD_TLS_OPTIONS = ("default", "ca_cert", "server_host_name", "dedicated_pool")
 
 
 def test_basic_tls(client_factory, call):
@@ -263,6 +268,19 @@ def connection_failure(handshakes: dict, offers: dict, hybrid_support: str | Non
     return None
 
 
+def ca_cert_failure(connections, ca_file: str) -> str | None:
+    """Why a TLS connection does not trust exactly the CA certificates of ca_file, or None when each one does.
+
+    connections are the connections of record_tls. A client that ignores its ca_cert option uses the default CA
+    certificates, and then fails.
+    """
+    expected = set(ssl.create_default_context(cafile=ca_file).get_ca_certs(binary_form=True))
+    for connection in connections:
+        if set(connection.context.get_ca_certs(binary_form=True)) != expected:
+            return "A TLS connection did not use the CA certificates of the ca_cert option. Check how the client loads them."
+    return None
+
+
 def error_chain(ex: BaseException | None) -> list[str]:
     """Exception names and OpenSSL reasons only. The messages can contain the host name."""
     chain: list[str] = []
@@ -274,25 +292,34 @@ def error_chain(ex: BaseException | None) -> list[str]:
     return chain
 
 
-def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monkeypatch, record_property):
-    """The default TLS settings complete a TLS 1.3 handshake with Cloud, with the hybrid X25519MLKEM768 group.
+@pytest.mark.parametrize("tls_options", CLOUD_TLS_OPTIONS)
+def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factory, call, monkeypatch, record_property):
+    """The default TLS settings, and each option of CLOUD_TLS_OPTIONS, complete a TLS 1.3 handshake with Cloud,
+    with the hybrid X25519MLKEM768 group.
 
     A Cloud service that selects a classical group fails the test. Each client offer must include the classical
     fallback X25519. The expected hybrid support of the runtime comes from HYBRID_KEX_DEFAULT_SINCE: a runtime
     marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
     fails. The test checks each TLS connection to Cloud until LATE_CONNECTION_WAIT_SECONDS after the query: the
-    offer of each ClientHello, and the TLS version and the group of each ServerHello. The Cloud job fails when the
-    test does not pass with a hybrid handshake.
+    offer of each ClientHello, and the TLS version and the group of each ServerHello. With ca_cert, each connection
+    must also trust the CA certificates of the option. The Cloud job fails when the test does not pass with a
+    hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
     if not test_config.cloud:
         pytest.skip("Requires ClickHouse Cloud")
+    options = {
+        "default": {},
+        "ca_cert": {"ca_cert": "certifi"},
+        "server_host_name": {"server_host_name": test_config.host},
+        "dedicated_pool": {"dedicated_pool": True},
+    }[tls_options]
     # The PQ-TLS summary prints the outcome of each attempt, also of one that fails before its handshake
     record_property("pq_tls_attempt", client_mode)
     recorded_handshakes, recorded_offers = record_tls(monkeypatch, test_config.host)
     if client_mode == "sync":
-        # A sync client uses the shared pool, which keeps the connections of the session client.
+        # A sync client with the defaults uses the shared pool, which keeps the connections of the session client.
         # Close them, so that the client opens a new TLS connection.
         httputil.default_pool_manager().clear()
     error = []
@@ -300,7 +327,7 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     log_threshold = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        client = client_factory(interface="https")
+        client = client_factory(interface="https", **options)
         result = call(client.command, "SELECT 1")
         if client_mode == "sync":
             time.sleep(LATE_CONNECTION_WAIT_SECONDS)
@@ -330,7 +357,7 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
             "pq_tls",
             f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support or 'unknown'} "
             # strict=1: the group check is always on. The other ClickHouse clients log the same fields.
-            f"stack={stack} cloud={location} strict=1 client={client_mode}",
+            f"stack={stack} cloud={location} strict=1 client={client_mode} options={tls_options}",
         )
     # Outside of the except block, so the failure does not keep the original exception
     if error:
@@ -342,5 +369,8 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
     # Each connection on its own, also one with no ServerHello
     failure = connection_failure(handshakes, offers, hybrid_support, stack, ssl.OPENSSL_VERSION)
+    if tls_options == "ca_cert":
+        # The value of the option on each connection, so that a client that ignores the option fails too
+        failure = failure or ca_cert_failure({**offers, **handshakes}, certifi.where())
     if failure:
         pytest.fail(failure, pytrace=False)

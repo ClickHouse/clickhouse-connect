@@ -451,22 +451,25 @@ jobs:
           pytest -n 4 tests/integration_tests | tee "$RUNNER_TEMP/cloud-tests.log"
       - name: Check the TLS key exchange
         # test_cloud_tls_key_exchange prints a PQ-TLS line for each handshake and a PQ-TLS-RESULT line with its
-        # outcome. Each client needs exactly one result, which passed, and only hybrid TLS 1.3 handshakes on a
-        # runtime with hybrid support. A skipped, renamed, deselected or retried test fails the job.
+        # outcome. Each client, with each TLS options of the test, needs exactly one result, which passed, and only
+        # hybrid TLS 1.3 handshakes on a runtime with hybrid support. A skipped, renamed, deselected or retried test
+        # fails the job.
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |
           log="$RUNNER_TEMP/cloud-tests.log"
           status=0
           for client in sync async; do
-            name="test_cloud_tls_key_exchange[${client}]"
-            results=$(grep -aFc "PQ-TLS-RESULT ${name} " "$log" || true)
-            passed=$(grep -aFc "PQ-TLS-RESULT ${name} passed" "$log" || true)
-            lines=$(grep -aF "PQ-TLS protocol=" "$log" | grep -aF " client=${client}" || true)
-            total=$(printf '%s' "$lines" | grep -c "" || true)
-            hybrid=$(printf '%s' "$lines" | grep -Ec "PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes .* client=${client}" || true)
-            if [ "${results:-0}" -ne 1 ] || [ "${passed:-0}" -ne 1 ] || [ "$total" -eq 0 ] || [ "$hybrid" -ne "$total" ]; then
-              echo "::error::${name} did not pass once with a hybrid TLS 1.3 handshake on each connection"
-              status=1
-            fi
+            for options in default ca_cert server_host_name dedicated_pool; do
+              name="test_cloud_tls_key_exchange[${client}-${options}]"
+              results=$(grep -aFc "PQ-TLS-RESULT ${name} " "$log" || true)
+              passed=$(grep -aFc "PQ-TLS-RESULT ${name} passed" "$log" || true)
+              lines=$(grep -aF "PQ-TLS protocol=" "$log" | grep -aF " client=${client} options=${options}" || true)
+              total=$(printf '%s' "$lines" | grep -c "" || true)
+              hybrid=$(printf '%s' "$lines" | grep -Ec "PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes .* client=${client} options=${options}" || true)
+              if [ "${results:-0}" -ne 1 ] || [ "${passed:-0}" -ne 1 ] || [ "$total" -eq 0 ] || [ "$hybrid" -ne "$total" ]; then
+                echo "::error::${name} did not pass once with a hybrid TLS 1.3 handshake on each connection"
+                status=1
+              fi
+            done
           done
           exit "$status"
