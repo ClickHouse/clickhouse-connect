@@ -6,6 +6,7 @@ import ssl
 
 import pytest
 
+from clickhouse_connect.driver import httputil
 from clickhouse_connect.driver.common import coerce_bool
 from clickhouse_connect.driver.exceptions import OperationalError
 from tests.helpers import PROJECT_ROOT_DIR
@@ -129,10 +130,12 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> dict:
     They are read during the handshake, so a connection that closes before the test reads them still counts.
     """
     handshakes = {}
+    # The TLS layer can send the host name without its trailing dot
+    server_hostname = server_hostname.rstrip(".").lower()
 
     def on_message(connection, direction, _version, content_type, message_type, data):
         if direction == "read" and content_type == TLS_HANDSHAKE and message_type == TLS_SERVER_HELLO:
-            if (getattr(connection, "server_hostname", None) or "").lower() == server_hostname.lower():
+            if (getattr(connection, "server_hostname", None) or "").rstrip(".").lower() == server_hostname:
                 # After a HelloRetryRequest, the second ServerHello replaces the first
                 handshakes[connection] = server_hello(data)
 
@@ -170,25 +173,25 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         pytest.skip("Requires ClickHouse Cloud")
     strict = coerce_bool(os.environ.get("CH_EXPECT_HYBRID_KEX", "False"))
     handshakes = record_tls(monkeypatch, test_config.host)
+    if client_mode == "sync":
+        # A sync client uses the shared pool, which keeps the connections of the session client.
+        # Close them, so that the client opens a new TLS connection.
+        httputil.default_pool_manager().clear()
     error = []
     # The logs and the error messages of a failed connection can show the host.
+    log_threshold = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        # A dedicated pool has the default TLS settings, and its first query opens a new connection.
-        client = client_factory(interface="https", dedicated_pool=True)
+        client = client_factory(interface="https")
         result = call(client.command, "SELECT 1")
     except Exception as ex:  # noqa: BLE001
         error = error_chain(ex)
     finally:
-        logging.disable(logging.NOTSET)
-    # Outside of the except block, so the failure does not keep the original exception
-    if error:
-        pytest.fail(f"The client did not connect: {' <- '.join(error)}", pytrace=False)
-    assert result == 1
+        logging.disable(log_threshold)
 
     hybrid_support = "yes" if ssl.OPENSSL_VERSION_INFO >= (3, 5) else "no:openssl<3.5"
     stack = f"{' '.join(ssl.OPENSSL_VERSION.split()[:2])} Python {platform.python_version()}"
-    cloud = CLOUD_HOST.fullmatch(test_config.host.lower())
+    cloud = CLOUD_HOST.fullmatch(test_config.host.rstrip(".").lower())
     location = f"{cloud['provider']}/{cloud['region']}" if cloud else "unknown"
     for version, group in handshakes.values():
         record_property(
@@ -196,6 +199,10 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
             f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support} "
             f"stack={stack} cloud={location} strict={int(strict)} client={client_mode}",
         )
+    # Outside of the except block, so the failure does not keep the original exception
+    if error:
+        pytest.fail(f"The connection or the query failed: {' <- '.join(error)}", pytrace=False)
+    assert result == 1
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
     assert {group for _, group in handshakes.values()} <= {HYBRID_GROUP, "X25519"}
