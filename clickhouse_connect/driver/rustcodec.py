@@ -57,6 +57,7 @@ DEFAULT_TIMEZONE_API_VERSION = 1
 LEAF_MATERIALIZER_API_VERSION = 1
 # Optional capability for preserving server-ordered Variant types during inserts.
 VARIANT_WIRE_ORDER_API_VERSION = 1
+TCP_BLOCK_API_VERSION = 1
 
 _versions_logged = False
 
@@ -77,7 +78,7 @@ def _log_versions_once(resolved: str, core: Any) -> None:
     _versions_logged = True
     logger.info(
         "native_codec=%s using clickhouse-connect-core %s (binding API %s, column buffer API %s, default timezone API %s, "
-        "leaf materializer API %s, Variant wire order API %s), clickhouse-connect %s",
+        "leaf materializer API %s, Variant wire order API %s, TCP block API %s), clickhouse-connect %s",
         resolved,
         getattr(core, "__version__", "unknown"),
         getattr(core, "BINDING_API_VERSION", 0),
@@ -85,6 +86,7 @@ def _log_versions_once(resolved: str, core: Any) -> None:
         getattr(core, "DEFAULT_TIMEZONE_API_VERSION", 0),
         getattr(core, "LEAF_MATERIALIZER_API_VERSION", 0),
         getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0),
+        getattr(core, "TCP_BLOCK_API_VERSION", 0),
         common.version(),
     )
 
@@ -146,6 +148,10 @@ def _ambient_timezone_name(context: QueryContext) -> str | None:
 def _core_supports_default_timezone() -> bool:
     core = _ch_core_module()
     return getattr(core, "DEFAULT_TIMEZONE_API_VERSION", 0) >= DEFAULT_TIMEZONE_API_VERSION
+
+
+def _core_supports_tcp_blocks(core: Any) -> bool:
+    return getattr(core, "TCP_BLOCK_API_VERSION", 0) >= TCP_BLOCK_API_VERSION
 
 
 def _rust_query_ineligible_reason(context: QueryContext) -> str | None:
@@ -348,9 +354,11 @@ class _RustNativeTransform:
         decoder_options: dict[str, Any] = {"has_block_info": context.block_info}
         if ambient_tz_name is not None:
             decoder_options["default_timezone"] = ambient_tz_name
-        if context.protocol_revision:
-            decoder_options["protocol_revision"] = context.protocol_revision
-        decoder = core.StreamDecoder(**decoder_options)
+        decode_blocks = context._tcp_decode_blocks = bool(context.protocol_revision)
+        if decode_blocks:
+            decoder = core.TcpBlockDecoder(context.protocol_revision, ambient_tz_name)
+        else:
+            decoder = core.StreamDecoder(**decoder_options)
         exception_tag = read_source.exception_tag
         scanner = _ExceptionTagScanner(exception_tag) if exception_tag else None
         last_chunk = b""
@@ -372,6 +380,10 @@ class _RustNativeTransform:
             # consuming thread with the same mapping the Python codec uses; the source is closed before every raise.
             nonlocal last_chunk
             try:
+                if decode_blocks:
+                    for block in read_source.gen:
+                        yield decoder.decode(block)
+                    return
                 for chunk in read_source.gen:
                     last_chunk = chunk
                     if scanner is not None:
