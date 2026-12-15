@@ -160,8 +160,8 @@ def client_hello_groups(message: bytes) -> tuple[str, ...]:
 
 
 def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> tuple[dict, dict]:
-    """Record the TLS connections with server_hostname: the offered groups of each ClientHello, and the TLS version,
-    the key exchange group and the offered groups of each ServerHello.
+    """Record the TLS connections with server_hostname. The first dict maps a connection to the TLS version and the
+    key exchange group of its ServerHello, and the second maps it to the offered groups of its ClientHello.
 
     SSLSocket.group() exists only on Python 3.15 and later, so the version and the group come from the
     ServerHello, and the offered groups from the ClientHello, through the TLS message callback of the context
@@ -181,7 +181,7 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> tuple[d
             offers.setdefault(connection, client_hello_groups(data))
         elif direction == "read" and message_type == TLS_SERVER_HELLO:
             # After a HelloRetryRequest, the second ServerHello replaces the first
-            handshakes[connection] = (*server_hello(data), offers.get(connection, ()))
+            handshakes[connection] = server_hello(data)
 
     for name in ("wrap_socket", "wrap_bio"):
         original = getattr(ssl.SSLContext, name)
@@ -249,6 +249,20 @@ def handshake_failure(hybrid_support: str | None, group: str | None, offered: tu
     return None
 
 
+def connection_failure(handshakes: dict, offers: dict, hybrid_support: str | None, stack: str, version_text: str) -> str | None:
+    """The failure of the first TLS connection of the Cloud test that fails, or None when each connection passes.
+
+    handshakes and offers are the records of record_tls. A connection with no ServerHello (one that is still open
+    or that the server ended) is checked by its offer.
+    """
+    for connection in {**offers, **handshakes}:
+        group = handshakes[connection][1] if connection in handshakes else None
+        failure = handshake_failure(hybrid_support, group, offers.get(connection, ()), stack, version_text)
+        if failure:
+            return failure
+    return None
+
+
 def error_chain(ex: BaseException | None) -> list[str]:
     """Exception names and OpenSSL reasons only. The messages can contain the host name."""
     chain: list[str] = []
@@ -300,7 +314,8 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     if client_mode == "sync":
         # The recorder stays on the new connection: close it, so that later tests do not reuse it
         httputil.default_pool_manager().clear()
-    # One copy: a connection of another thread can still add to the records
+    # A copy of each record: a connection of another thread can still add to them. The handshakes first: a
+    # connection writes its ClientHello before it reads its ServerHello, so each handshake then has its offer.
     handshakes = dict(recorded_handshakes)
     offers = dict(recorded_offers)
 
@@ -310,7 +325,7 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     stack = f"{' '.join(ssl.OPENSSL_VERSION.split()[:2])} Python {platform.python_version()}"
     cloud = CLOUD_HOST.fullmatch(test_config.host.rstrip(".").lower())
     location = f"{cloud['provider']}/{cloud['region']}" if cloud else "unknown"
-    for version, group, _ in handshakes.values():
+    for version, group in handshakes.values():
         record_property(
             "pq_tls",
             f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support or 'unknown'} "
@@ -324,10 +339,8 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     if result != 1:
         pytest.fail("SELECT 1 did not return 1", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
-    assert {version for version, _, _ in handshakes.values()} == {"TLSv1.3"}
-    # Each connection on its own, also one with no ServerHello (a connection that is still open or that failed)
-    for connection in {**offers, **handshakes}:
-        group = handshakes[connection][1] if connection in handshakes else None
-        failure = handshake_failure(hybrid_support, group, offers.get(connection, ()), stack, ssl.OPENSSL_VERSION)
-        if failure:
-            pytest.fail(failure, pytrace=False)
+    assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
+    # Each connection on its own, also one with no ServerHello
+    failure = connection_failure(handshakes, offers, hybrid_support, stack, ssl.OPENSSL_VERSION)
+    if failure:
+        pytest.fail(failure, pytrace=False)

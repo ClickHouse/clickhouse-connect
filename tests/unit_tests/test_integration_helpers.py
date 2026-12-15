@@ -8,7 +8,13 @@ import pytest
 from clickhouse_connect.driver.models import SettingDef
 from tests.integration_tests.conftest import nullable_tuple_settings
 from tests.integration_tests.test_http_retries import _RetryHandler, _RetryProxy
-from tests.integration_tests.test_tls import HYBRID_GROUP, HYBRID_KEX_DEFAULT_SINCE, expected_hybrid_support, handshake_failure
+from tests.integration_tests.test_tls import (
+    HYBRID_GROUP,
+    HYBRID_KEX_DEFAULT_SINCE,
+    connection_failure,
+    expected_hybrid_support,
+    handshake_failure,
+)
 
 
 @pytest.mark.parametrize("value", ["0", "1"])
@@ -167,6 +173,29 @@ CLASSICAL_OFFER = ("X25519", "secp256r1")
 )
 def test_handshake_failure(hybrid_support, group, offered, expected):
     failure = handshake_failure(hybrid_support, group, offered, "LibreSSL 3.8.2 Python 3.12", "LibreSSL 3.8.2")
+    if expected is None:
+        assert failure is None
+    else:
+        assert failure is not None and expected in failure
+
+
+@pytest.mark.parametrize(
+    "handshakes, offers, expected",
+    [
+        ({"a": ("TLSv1.3", HYBRID_GROUP)}, {"a": HYBRID_OFFER}, None),
+        ({"a": ("TLSv1.3", "X25519")}, {"a": HYBRID_OFFER}, "Cloud selected X25519: "),
+        # A connection with no ServerHello: its offer is checked
+        ({}, {"a": HYBRID_OFFER}, None),
+        ({"a": ("TLSv1.3", HYBRID_GROUP)}, {"a": HYBRID_OFFER, "b": HYBRID_OFFER}, None),
+        ({"a": ("TLSv1.3", HYBRID_GROUP)}, {"a": HYBRID_OFFER, "b": CLASSICAL_OFFER}, "The client did not offer X25519MLKEM768 with "),
+        ({}, {"b": CLASSICAL_OFFER}, "The client did not offer X25519MLKEM768 with "),
+        # A ServerHello with no recorded ClientHello fails on its empty offer
+        ({"a": ("TLSv1.3", HYBRID_GROUP)}, {}, "it offered no groups read."),
+        ({}, {}, None),
+    ],
+)
+def test_connection_failure(handshakes, offers, expected):
+    failure = connection_failure(handshakes, offers, "yes", "OpenSSL 3.5.5 Python 3.12", "OpenSSL 3.5.5 27 Jan 2026")
     if expected is None:
         assert failure is None
     else:
