@@ -188,6 +188,9 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         error = error_chain(ex)
     finally:
         logging.disable(log_threshold)
+    if client_mode == "sync":
+        # The recorder stays on the new connection: close it, so that later tests do not reuse it
+        httputil.default_pool_manager().clear()
 
     hybrid_support = "yes" if ssl.OPENSSL_VERSION_INFO >= (3, 5) else "no:openssl<3.5"
     stack = f"{' '.join(ssl.OPENSSL_VERSION.split()[:2])} Python {platform.python_version()}"
