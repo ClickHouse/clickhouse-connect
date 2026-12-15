@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import datetime
+import errno
 import hashlib
 import logging
 import os
@@ -57,6 +58,10 @@ OPENSSL_RELEASE = re.compile(r"OpenSSL (\d+)\.(\d+)\.(\d+)[a-z]{0,2}(?: +FIPS)? 
 # The Cloud test waits this time after its query, so that it also checks a connection that the client starts after
 # the query ends (in the background)
 LATE_CONNECTION_WAIT_SECONDS = 0.5
+# After that wait, a connection that has sent its ClientHello and has no ServerHello yet gets up to this time more, so
+# that the test also checks the group that Cloud selects for it. A connection that gets no ServerHello in this time is
+# checked by its offer only: a client can end a connection before its handshake, for example after a timeout.
+SERVER_HELLO_WAIT_SECONDS = 5
 # Client options that select a TLS code path of their own, each with a value that works with Cloud. With each of
 # them, the sync client uses a pool of its own in place of the shared pool (for http_proxy, the one that it keeps for
 # the host and the proxy). The async client loads the CA file into its TLS context for ca_cert, passes the server
@@ -368,17 +373,19 @@ def connect_proxy(target: str):
     """A local HTTP proxy that relays a CONNECT tunnel to target ("host:port") and refuses any other request.
 
     It yields its URL and the list of its tunnels. The TLS connection inside a tunnel is the one of the client, so the
-    test records it as any other connection. When the block ends, the proxy stops: it accepts no more connections and
-    ends its tunnels.
+    test records it as any other connection. While the proxy runs, a TCP connection to the port of target that does
+    not come from the proxy is refused, so that a client that connects past the proxy fails. When the block ends, the
+    proxy stops: it accepts no more connections and ends its tunnels.
     """
     listener = socket.create_server(("127.0.0.1", 0))
     tunnels: list[str] = []
     sockets = [listener]
     threads: list[threading.Thread] = []
     stopped = threading.Event()
+    target_port = int(target.rsplit(":", 1)[1])
 
     def start(function, *args) -> None:
-        thread = threading.Thread(target=function, args=args, daemon=True)
+        thread = threading.Thread(target=function, args=args, name="connect-proxy", daemon=True)
         threads.append(thread)
         thread.start()
 
@@ -402,9 +409,15 @@ def connect_proxy(target: str):
             requested = parts[1].decode("latin-1").lower() if len(parts) > 1 else ""
             if parts[:1] != [b"CONNECT"] or requested != target.lower():
                 connection.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                connection.close()
                 return
             host, port = target.rsplit(":", 1)
-            upstream = socket.create_connection((host, int(port)), timeout=30)
+            try:
+                upstream = socket.create_connection((host, int(port)), timeout=30)
+            except OSError:
+                connection.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                connection.close()
+                return
             sockets.append(upstream)
             if stopped.is_set():
                 # The block ended while the proxy connected
@@ -423,12 +436,43 @@ def connect_proxy(target: str):
                 sockets.append(connection)
                 start(tunnel, connection)
 
+    originals = {name: socket.socket.__dict__.get(name) for name in ("connect", "connect_ex")}
+    original_connect, original_connect_ex = socket.socket.connect, socket.socket.connect_ex
+
+    def refuse_direct(address) -> None:
+        if (
+            isinstance(address, tuple)
+            and len(address) > 1
+            and address[1] == target_port
+            and threading.current_thread().name != "connect-proxy"
+        ):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "A connection past the proxy of the test")
+
+    def connect(sock, address):
+        refuse_direct(address)
+        return original_connect(sock, address)
+
+    def connect_ex(sock, address):
+        refuse_direct(address)
+        return original_connect_ex(sock, address)
+
     start(serve)
+    accepting = threads[0]
+    socket.socket.connect, socket.socket.connect_ex = connect, connect_ex
     try:
         yield f"http://127.0.0.1:{listener.getsockname()[1]}", tunnels
     finally:
+        for name, original in originals.items():
+            if original is None:
+                delattr(socket.socket, name)
+            else:
+                setattr(socket.socket, name, original)
         stopped.set()
-        # A close alone does not stop a thread that waits on a socket, a shutdown does
+        # Stop the accept loop first, so that it adds no socket after the list is read. A close alone does not stop a
+        # thread that waits on a socket, a shutdown does.
+        with contextlib.suppress(OSError):
+            listener.shutdown(socket.SHUT_RDWR)
+        accepting.join(timeout=5)
         for sock in list(sockets):
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
@@ -457,7 +501,8 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     fallback X25519. The expected hybrid support of the runtime comes from HYBRID_KEX_DEFAULT_SINCE: a runtime
     marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
     fails. The test checks each TLS connection to Cloud until LATE_CONNECTION_WAIT_SECONDS after the query and the
-    ping: the offer of each ClientHello, and the TLS version and the group of each ServerHello. It also checks that
+    ping, and waits up to SERVER_HELLO_WAIT_SECONDS more for a ServerHello that has not come yet: the offer of each
+    ClientHello, and the TLS version and the group of each ServerHello. It also checks that
     the client used its option (option_failure): with ca_cert, a CA file with the CA certificates of certifi and a
     new root, each connection trusts exactly the CA certificates of the file; with server_host_name, each connection
     sends the name; with a proxy, each connection goes through it; and the sync client does not use the shared pool.
@@ -481,6 +526,14 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
         # A sync client with the defaults uses the shared pool, which keeps the connections of the session client.
         # Close them, so that the client opens a new TLS connection.
         httputil.default_pool_manager().clear()
+
+    def pause(seconds: float) -> None:
+        if client_mode == "sync":
+            time.sleep(seconds)
+        else:
+            # The tasks of the async client run only while the loop of the test runs
+            call(asyncio.sleep, seconds)
+
     error = []
     result = pinged = None
     tunnels: list = []
@@ -507,11 +560,10 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
             result = call(client.command, "SELECT 1")
             # The async client sends the server name of server_host_name with its ping on its own
             pinged = call(client.ping)
-            if client_mode == "sync":
-                time.sleep(LATE_CONNECTION_WAIT_SECONDS)
-            else:
-                # The tasks of the async client run only while the loop of the test runs
-                call(asyncio.sleep, LATE_CONNECTION_WAIT_SECONDS)
+            pause(LATE_CONNECTION_WAIT_SECONDS)
+            deadline = time.monotonic() + SERVER_HELLO_WAIT_SECONDS
+            while set(recorded_offers) - set(recorded_handshakes) and time.monotonic() < deadline:
+                pause(0.05)
     except Exception as ex:  # noqa: BLE001
         error = error_chain(ex)
     finally:

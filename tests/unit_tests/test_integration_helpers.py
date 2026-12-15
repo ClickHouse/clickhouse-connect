@@ -20,6 +20,7 @@ from tests.integration_tests.test_tls import (
     ca_cert_failure,
     ca_file_with_test_root,
     cert_dir,
+    connect_proxy,
     connection_failure,
     expected_hybrid_support,
     handshake_failure,
@@ -302,22 +303,61 @@ def test_server_hello_hello_retry_request():
     assert server_hello(hello_retry_request(supported_versions, (44, b"\x00\x02ab"))) is None
 
 
+def local_tls_server(server_group: str, maximum_version: ssl.TLSVersion, sent: list) -> ssl.SSLContext:
+    """A TLS server context that allows only server_group, and adds each ServerHello message that it sends to sent
+    (a HelloRetryRequest has the same message type)."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    context.maximum_version = maximum_version
+    try:
+        context.set_ecdh_curve(server_group)
+    except (ValueError, ssl.SSLError):
+        # Python 3.10, and a Python with OpenSSL 1.1.1, set the group through an EC key, and X25519 has none
+        if server_group != "X25519":
+            raise
+        pytest.skip("set_ecdh_curve() of this Python cannot select X25519")
+
+    def record_server_hellos(_connection, direction, _version, content_type, message_type, data):
+        if direction == "write" and content_type == 22 and message_type == 2:
+            sent.append(bytes(data))
+
+    context._msg_callback = record_server_hellos
+    return context
+
+
+def hello_retry_requests(sent: list) -> int:
+    """The number of HelloRetryRequest messages in the ServerHello messages of local_tls_server."""
+    return sum(message[6:38] == HELLO_RETRY_REQUEST_RANDOM for message in sent)
+
+
+def skip_other_key_shares(retry: bool, sent: list) -> None:
+    """Skip when the default key shares of the client gave another handshake than the case needs.
+
+    The cases expect the key shares of the OpenSSL defaults: X25519 (and X25519MLKEM768 on OpenSSL 3.5), not P-256.
+    An OpenSSL configuration with other key shares gives a HelloRetryRequest for another group. The records of the
+    recorder stay right, but the case does not test the handshake of its name.
+    """
+    if (hello_retry_requests(sent) == 1) != retry:
+        pytest.skip("The default key shares of this OpenSSL configuration give another handshake")
+
+
 def test_record_tls_hello_retry_request(monkeypatch):
     """A connection that ends after a HelloRetryRequest has the group that the server asked for, and the
     ServerHello that follows replaces it."""
-    handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
-    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    sent = []
     # The client offers P-256 with no key share, so the server asks for one
-    server_context.set_ecdh_curve("prime256v1")
+    server_context = local_tls_server("prime256v1", ssl.TLSVersion.TLSv1_3, sent)
     client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
-    client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
+    # Before record_tls, so that the server keeps its own message callback
     server = server_context.wrap_bio(server_in, server_out, server_side=True)
+    handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
+    client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
     with pytest.raises(ssl.SSLWantReadError):
         client.do_handshake()
     server_in.write(client_out.read())
     with pytest.raises(ssl.SSLWantReadError):
         server.do_handshake()
+    skip_other_key_shares(True, sent)
     # The HelloRetryRequest
     client_in.write(server_out.read())
     with pytest.raises(ssl.SSLWantReadError):
@@ -336,28 +376,6 @@ def test_record_tls_hello_retry_request(monkeypatch):
     assert list(handshakes.values()) == [("TLSv1.3", "secp256r1")]
 
 
-def local_tls_server(server_group: str, maximum_version: ssl.TLSVersion, sent: list) -> ssl.SSLContext:
-    """A TLS server context that allows only server_group, and adds each ServerHello that it sends to sent (a
-    HelloRetryRequest has the same message type)."""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
-    context.maximum_version = maximum_version
-    try:
-        context.set_ecdh_curve(server_group)
-    except (ValueError, ssl.SSLError):
-        # Python 3.10, and a Python with OpenSSL 1.1.1, set the group through an EC key, and X25519 has none
-        if server_group != "X25519":
-            raise
-        pytest.skip("set_ecdh_curve() of this Python cannot select X25519")
-
-    def count_server_hellos(_connection, direction, _version, content_type, message_type, _data):
-        if direction == "write" and content_type == 22 and message_type == 2:
-            sent.append(message_type)
-
-    context._msg_callback = count_server_hellos
-    return context
-
-
 def handshake_in_memory(client, server, client_in, client_out, server_in, server_out) -> None:
     """A fixed number of handshake rounds between two SSLObjects: a handshake that does not end in them is not
     complete afterwards, the rounds do not wait."""
@@ -372,24 +390,25 @@ def handshake_in_memory(client, server, client_in, client_out, server_in, server
 
 @pytest.mark.parametrize("transport", ["memory", "socket"])
 @pytest.mark.parametrize(
-    "server_group, maximum_version, expected, server_hellos",
+    "server_group, maximum_version, expected, retry",
     [
         # A group with a key share in the default offer: one ServerHello
-        ("X25519", ssl.TLSVersion.TLSv1_3, ("TLSv1.3", "X25519"), 1),
+        ("X25519", ssl.TLSVersion.TLSv1_3, ("TLSv1.3", "X25519"), False),
         # A group of the default offer with no key share: a HelloRetryRequest, then the ServerHello
-        ("prime256v1", ssl.TLSVersion.TLSv1_3, ("TLSv1.3", "secp256r1"), 2),
+        ("prime256v1", ssl.TLSVersion.TLSv1_3, ("TLSv1.3", "secp256r1"), True),
         # A TLS 1.2 ServerHello has no key_share: the group is in a later message
-        ("secp384r1", ssl.TLSVersion.TLSv1_2, ("TLSv1.2", "unknown"), 1),
+        ("secp384r1", ssl.TLSVersion.TLSv1_2, ("TLSv1.2", "unknown"), False),
     ],
     ids=["key_share", "hello_retry_request", "tls1.2"],
 )
-def test_record_tls_completed_handshake(monkeypatch, transport, server_group, maximum_version, expected, server_hellos):
+def test_record_tls_completed_handshake(monkeypatch, transport, server_group, maximum_version, expected, retry):
     """The recorder of the Cloud test reads the TLS version and the group of a complete handshake between a client
     with the default settings and a local server that allows only server_group.
 
     The server can select no other group, its version() is the version that it negotiated, and its own message
-    callback counts the ServerHello messages that it sent. The memory transport goes through wrap_bio (the async
-    client), the socket transport through wrap_socket (the sync client).
+    callback keeps the ServerHello messages that it sent, so the test knows whether it sent a HelloRetryRequest. The
+    memory transport goes through wrap_bio (the async client), the socket transport through wrap_socket (the sync
+    client).
     """
     sent = []
     server_context = local_tls_server(server_group, maximum_version, sent)
@@ -428,9 +447,10 @@ def test_record_tls_completed_handshake(monkeypatch, transport, server_group, ma
             thread.join(10)
             assert not thread.is_alive() and not errors
         assert (client.version(), server.version()) == (expected[0], expected[0])
-    assert len(sent) == server_hellos
     assert list(handshakes.values()) == [expected]
     assert list(offers) == list(handshakes)
+    assert len(sent) == 1 + hello_retry_requests(sent)
+    skip_other_key_shares(retry, sent)
 
 
 def test_record_tls_other_server_name(monkeypatch):
@@ -447,6 +467,56 @@ def test_record_tls_other_server_name(monkeypatch):
     handshake_in_memory(client, server, *bios)
     assert client.version() == "TLSv1.3"
     assert (handshakes, offers) == ({}, {})
+
+
+@contextlib.contextmanager
+def local_listener():
+    """A local TCP listener that accepts connections and does nothing with them. It yields its port."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
+        yield listener.getsockname()[1]
+
+
+def proxy_reply(proxy: str, target: str) -> bytes:
+    """The reply of the proxy at the URL proxy to a CONNECT request for target, read with a timeout."""
+    port = int(proxy.rsplit(":", 1)[1])
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+        client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+        return client.recv(1024)
+
+
+def test_connect_proxy_tunnel_and_direct_connections():
+    """The proxy relays a CONNECT to its target, and while it runs, a connection to the port of the target that
+    does not come from the proxy is refused. After the block, such a connection works again."""
+    with local_listener() as port:
+        target = f"127.0.0.1:{port}"
+        with connect_proxy(target) as (proxy, tunnels):
+            assert proxy_reply(proxy, target).startswith(b"HTTP/1.1 200 ")
+            assert tunnels == [target]
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection(("127.0.0.1", port), timeout=3)
+        socket.create_connection(("127.0.0.1", port), timeout=3).close()
+
+
+def test_connect_proxy_upstream_refused():
+    """A CONNECT whose target refuses the connection gets an answer at once, it does not wait for the timeout."""
+    with socket.socket() as reserved:
+        # A port that is bound and does not listen refuses each connection
+        reserved.bind(("127.0.0.1", 0))
+        target = f"127.0.0.1:{reserved.getsockname()[1]}"
+        with connect_proxy(target) as (proxy, tunnels):
+            assert proxy_reply(proxy, target).startswith(b"HTTP/1.1 502 ")
+            assert tunnels == []
+
+
+def test_connect_proxy_stops():
+    """After the block, the proxy accepts no connection and none of its threads runs."""
+    with local_listener() as port:
+        with connect_proxy(f"127.0.0.1:{port}") as (proxy, _):
+            assert proxy_reply(proxy, "other.example.test:443").startswith(b"HTTP/1.1 403 ")
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", int(proxy.rsplit(":", 1)[1])), timeout=3)
+    assert not [thread for thread in threading.enumerate() if thread.name == "connect-proxy"]
 
 
 def test_option_failure_ca_cert_without_file():
