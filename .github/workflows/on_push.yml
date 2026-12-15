@@ -459,9 +459,9 @@ jobs:
           status=0
           for client in sync async; do
             name="test_cloud_tls_key_exchange[${client}]"
-            results=$(grep -Fc "PQ-TLS-RESULT ${name} " "$log" || true)
-            passed=$(grep -Fc "PQ-TLS-RESULT ${name} passed" "$log" || true)
-            lines=$(grep -F "PQ-TLS protocol=" "$log" | grep -F " client=${client}" || true)
+            results=$(grep -aFc "PQ-TLS-RESULT ${name} " "$log" || true)
+            passed=$(grep -aFc "PQ-TLS-RESULT ${name} passed" "$log" || true)
+            lines=$(grep -aF "PQ-TLS protocol=" "$log" | grep -aF " client=${client}" || true)
             total=$(printf '%s' "$lines" | grep -c "" || true)
             hybrid=$(printf '%s' "$lines" | grep -Ec "PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes .* client=${client}" || true)
             if [ "${results:-0}" -ne 1 ] || [ "${passed:-0}" -ne 1 ] || [ "$total" -eq 0 ] || [ "$hybrid" -ne "$total" ]; then

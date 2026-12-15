@@ -194,9 +194,9 @@ def error_chain(ex: BaseException | None) -> list[str]:
 def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monkeypatch, record_property):
     """The default TLS settings complete a TLS 1.3 handshake with Cloud, with the hybrid X25519MLKEM768 group.
 
-    A Cloud service that selects a classical group fails the test. A runtime without X25519MLKEM768 (OpenSSL
-    older than 3.5) must not offer it and must negotiate X25519. The Cloud job fails when the test does not
-    pass with a hybrid handshake.
+    A Cloud service that selects a classical group fails the test. Each client offer must include the classical
+    fallback X25519. A runtime without X25519MLKEM768 (OpenSSL older than 3.5) must not offer it and must
+    negotiate X25519. The Cloud job fails when the test does not pass with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
@@ -243,16 +243,16 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         pytest.fail("SELECT 1 did not return 1", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _, _ in handshakes.values()} == {"TLSv1.3"}
-    # X25519 is the classical fallback, and an empty offer means that the ClientHello was not read
+    # Group names only: they come from TLS_GROUPS or are code points
+    offer = ", ".join(sorted({group for _, _, offered in handshakes.values() for group in offered})) or "no groups read"
+    selected = ", ".join(sorted({group for _, group, _ in handshakes.values()}))
     offers_x25519 = {"X25519" in offered for _, _, offered in handshakes.values()}
-    assert offers_x25519 == {True}, f"The client did not offer X25519 with {stack}. Check its TLS settings and the OpenSSL configuration."
+    assert offers_x25519 == {True}, f"The client did not offer X25519 with {stack}, it offered {offer}. Check its TLS settings."
     offers_hybrid = {HYBRID_GROUP in offered for _, _, offered in handshakes.values()}
     groups = {group for _, group, _ in handshakes.values()}
     if hybrid_support == "yes":
-        assert offers_hybrid == {True}, (
-            f"The client did not offer {HYBRID_GROUP} with {stack}. Check its TLS settings and the OpenSSL configuration."
-        )
-        assert groups == {HYBRID_GROUP}
+        assert offers_hybrid == {True}, f"The client did not offer {HYBRID_GROUP} with {stack}, it offered {offer}. Check its TLS settings."
+        assert groups == {HYBRID_GROUP}, f"Cloud selected {selected}: the service does not negotiate {HYBRID_GROUP} yet."
     else:
         assert offers_hybrid == {False}, f"The client offered {HYBRID_GROUP} with {stack}. Update the expected hybrid support."
-        assert groups == {"X25519"}
+        assert groups == {"X25519"}, f"Cloud selected {selected} with {stack}, expected X25519."
