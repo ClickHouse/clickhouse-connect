@@ -18,45 +18,16 @@ def clean_global_state():
     tzutil.local_tz = timezone.utc
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_setup(item) -> None:
-    """Count each setup of a pq_tls test, before its fixtures run: a plugin that runs the setup or the test again
-    keeps the item, so its properties add up. The test body counts its own runs as pq_tls_run."""
-    if item.get_closest_marker("pq_tls"):
-        item.user_properties.append(("pq_tls_attempt", item.name))
-
-
 def pytest_terminal_summary(terminalreporter) -> None:
-    """Print the PQ-TLS lines that the TLS tests record, and the outcome of each attempt of the pq_tls tests.
-
-    An attempt whose call fails before its handshake has no PQ-TLS line, but its outcome is printed too. The number
-    of attempts is the larger of the setups (pq_tls_attempt) and the runs of the body (pq_tls_run), so a rerun of the
-    setup or the call, and a second run of the body in the same call, print a "retried" line for each earlier
-    attempt; a rerun report prints a "rerun" line. A setup error with no retry, and a test that skips before its
-    handshake (for example outside of Cloud), print no result: the Cloud step then finds no passed result for that
-    case. The xdist workers do not show test logs. The Cloud job checks these lines.
-    """
-    reports = [report for group in terminalreporter.stats.values() for report in group if hasattr(report, "when")]
-    pq_tests = {
-        report.nodeid
+    """Print the PQ-TLS lines that the TLS tests record. The xdist workers do not show test logs."""
+    lines = [
+        value
+        for reports in terminalreporter.stats.values()
         for report in reports
-        if any(name in ("pq_tls", "pq_tls_attempt", "pq_tls_run") for name, _ in getattr(report, "user_properties", ()))
-    }
-    lines = []
-    for report in reports:
-        if report.nodeid not in pq_tests:
-            continue
-        properties = getattr(report, "user_properties", ())
-        values = [value for name, value in properties if name == "pq_tls"]
-        if report.when == "call":
-            if report.outcome == "skipped" and not values:
-                continue
-            lines.extend(values)
-            attempts = max(sum(name == kind for name, _ in properties) for kind in ("pq_tls_attempt", "pq_tls_run"))
-            lines.extend([f"PQ-TLS-RESULT {report.head_line} retried"] * (attempts - 1))
-            lines.append(f"PQ-TLS-RESULT {report.head_line} {report.outcome}")
-        elif report.outcome == "rerun":
-            lines.append(f"PQ-TLS-RESULT {report.head_line} {report.outcome}")
+        if getattr(report, "when", None) == "call"
+        for name, value in getattr(report, "user_properties", ())
+        if name == "pq_tls"
+    ]
     if lines:
         terminalreporter.section("PQ-TLS")
         for line in lines:

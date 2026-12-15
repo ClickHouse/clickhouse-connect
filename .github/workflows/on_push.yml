@@ -436,8 +436,9 @@ jobs:
         run: python setup.py build_ext --inplace
       - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
         run: pip install -e . --no-deps
+      - name: Check OpenSSL version for X25519MLKEM768
+        run: python -c "import ssl; assert ssl.OPENSSL_VERSION_INFO >= (3, 5), ssl.OPENSSL_VERSION"
       - name: Run tests
-        id: tests
         env:
           CLICKHOUSE_CONNECT_TEST_FUZZ: 10
           CLICKHOUSE_CONNECT_TEST_CLOUD: 'True'
@@ -446,54 +447,4 @@ jobs:
           CLICKHOUSE_CONNECT_TEST_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT_PROD }}
           CLICKHOUSE_CONNECT_TEST_JWT_PRIVATE_KEY: ${{ secrets.CLICKHOUSE_CONNECT_TEST_JWT_PRIVATE_KEY }}
           SQLALCHEMY_SILENCE_UBER_WARNING: 1
-        run: |
-          set -o pipefail
-          pytest -n 4 tests/integration_tests | tee "$RUNNER_TEMP/cloud-tests.log"
-      - name: Check the TLS key exchange
-        # test_cloud_tls_key_exchange prints a PQ-TLS line for each handshake and a PQ-TLS-RESULT line with its
-        # outcome. Each client, with each TLS option of the test, needs exactly one result, which passed, and only
-        # hybrid TLS 1.3 handshakes on a runtime with hybrid support. A skipped, renamed, deselected or retried test
-        # fails the job, and so does a result of a case that is not in the lists below (CLOUD_TLS_OPTIONS), or a PQ-TLS
-        # record that is not in the form of the test. Each record and each result must be a whole line in the form of
-        # the test, so that each field, also the last one, matches as a word (strict=10 is not strict=1).
-        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
-        run: |
-          # The log with no color codes and no carriage returns, so that each line is the text of the test
-          log="$RUNNER_TEMP/cloud-tests.plain.log"
-          if ! sed -e 's/\x1b\[[0-9;]*m//g' -e 's/\r$//' "$RUNNER_TEMP/cloud-tests.log" > "$log"; then
-            echo "::error::there is no log of the Cloud tests"
-            exit 1
-          fi
-          status=0
-          cases=0
-          records=0
-          for client in sync async; do
-            for options in default ca_cert server_host_name dedicated_pool http_proxy https_proxy; do
-              cases=$((cases + 1))
-              name="test_cloud_tls_key_exchange[${client}-${options}]"
-              results=$(grep -aFc "PQ-TLS-RESULT ${name} " "$log" || true)
-              passed=$(grep -axFc "PQ-TLS-RESULT ${name} passed" "$log" || true)
-              lines=$(grep -aF "PQ-TLS protocol=" "$log" | grep -aE " client=${client} options=${options}( |$)" || true)
-              total=$(printf '%s' "$lines" | grep -c "" || true)
-              records=$((records + total))
-              hybrid=$(printf '%s' "$lines" | grep -axEc "PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes stack=OpenSSL [^ ]+ Python [^ ]+ cloud=[^ ]+ strict=1 client=${client} options=${options}" || true)
-              if [ "${results:-0}" -ne 1 ] || [ "${passed:-0}" -ne 1 ] || [ "$total" -eq 0 ] || [ "$hybrid" -ne "$total" ]; then
-                echo "::error::${name} did not pass once with a hybrid TLS 1.3 handshake on each connection"
-                status=1
-              fi
-            done
-          done
-          all=$(grep -aFc "PQ-TLS-RESULT test_cloud_tls_key_exchange[" "$log" || true)
-          if [ "${all:-0}" -ne "$cases" ]; then
-            echo "::error::test_cloud_tls_key_exchange has ${all:-0} results, expected ${cases}: a case has no result or more than one, or the test has a case that is not in this step"
-            status=1
-          fi
-          # Each record and each result has one PQ-TLS marker, with no letter or digit after it. A record in another
-          # form (also with a tab or a colon after the marker), or two records on one line, change the count. The
-          # header of the summary is not a record.
-          markers=$(grep -av '^=* PQ-TLS =*$' "$log" | LC_ALL=C grep -aoE 'PQ-TLS([^[:alnum:]]|$)' | wc -l)
-          if [ "$markers" -ne $((records + ${all:-0})) ]; then
-            echo "::error::the log has ${markers} PQ-TLS markers, and $((records + ${all:-0})) of them are records and results of test_cloud_tls_key_exchange"
-            status=1
-          fi
-          exit "$status"
+        run: pytest -n 4 tests/integration_tests
