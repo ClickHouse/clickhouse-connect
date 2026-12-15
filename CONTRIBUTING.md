@@ -47,11 +47,7 @@ Install the package in editable mode. This compiles the Cython extensions that p
 pip install --no-build-isolation -e .
 ```
 
-The editable install does not recompile the extensions when a `.pyx` or `.pxd` file changes. To recompile them, run:
-
-```bash
-python setup.py build_ext --inplace
-```
+After you change a `.pyx` or `.pxd` file, run the same command again to recompile the extensions.
 
 ### Add /etc/hosts entry
 
