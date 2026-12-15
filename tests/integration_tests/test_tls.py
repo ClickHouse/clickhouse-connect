@@ -281,8 +281,8 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     fallback X25519. The expected hybrid support of the runtime comes from HYBRID_KEX_DEFAULT_SINCE: a runtime
     marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
     fails. The test checks each TLS connection to Cloud until LATE_CONNECTION_WAIT_SECONDS after the query: the
-    offer of each ClientHello, and the group of each ServerHello. The Cloud job fails when the test does not pass
-    with a hybrid handshake.
+    offer of each ClientHello, and the TLS version and the group of each ServerHello. The Cloud job fails when the
+    test does not pass with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
