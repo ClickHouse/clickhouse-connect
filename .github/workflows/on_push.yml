@@ -483,15 +483,17 @@ jobs:
               fi
             done
           done
-          # Each record has one marker: a record in another form, or two records on one line, change the count
-          markers=$(grep -aoE "PQ-TLS [a-z_]+=" "$log" | wc -l)
-          if [ "$markers" -ne "$records" ]; then
-            echo "::error::the log has ${markers} PQ-TLS records, and ${records} of them are in the form of test_cloud_tls_key_exchange"
-            status=1
-          fi
           all=$(grep -aFc "PQ-TLS-RESULT test_cloud_tls_key_exchange[" "$log" || true)
           if [ "${all:-0}" -ne "$cases" ]; then
             echo "::error::test_cloud_tls_key_exchange has ${all:-0} results, expected ${cases}: a case has no result or more than one, or the test has a case that is not in this step"
+            status=1
+          fi
+          # Each record and each result has one PQ-TLS marker, with no letter or digit after it. A record in another
+          # form (also with a tab or a colon after the marker), or two records on one line, change the count. The
+          # header of the summary is not a record.
+          markers=$(grep -av '^=* PQ-TLS =*$' "$log" | LC_ALL=C grep -aoE 'PQ-TLS([^[:alnum:]]|$)' | wc -l)
+          if [ "$markers" -ne $((records + ${all:-0})) ]; then
+            echo "::error::the log has ${markers} PQ-TLS markers, and $((records + ${all:-0})) of them are records and results of test_cloud_tls_key_exchange"
             status=1
           fi
           exit "$status"

@@ -45,8 +45,9 @@ TLS_SUPPORTED_VERSIONS = 43
 TLS_KEY_SHARE = 51
 # The random of a HelloRetryRequest (RFC 8446, section 4.1.3), which has the message type of a ServerHello
 HELLO_RETRY_REQUEST_RANDOM = hashlib.sha256(b"HelloRetryRequest").digest()
-# Cloud service hosts are <id>.<region>.<provider>.clickhouse.cloud
-CLOUD_HOST = re.compile(r"[^.]+\.(?P<region>[^.]+)\.(?P<provider>[^.]+)\.clickhouse\.cloud")
+# Cloud service hosts are <id>.<region>.<provider>.clickhouse.cloud. A private endpoint has one more label before the
+# provider: vpce (AWS), p (GCP) or privatelink (Azure).
+CLOUD_HOST = re.compile(r"[^.]+\.(?P<region>[a-z0-9-]+)\.(?:(?:vpce|p|privatelink)\.)?(?P<provider>[a-z0-9-]+)\.clickhouse\.cloud")
 # The first release of each OpenSSL release line (major.minor) that offers X25519MLKEM768 by default. OpenSSL added
 # the group in 3.5.0. A line that is not in the table is "yes" when it is later than the latest line in the table,
 # and "no" when it is earlier. A backport to an older line is a new entry for that line.
@@ -238,6 +239,12 @@ def wait_for_server_hellos(handshakes: dict, offers: dict, pause, seconds: float
     deadline = time.monotonic() + seconds
     while set(offers) - set(handshakes) and time.monotonic() < deadline:
         pause(0.05)
+
+
+def cloud_location(host: str) -> str:
+    """The provider and the region of a Cloud service host name ("aws/us-east-2"), or "unknown"."""
+    cloud = CLOUD_HOST.fullmatch(host.rstrip(".").lower())
+    return f"{cloud['provider']}/{cloud['region']}" if cloud else "unknown"
 
 
 def server_name(connection) -> str:
@@ -600,8 +607,7 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     # so that the table is updated.
     hybrid_support = expected_hybrid_support(ssl.OPENSSL_VERSION, ssl.OPENSSL_VERSION_INFO)
     stack = f"{' '.join(ssl.OPENSSL_VERSION.split()[:2])} Python {platform.python_version()}"
-    cloud = CLOUD_HOST.fullmatch(test_config.host.rstrip(".").lower())
-    location = f"{cloud['provider']}/{cloud['region']}" if cloud else "unknown"
+    location = cloud_location(test_config.host)
     for version, group in handshakes.values():
         record_property(
             "pq_tls",

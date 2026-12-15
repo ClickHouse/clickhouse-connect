@@ -1,4 +1,5 @@
 import contextlib
+import re
 import socket
 import ssl
 import threading
@@ -10,6 +11,7 @@ from urllib.parse import urlencode, urlsplit
 
 import certifi
 import pytest
+from urllib3.exceptions import MaxRetryError
 
 from clickhouse_connect.driver.models import SettingDef
 from tests.conftest import pytest_runtest_setup, pytest_terminal_summary
@@ -23,8 +25,10 @@ from tests.integration_tests.test_tls import (
     ca_cert_failure,
     ca_file_with_test_root,
     cert_dir,
+    cloud_location,
     connect_proxy,
     connection_failure,
+    error_chain,
     expected_hybrid_support,
     handshake_failure,
     option_failure,
@@ -689,6 +693,67 @@ def test_pq_tls_attempt_hook():
     assert (marked.user_properties, other.user_properties) == ([("pq_tls_attempt", "marked")] * 2, [])
     # Not imported by name: pytest would collect the test here too
     assert "pq_tls" in [mark.name for mark in cloud_tls.test_cloud_tls_key_exchange.pytestmark]
+
+
+@pytest.mark.parametrize(
+    "host, location",
+    [
+        ("abc123.us-east-2.aws.clickhouse.cloud", "aws/us-east-2"),
+        ("abc123.us-central1.gcp.clickhouse.cloud", "gcp/us-central1"),
+        ("abc123.westus3.azure.clickhouse.cloud", "azure/westus3"),
+        # Private endpoints
+        ("abc123.eu-west-1.vpce.aws.clickhouse.cloud", "aws/eu-west-1"),
+        ("abc123.europe-west4.p.gcp.clickhouse.cloud", "gcp/europe-west4"),
+        ("abc123.eastus2.privatelink.azure.clickhouse.cloud", "azure/eastus2"),
+        ("ABC123.AP-SOUTHEAST-1.AWS.CLICKHOUSE.CLOUD.", "aws/ap-southeast-1"),
+        ("localhost", "unknown"),
+        ("127.0.0.1", "unknown"),
+        ("us-east-2.aws.clickhouse.cloud", "unknown"),
+        ("abc123.us-east-2.aws.clickhouse.cloud.example.com", "unknown"),
+        ("abc123.us-east-2.aws.example.com", "unknown"),
+    ],
+    ids=[
+        "aws",
+        "gcp",
+        "azure",
+        "aws_private",
+        "gcp_private",
+        "azure_private",
+        "capitals_dot",
+        "localhost",
+        "address",
+        "no_service",
+        "other_domain_after",
+        "other_domain",
+    ],
+)
+def test_cloud_location(host, location):
+    """The cloud= field of the PQ-TLS line: the provider and the region of a Cloud host name. The test IDs name no host."""
+    assert cloud_location(host) == location
+
+
+def test_error_chain():
+    """The failure message of the Cloud test has the exception classes and the OpenSSL reasons only, not the texts
+    of the exceptions, which can name the host or contain text of a server."""
+    secret = "user_13@corp.example.com"
+    client_in, client_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
+    with pytest.raises(ssl.SSLWantReadError):
+        client.do_handshake()
+    # A plain HTTP answer to the ClientHello
+    client_in.write(f"HTTP/1.1 400 Bad Request\r\nX-Text: {secret}\r\n\r\n".encode())
+    try:
+        try:
+            client.do_handshake()
+        except ssl.SSLError as ex:
+            # urllib3 keeps the error of the connection in the reason of its MaxRetryError, with the host in its text
+            raise MaxRetryError(None, f"https://{secret}/", reason=OSError(secret)) from ex
+    except MaxRetryError as ex:
+        chain = error_chain(ex)
+    assert chain[0] == "MaxRetryError"
+    assert re.fullmatch(r"SSLError:[A-Z0-9_]+", chain[1])
+    assert len(chain) == 2
+    assert "example" not in " ".join(chain)
 
 
 def test_option_failure_ca_cert_without_file():
