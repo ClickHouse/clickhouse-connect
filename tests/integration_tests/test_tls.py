@@ -37,9 +37,13 @@ TLS_GROUPS = {
     0x11ED: "SecP384r1MLKEM1024",
 }
 TLS_VERSIONS = {0x0301: "TLSv1", 0x0302: "TLSv1.1", 0x0303: "TLSv1.2", 0x0304: "TLSv1.3"}
+TLS_ALERT = 21
 TLS_HANDSHAKE = 22
 TLS_CLIENT_HELLO = 1
 TLS_SERVER_HELLO = 2
+TLS_FINISHED = 20
+# The alert that a client sends when no CA certificate that it trusts is the root of the certificate chain of the server
+TLS_ALERT_UNKNOWN_CA = 48
 TLS_SUPPORTED_GROUPS = 10
 TLS_SUPPORTED_VERSIONS = 43
 TLS_KEY_SHARE = 51
@@ -219,6 +223,12 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> tuple
             if record:
                 handshakes[connection] = record
 
+    on_tls_messages(monkeypatch, on_message)
+    return handshakes, offers
+
+
+def on_tls_messages(monkeypatch: pytest.MonkeyPatch, on_message) -> None:
+    """Set on_message as the TLS message callback of each context when it wraps a socket or a memory BIO."""
     for name in ("wrap_socket", "wrap_bio"):
         original = getattr(ssl.SSLContext, name)
 
@@ -227,7 +237,58 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> tuple
             return _original(context, *args, **kwargs)
 
         monkeypatch.setattr(ssl.SSLContext, name, record)
-    return handshakes, offers
+
+
+def record_trust(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> dict:
+    """Record what each TLS connection with one of server_hostnames decided about the certificate of the server.
+
+    Maps a connection to a dict: "server_hello" is True when the client read a ServerHello, "alerts" are the
+    descriptions of the alerts that the client sent, and "finished" is True when the client sent its Finished
+    message. A client sends its Finished only after it accepted the certificate chain of the server, and it sends the
+    alert unknown_ca when no CA certificate that it trusts is the root of the chain.
+    """
+    events = {}
+    names = {name.rstrip(".").lower() for name in server_hostnames}
+
+    def on_message(connection, direction, _version, content_type, message_type, _data):
+        if server_name(connection) not in names:
+            return
+        event = events.setdefault(connection, {"server_hello": False, "alerts": [], "finished": False})
+        if direction == "read" and content_type == TLS_HANDSHAKE and message_type == TLS_SERVER_HELLO:
+            event["server_hello"] = True
+        elif direction == "write" and content_type == TLS_ALERT:
+            event["alerts"].append(int(message_type))
+        elif direction == "write" and content_type == TLS_HANDSHAKE and message_type == TLS_FINISHED:
+            event["finished"] = True
+
+    on_tls_messages(monkeypatch, on_message)
+    return events
+
+
+def wait_for_trust_decisions(events: dict, pause, seconds: float = SERVER_HELLO_WAIT_SECONDS) -> None:
+    """Wait up to seconds, with pause(0.05), while a connection of record_trust has sent no alert and no Finished."""
+    deadline = time.monotonic() + seconds
+    while any(not event["alerts"] and not event["finished"] for event in list(events.values())) and time.monotonic() < deadline:
+        pause(0.05)
+
+
+def ca_refusal_failure(events: dict) -> str | None:
+    """Why the client did not refuse the certificate of Cloud with a CA file that has only a new root, or None.
+
+    events are the records of record_trust. No connection may send its Finished, and each connection that read a
+    ServerHello must send the alert unknown_ca. A connection with no ServerHello made no decision, but at least one
+    connection must read a ServerHello.
+    """
+    if any(event["finished"] for event in events.values()):
+        return "A TLS connection accepted the certificate of Cloud with a ca_cert file that has only a new root: the client trusts more than its ca_cert file."
+    decided = [event for event in events.values() if event["server_hello"]]
+    if not decided:
+        return "No TLS connection to Cloud read a ServerHello."
+    for event in decided:
+        if TLS_ALERT_UNKNOWN_CA not in event["alerts"]:
+            alerts = ", ".join(map(str, event["alerts"])) or "none"
+            return f"A TLS connection did not refuse the certificate of Cloud with the alert unknown_ca ({TLS_ALERT_UNKNOWN_CA}). Its alerts: {alerts}."
+    return None
 
 
 def wait_for_server_hellos(handshakes: dict, offers: dict, pause, seconds: float = SERVER_HELLO_WAIT_SECONDS) -> None:
@@ -321,11 +382,12 @@ def connection_failure(handshakes: dict, offers: dict, hybrid_support: str | Non
     return None
 
 
-def ca_file_with_test_root(directory) -> str:
-    """A CA file in directory with the CA certificates of certifi and a new root certificate.
+def ca_file_with_test_root(directory, with_certifi: bool = True) -> str:
+    """A CA file in directory with the CA certificates of certifi (with_certifi) and a new root certificate.
 
     The private key of the new root is not kept, so the root cannot sign a certificate, and no default CA store has
-    it. A connection that trusts the new root used the file.
+    it. A connection that trusts the new root used the file. With only the new root, no certificate of a server
+    has a chain to the file.
     """
     # cryptography comes with the test requirements (pyjwt[crypto])
     from cryptography import x509
@@ -348,8 +410,13 @@ def ca_file_with_test_root(directory) -> str:
         .sign(key, hashes.SHA256())
     )
     path = os.path.join(directory, "ca.pem")
-    with open(certifi.where(), "rb") as bundle, open(path, "wb") as ca_file:
-        ca_file.write(bundle.read() + b"\n" + root.public_bytes(serialization.Encoding.PEM))
+    bundle = b""
+    if with_certifi:
+        with open(certifi.where(), "rb") as certifi_file:
+            bundle = certifi_file.read() + b"\n"
+    # A new file: open() fails when the path exists
+    with open(path, "xb") as ca_file:
+        ca_file.write(bundle + root.public_bytes(serialization.Encoding.PEM))
     return path
 
 
@@ -514,6 +581,19 @@ def error_chain(ex: BaseException | None) -> list[str]:
     return chain
 
 
+def pause_for(client_mode: str, call):
+    """A function that waits for its argument in seconds and lets the client of client_mode go on."""
+
+    def pause(seconds: float) -> None:
+        if client_mode == "sync":
+            time.sleep(seconds)
+        else:
+            # The tasks of the async client run only while the loop of the test runs
+            call(asyncio.sleep, seconds)
+
+    return pause
+
+
 @pytest.mark.pq_tls
 @pytest.mark.parametrize("tls_options", CLOUD_TLS_OPTIONS)
 def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factory, call, monkeypatch, record_property, tmp_path):
@@ -550,13 +630,7 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
         # Close them, so that the client opens a new TLS connection.
         httputil.default_pool_manager().clear()
 
-    def pause(seconds: float) -> None:
-        if client_mode == "sync":
-            time.sleep(seconds)
-        else:
-            # The tasks of the async client run only while the loop of the test runs
-            call(asyncio.sleep, seconds)
-
+    pause = pause_for(client_mode, call)
     error = []
     result = pinged = None
     tunnels: list = []
@@ -631,3 +705,44 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     failure = failure or option_failure(tls_options, {**offers, **handshakes}, tunnels, shared_pool_size, ca_file, test_config.host)
     if failure:
         pytest.fail(failure, pytrace=False)
+
+
+def test_cloud_tls_ca_cert_refused(request, client_mode, client_factory, call, monkeypatch, tmp_path):
+    """With a ca_cert file that has only a new root, the client refuses the certificate of Cloud: each TLS connection
+    to Cloud that reads a ServerHello sends the alert unknown_ca and no Finished, and the query fails.
+
+    The case ca_cert of test_cloud_tls_key_exchange checks the CA certificates that each connection loaded. A client
+    that also trusts other CA certificates, for example its defaults or a CA directory, which OpenSSL loads only when
+    it needs a certificate, can pass that check. With this file, such a client accepts the certificate of Cloud and
+    fails. The test judges by the TLS messages of the client, not by the error of the query.
+    """
+    test_config = request.getfixturevalue("test_config")
+    if not test_config.cloud:
+        pytest.skip("Requires ClickHouse Cloud")
+    ca_file = ca_file_with_test_root(tmp_path, with_certifi=False)
+    recorded = record_trust(monkeypatch, test_config.host)
+    if client_mode == "sync":
+        # A client that uses the shared pool in place of its own must open a new connection, which the test records
+        httputil.default_pool_manager().clear()
+    pause = pause_for(client_mode, call)
+    query_failed = False
+    # The logs and the error messages of a failed connection can show the host.
+    log_threshold = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        try:
+            client = client_factory(interface="https", ca_cert=ca_file)
+            call(client.command, "SELECT 1")
+        except Exception:  # noqa: BLE001
+            query_failed = True
+        pause(LATE_CONNECTION_WAIT_SECONDS)
+        wait_for_trust_decisions(recorded, pause)
+    finally:
+        logging.disable(log_threshold)
+    if client_mode == "sync":
+        httputil.default_pool_manager().clear()
+    failure = ca_refusal_failure(dict(recorded))
+    if failure:
+        pytest.fail(failure, pytrace=False)
+    if not query_failed:
+        pytest.fail("The query passed with a ca_cert file that has only a new root.", pytrace=False)

@@ -1,5 +1,4 @@
 import contextlib
-import re
 import socket
 import ssl
 import threading
@@ -22,8 +21,10 @@ from tests.integration_tests.test_tls import (
     HELLO_RETRY_REQUEST_RANDOM,
     HYBRID_GROUP,
     HYBRID_KEX_DEFAULT_SINCE,
+    TLS_ALERT_UNKNOWN_CA,
     ca_cert_failure,
     ca_file_with_test_root,
+    ca_refusal_failure,
     cert_dir,
     cloud_location,
     connect_proxy,
@@ -33,8 +34,10 @@ from tests.integration_tests.test_tls import (
     handshake_failure,
     option_failure,
     record_tls,
+    record_trust,
     server_hello,
     wait_for_server_hellos,
+    wait_for_trust_decisions,
 )
 
 TEST_CA = f"{cert_dir}ca.crt"
@@ -291,10 +294,16 @@ def test_option_failure(tls_options, ca_files, tunnels, shared_pool_size, expect
 
 
 def test_ca_file_with_test_root(tmp_path):
-    """The file has the CA certificates of certifi and one more."""
-    loaded = set(tls_context(ca_file_with_test_root(tmp_path)).get_ca_certs(binary_form=True))
+    """The file has the CA certificates of certifi and one more, or only the one more."""
+    for name in ("with_certifi", "root_only"):
+        (tmp_path / name).mkdir()
+    loaded = set(tls_context(ca_file_with_test_root(tmp_path / "with_certifi")).get_ca_certs(binary_form=True))
     from_certifi = set(tls_context(certifi.where()).get_ca_certs(binary_form=True))
     assert from_certifi < loaded and len(loaded - from_certifi) == 1
+    root_only = set(tls_context(ca_file_with_test_root(tmp_path / "root_only", with_certifi=False)).get_ca_certs(binary_form=True))
+    assert len(root_only) == 1 and not root_only & from_certifi
+    # Each call makes a new root
+    assert root_only != loaded - from_certifi
 
 
 def hello_retry_request(*extensions: tuple[int, bytes]) -> bytes:
@@ -632,6 +641,90 @@ def test_wait_for_server_hellos():
     assert 0.2 <= time.monotonic() - start < 2
 
 
+@pytest.mark.parametrize("transport", ["memory", "socket"])
+@pytest.mark.parametrize("trusted", ["server_ca", "new_root"])
+def test_record_trust(monkeypatch, tmp_path, transport, trusted):
+    """The recorder of the refusal test sees whether the client accepted the certificate of a local server: a Finished
+    and no alert when the client trusts the CA of the server, the alert unknown_ca and no Finished when it trusts only
+    a new root. The memory transport goes through wrap_bio (the async client), the socket transport through
+    wrap_socket (the sync client)."""
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    ca_file = TEST_CA if trusted == "server_ca" else ca_file_with_test_root(tmp_path, with_certifi=False)
+    client_context = ssl.create_default_context(cafile=ca_file)
+    recorded = []
+
+    def record():
+        recorded.append(record_trust(monkeypatch, "server1.clickhouse.test"))
+
+    with contextlib.ExitStack() as stack:
+        if trusted == "server_ca":
+            local_handshake(transport, server_context, client_context, "server1.clickhouse.test", stack, record)
+        else:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                local_handshake(transport, server_context, client_context, "server1.clickhouse.test", stack, record)
+    (events,) = recorded
+    if trusted == "server_ca":
+        assert list(events.values()) == [{"server_hello": True, "alerts": [], "finished": True}]
+        assert "accepted the certificate" in ca_refusal_failure(events)
+    else:
+        assert list(events.values()) == [{"server_hello": True, "alerts": [TLS_ALERT_UNKNOWN_CA], "finished": False}]
+        assert ca_refusal_failure(events) is None
+
+
+def trust(server_hello: bool, alerts: tuple = (), finished: bool = False) -> dict:
+    return {"server_hello": server_hello, "alerts": list(alerts), "finished": finished}
+
+
+@pytest.mark.parametrize(
+    "events, expected",
+    [
+        ([trust(True, (TLS_ALERT_UNKNOWN_CA,))], None),
+        ([trust(True, (TLS_ALERT_UNKNOWN_CA,)), trust(True, (TLS_ALERT_UNKNOWN_CA,))], None),
+        # A connection that the client ended before its ServerHello made no decision
+        ([trust(False), trust(True, (TLS_ALERT_UNKNOWN_CA,))], None),
+        ([], "No TLS connection to Cloud read a ServerHello"),
+        ([trust(False)], "No TLS connection to Cloud read a ServerHello"),
+        ([trust(True, finished=True)], "accepted the certificate"),
+        ([trust(True, (TLS_ALERT_UNKNOWN_CA,)), trust(True, finished=True)], "accepted the certificate"),
+        # A Finished with no ServerHello is still a Finished
+        ([trust(False, finished=True), trust(True, (TLS_ALERT_UNKNOWN_CA,))], "accepted the certificate"),
+        ([trust(True)], "Its alerts: none"),
+        # bad_certificate and handshake_failure are other refusals: not of the CA
+        ([trust(True, (42,))], "Its alerts: 42"),
+        ([trust(True, (TLS_ALERT_UNKNOWN_CA,)), trust(True, (40,))], "Its alerts: 40"),
+    ],
+)
+def test_ca_refusal_failure(events, expected):
+    failure = ca_refusal_failure({f"connection {index}": event for index, event in enumerate(events)})
+    if expected is None:
+        assert failure is None
+    else:
+        assert failure is not None and expected in failure
+
+
+def test_wait_for_trust_decisions():
+    """The refusal test waits while a connection has sent no alert and no Finished, and no longer."""
+    events, pauses = {"connection": trust(True)}, []
+
+    def pause(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 3:
+            events["connection"]["alerts"].append(TLS_ALERT_UNKNOWN_CA)
+
+    wait_for_trust_decisions(events, pause)
+    assert len(pauses) == 3
+    pauses.clear()
+    wait_for_trust_decisions(events, pause)
+    assert pauses == []
+    wait_for_trust_decisions({"connection": trust(True, finished=True)}, pause)
+    assert pauses == []
+    # A connection that decides nothing: the wait ends at its time limit
+    start = time.monotonic()
+    wait_for_trust_decisions({"connection": trust(False)}, lambda seconds: time.sleep(seconds), seconds=0.2)
+    assert 0.2 <= time.monotonic() - start < 2
+
+
 def pq_tls_report(when: str, outcome: str, properties: list) -> SimpleNamespace:
     """A test report of the Cloud TLS test, as the PQ-TLS summary reads it."""
     name = "test_cloud_tls_key_exchange[sync-default]"
@@ -732,27 +825,50 @@ def test_cloud_location(host, location):
     assert cloud_location(host) == location
 
 
-def test_error_chain():
+@pytest.mark.parametrize("kind", ["http_answer", "certificate_name"])
+def test_error_chain(kind):
     """The failure message of the Cloud test has the exception classes and the OpenSSL reasons only, not the texts
-    of the exceptions, which can name the host or contain text of a server."""
-    secret = "user_13@corp.example.com"
-    client_in, client_out = ssl.MemoryBIO(), ssl.MemoryBIO()
-    client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
-    with pytest.raises(ssl.SSLWantReadError):
-        client.do_handshake()
-    # A plain HTTP answer to the ClientHello
-    client_in.write(f"HTTP/1.1 400 Bad Request\r\nX-Text: {secret}\r\n\r\n".encode())
-    try:
-        try:
+    of the exceptions, which can name the host or contain text of a server.
+
+    The reason is the one that the runtime reports. For the HTTP answer, OpenSSL 3.0 reports WRONG_VERSION_NUMBER,
+    and the OpenSSL 3.5 of Ubuntu 26.04 reports RECORD_LAYER_FAILURE, which Python 3.12 and earlier do not know:
+    their reason is None. Every runtime knows the reason of the certificate error, whose text names the host.
+    """
+    secret = "user13.corp.example.com"
+    if kind == "http_answer":
+        client_in, client_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
+        with pytest.raises(ssl.SSLWantReadError):
             client.do_handshake()
+        # A plain HTTP answer to the ClientHello
+        client_in.write(f"HTTP/1.1 400 Bad Request\r\nX-Text: {secret}\r\n\r\n".encode())
+        handshake = client.do_handshake
+    else:
+        # The certificate of the server is for server1.clickhouse.test, and the client connects to the secret name
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+        bios = [ssl.MemoryBIO() for _ in range(4)]
+        server = server_context.wrap_bio(bios[2], bios[3], server_side=True)
+        client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(bios[0], bios[1], server_hostname=secret)
+
+        def handshake():
+            handshake_in_memory(client, server, *bios)
+
+    with pytest.raises(MaxRetryError) as raised:
+        try:
+            handshake()
         except ssl.SSLError as ex:
             # urllib3 keeps the error of the connection in the reason of its MaxRetryError, with the host in its text
             raise MaxRetryError(None, f"https://{secret}/", reason=OSError(secret)) from ex
-    except MaxRetryError as ex:
-        chain = error_chain(ex)
-    assert chain[0] == "MaxRetryError"
-    assert re.fullmatch(r"SSLError:[A-Z0-9_]+", chain[1])
-    assert len(chain) == 2
+    cause = raised.value.__cause__
+    if kind == "certificate_name":
+        assert type(cause) is ssl.SSLCertVerificationError and cause.reason == "CERTIFICATE_VERIFY_FAILED"
+        assert secret in cause.verify_message
+    else:
+        assert type(cause) is ssl.SSLError
+    expected = f"{type(cause).__name__}:{cause.reason}" if cause.reason else type(cause).__name__
+    chain = error_chain(raised.value)
+    assert chain == ["MaxRetryError", expected]
     assert "example" not in " ".join(chain)
 
 
