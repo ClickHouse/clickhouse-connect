@@ -1,8 +1,10 @@
+import asyncio
 import logging
 import os
 import platform
 import re
 import ssl
+import time
 
 import pytest
 
@@ -44,6 +46,9 @@ HYBRID_KEX_DEFAULT_SINCE = {(3, 5): (3, 5, 0)}
 # or "OpenSSL 1.1.1k  FIPS 25 Mar 2021". Development and pre-release builds, builds with other text, forks and other
 # TLS libraries (LibreSSL, BoringSSL, AWS-LC) do not match.
 OPENSSL_RELEASE = re.compile(r"OpenSSL (\d+)\.(\d+)\.(\d+)[a-z]{0,2}(?: +FIPS)? +\d{1,2} [A-Za-z]{3} \d{4}")
+# The seconds that the Cloud test waits after its query, so that it also checks a connection that the client starts
+# after the query ends (in the background)
+LATE_CONNECTIONS = 0.5
 
 
 def test_basic_tls(client_factory, call):
@@ -259,7 +264,8 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     A Cloud service that selects a classical group fails the test. Each client offer must include the classical
     fallback X25519. The expected hybrid support of the runtime comes from HYBRID_KEX_DEFAULT_SINCE: a runtime
     marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
-    fails. The Cloud job fails when the test does not pass with a hybrid handshake.
+    fails. Each TLS connection to Cloud is checked, also one that starts in LATE_CONNECTIONS after the query.
+    The Cloud job fails when the test does not pass with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
@@ -279,6 +285,11 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     try:
         client = client_factory(interface="https")
         result = call(client.command, "SELECT 1")
+        if client_mode == "sync":
+            time.sleep(LATE_CONNECTIONS)
+        else:
+            # The tasks of the async client run only while the loop of the test runs
+            call(asyncio.sleep, LATE_CONNECTIONS)
     except Exception as ex:  # noqa: BLE001
         error = error_chain(ex)
     finally:
