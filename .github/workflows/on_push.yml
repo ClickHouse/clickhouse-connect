@@ -437,6 +437,7 @@ jobs:
       - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
         run: pip install -e . --no-deps
       - name: Run tests
+        id: tests
         env:
           CLICKHOUSE_CONNECT_TEST_FUZZ: 10
           CLICKHOUSE_CONNECT_TEST_CLOUD: 'True'
@@ -444,6 +445,20 @@ jobs:
           CLICKHOUSE_CONNECT_TEST_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT_PROD }}
           CLICKHOUSE_CONNECT_TEST_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT_PROD }}
           CLICKHOUSE_CONNECT_TEST_JWT_PRIVATE_KEY: ${{ secrets.CLICKHOUSE_CONNECT_TEST_JWT_PRIVATE_KEY }}
-          CH_EXPECT_HYBRID_KEX: ${{ vars.CH_EXPECT_HYBRID_KEX }}
           SQLALCHEMY_SILENCE_UBER_WARNING: 1
-        run: pytest -n 4 tests/integration_tests
+        run: |
+          set -o pipefail
+          pytest -n 4 tests/integration_tests | tee "$RUNNER_TEMP/cloud-tests.log"
+      - name: Check the TLS key exchange
+        # test_cloud_tls_key_exchange prints a PQ-TLS line for each handshake. A skipped, renamed or
+        # deselected test prints none, so it must not leave the job green.
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        run: |
+          status=0
+          for client in sync async; do
+            if ! grep -Eq "^PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes .* client=${client}\$" "$RUNNER_TEMP/cloud-tests.log"; then
+              echo "::error::No hybrid TLS 1.3 handshake was reported for the ${client} client"
+              status=1
+            fi
+          done
+          exit "$status"

@@ -162,16 +162,15 @@ def error_chain(ex: BaseException | None) -> list[str]:
 
 
 def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monkeypatch, record_property):
-    """The default TLS settings complete a TLS 1.3 handshake with Cloud, with X25519MLKEM768 or X25519.
+    """The default TLS settings complete a TLS 1.3 handshake with Cloud, with the hybrid X25519MLKEM768 group.
 
-    Cloud is rolling out X25519MLKEM768 with X25519 as the fallback, so only CH_EXPECT_HYBRID_KEX=1
-    requires the hybrid key exchange. Set it only when the service is known to be hybrid.
+    A Cloud service that selects a classical group fails the test. A runtime without X25519MLKEM768 (OpenSSL
+    older than 3.5) skips the group check, and the Cloud job fails when no hybrid handshake is reported.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
     if not test_config.cloud:
         pytest.skip("Requires ClickHouse Cloud")
-    strict = coerce_bool(os.environ.get("CH_EXPECT_HYBRID_KEX", "False"))
     handshakes = record_tls(monkeypatch, test_config.host)
     if client_mode == "sync":
         # A sync client uses the shared pool, which keeps the connections of the session client.
@@ -200,16 +199,17 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         record_property(
             "pq_tls",
             f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support} "
-            f"stack={stack} cloud={location} strict={int(strict)} client={client_mode}",
+            # strict=1: the group check is always on. The other ClickHouse clients log the same fields.
+            f"stack={stack} cloud={location} strict=1 client={client_mode}",
         )
     # Outside of the except block, so the failure does not keep the original exception
     if error:
         pytest.fail(f"The connection or the query failed: {' <- '.join(error)}", pytrace=False)
-    assert result == 1
+    # Not an assert: pytest prints both sides of a failed comparison, and the response can contain server text
+    if result != 1:
+        pytest.fail("SELECT 1 did not return 1", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
-    assert {group for _, group in handshakes.values()} <= {HYBRID_GROUP, "X25519"}
-    if strict:
-        if hybrid_support != "yes":
-            pytest.skip(f"CH_EXPECT_HYBRID_KEX needs OpenSSL 3.5 or later, found {stack}")
-        assert {group for _, group in handshakes.values()} == {HYBRID_GROUP}
+    if hybrid_support != "yes":
+        pytest.skip(f"X25519MLKEM768 needs OpenSSL 3.5 or later, found {stack}")
+    assert {group for _, group in handshakes.values()} == {HYBRID_GROUP}
