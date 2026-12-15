@@ -12,6 +12,9 @@ from clickhouse_connect.driver.binding import bind_query, finalize_query
 from clickhouse_connect.driver.exceptions import ProgrammingError
 from tests.unit_tests.test_driver.test_named_tuple_binding import NAMED, SHAPES, VALUE
 
+# Client-side binding writes a Map as a map() call. Server-side binding sends the text form.
+CLIENT_MAP_LITERALS = {"{'user_1':(13, 79)}": "map('user_1', (13, 79))"}
+
 
 @pytest.mark.parametrize(
     ("type_name", "value", "expected"), [case for case in SHAPES if case[0].startswith(("Tuple", "Array", "Nullable", "Map"))]
@@ -33,10 +36,10 @@ def test_typed_named_tuple_parameters(type_name, value, expected, server_side):
         if server_side:
             assert bind_query(sql, bound)[1] == {"param_p": expected}
         else:
-            expected_literal = "NULL" if value is None else expected
+            expected_literal = "NULL" if value is None else CLIENT_MAP_LITERALS.get(expected, expected)
             assert finalize_query(sql, bound) == f"SELECT {expected_literal} AS `anon_1`"
         assert parameters == {"p": value}
-        expected_literal = "NULL" if value is None else expected
+        expected_literal = "NULL" if value is None else CLIENT_MAP_LITERALS.get(expected, expected)
         assert str(statement.compile(dialect=dialect, compile_kwargs={"literal_binds": True})) == f"SELECT {expected_literal} AS `anon_1`"
     finally:
         common.set_setting("dict_parameter_format", previous)
@@ -63,9 +66,9 @@ def test_generic_array_named_tuples(dimensions):
     ("sibling_type", "sibling", "literal"),
     [
         ("Array(UInt8)", [13], "[13]"),
-        ("Map(String, UInt8)", {"user_1": 13}, "{'user_1':13}"),
+        ("Map(String, UInt8)", {"user_1": 13}, "map('user_1', 13)"),
         ("Nullable(Tuple(key UInt8))", None, "NULL"),
-        ("Map(String, Tuple(key UInt8))", {"user_1": {"key": 13}}, "{'user_1':(13)}"),
+        ("Map(String, Tuple(key UInt8))", {"user_1": {"key": 13}}, "map('user_1', (13))"),
     ],
 )
 def test_generic_array_named_tuple_keeps_container_shape(named, value_as_dict, sibling_type, sibling, literal):
@@ -122,11 +125,12 @@ def test_typed_map_preserves_datetime64_fraction(server_side):
             cursor, str(compiled), {"p": value}, SimpleNamespace(compiled=compiled, execution_options={}, invoked_statement=statement)
         )
         sql, bound = cursor.execute.call_args.args
+        client_expected = "map('user_1', '2024-06-13 07:08:09.123456')"
         if server_side:
             assert bind_query(sql, bound)[1] == {"param_p": expected}
         else:
-            assert finalize_query(sql, bound) == f"SELECT {expected} AS `anon_1`"
-        assert str(statement.compile(dialect=dialect, compile_kwargs={"literal_binds": True})) == f"SELECT {expected} AS `anon_1`"
+            assert finalize_query(sql, bound) == f"SELECT {client_expected} AS `anon_1`"
+        assert str(statement.compile(dialect=dialect, compile_kwargs={"literal_binds": True})) == f"SELECT {client_expected} AS `anon_1`"
     finally:
         common.set_setting("dict_parameter_format", previous)
 

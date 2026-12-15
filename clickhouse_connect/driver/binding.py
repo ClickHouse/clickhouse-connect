@@ -800,7 +800,7 @@ def _splice_binary_binds(query: str, binary_binds: dict[str, Any], client_params
     # Markers are located after client-side formatting, by the token rules of the server, so a
     # marker inside a bound value is inside its quoted string and stays data.
     if client_params:
-        query = query % {k: format_query_value(v, server_tz) for k, v in client_params.items()}
+        query = _format_client_params(query, client_params, server_tz)
     keys = sorted(binary_binds, key=len, reverse=True)
     candidates: list[tuple[int, str]] = []
     for key in keys:
@@ -994,9 +994,105 @@ def finalize_query(query: str, parameters: Sequence | dict[str, Any] | None, ser
     query = query.rstrip(";")
     if not parameters:
         return query
+    return _format_client_params(query, parameters, server_tz)
+
+
+# A %-format conversion or a %% escape
+_percent_spec_re = re.compile(r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[diouxXeEfFgGcrsa%]")
+
+
+def _next_significant_token(query: str, index: int, heredoc_ends: dict[str, int]) -> tuple[int, int, int]:
+    """The kind, start and end of the next token that is not trivia; INVALID at the end of the query."""
+    while index < len(query):
+        token, token_end = _next_sql_token(query, index, heredoc_ends)
+        if token != _SQL_TOKEN_TRIVIA:
+            return token, index, token_end
+        index = token_end
+    return _SQL_TOKEN_INVALID, index, index
+
+
+def _insert_target_end(query: str, index: int, heredoc_ends: dict[str, int]) -> int:
+    """The end of the target after INSERT INTO, read as the server reads it: an optional TABLE, then FUNCTION and
+    the function name, or [db.]table. Keywords are not reserved, so the names may be SELECT, VALUES or FORMAT."""
+    token, start, end = _next_significant_token(query, index, heredoc_ends)
+    if token == _SQL_TOKEN_WORD and query[start:end].upper() == "TABLE":
+        token, start, end = _next_significant_token(query, end, heredoc_ends)
+    function = token == _SQL_TOKEN_WORD and query[start:end].upper() == "FUNCTION"
+    if function:
+        token, start, end = _next_significant_token(query, end, heredoc_ends)
+    if token not in (_SQL_TOKEN_WORD, _SQL_TOKEN_OTHER):
+        return -1
+    if function:
+        return end
+    dot, dot_start, dot_end = _next_significant_token(query, end, heredoc_ends)
+    if dot == _SQL_TOKEN_OTHER and query[dot_start:dot_end] == ".":
+        token, start, end = _next_significant_token(query, dot_end, heredoc_ends)
+        if token not in (_SQL_TOKEN_WORD, _SQL_TOKEN_OTHER):
+            return -1
+    return end
+
+
+def _insert_values_start(query: str) -> int:
+    """Where the data of a leading INSERT ... VALUES or FORMAT Values starts; -1 for any other statement."""
+    if not _query_is_insert(query):
+        return -1
+    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query)} if "$" in query else {}
+    index, depth, into, previous = 0, 0, False, ""
+    while index < len(query):
+        token, token_end = _next_sql_token(query, index, heredoc_ends)
+        if token == _SQL_TOKEN_INVALID:
+            return -1
+        if token == _SQL_TOKEN_OPEN_PAREN:
+            depth += 1
+        elif token == _SQL_TOKEN_CLOSE_PAREN:
+            depth = max(0, depth - 1)
+        elif token == _SQL_TOKEN_WORD and not depth:
+            word = query[index:token_end].upper()
+            if not into:
+                if word == "INSERT" and _next_keyword_is_into(query, token_end, heredoc_ends):
+                    into = True
+                    _, _, into_end = _next_significant_token(query, token_end, heredoc_ends)
+                    token_end = _insert_target_end(query, into_end, heredoc_ends)
+                    if token_end < 0:
+                        return -1
+            elif word == "VALUES":
+                return token_end
+            elif word in ("SELECT", "WITH") or previous == "FORMAT":
+                return -1
+            previous = word
+        index = token_end
+    return -1
+
+
+def _format_client_params(query: str, parameters: Sequence | dict[str, Any], server_tz: tzinfo | None) -> str:
+    """`query % parameters` with each value formatted. In the data of an INSERT ... VALUES a dict stays
+    a Map literal, which the Values format types from its column; elsewhere it is a map() call."""
+    if not hasattr(parameters, "items"):
+        parameters = list(parameters)
+    values = parameters.values() if hasattr(parameters, "items") else parameters
+    holds_map = common.get_setting("dict_parameter_format") == "map" and any(_holds_dict(v) for v in values)
+    # Only a dict's form depends on where it lands, so other queries skip the SQL scan
+    start = _insert_values_start(query) if holds_map else -1
     if hasattr(parameters, "items"):
-        return query % {k: format_query_value(v, server_tz) for k, v in parameters.items()}
-    return query % tuple(format_query_value(v, server_tz) for v in parameters)
+
+        def formatted(map_literal: bool) -> dict[str, Any]:
+            return {k: format_query_value(v, server_tz, map_literal) for k, v in parameters.items()}
+
+        if start < 0:
+            return query % formatted(False)
+        return query[:start] % formatted(False) + query[start:] % formatted(True)
+    if start < 0:
+        return query % tuple(format_query_value(v, server_tz) for v in parameters)
+    head, data = query[:start], query[start:]
+    split = sum(1 for spec in _percent_spec_re.findall(head) if spec != "%%")
+    head_values = tuple(format_query_value(v, server_tz) for v in parameters[:split])
+    return head % head_values + data % tuple(format_query_value(v, server_tz, True) for v in parameters[split:])
+
+
+def _holds_dict(value: Any) -> bool:
+    if isinstance(value, dict):
+        return True
+    return isinstance(value, (list, tuple)) and any(_holds_dict(item) for item in value)
 
 
 # Cached because containers unwrap the same element type for every value
@@ -1349,11 +1445,12 @@ def escape_bytes(value):
     return "".join([_BYTE_ESCAPES[b] for b in value])
 
 
-def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
+def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc, map_literal: bool = False):
     """
     Format Python values in a ClickHouse query
     :param value: Python object
     :param server_tz: Server timezone for adjusting datetime values
+    :param map_literal: Write a dict as a {} Map literal instead of a map() call
     :return: Literal string for python value
     """
     if value is None:
@@ -1376,16 +1473,20 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     if isinstance(value, (time, timedelta)):
         return f"'{_format_time_of_day(value)}'"
     if isinstance(value, list):
-        return f"[{', '.join(str_query_value(x, server_tz) for x in value)}]"
+        return f"[{', '.join(str_query_value(x, server_tz, map_literal) for x in value)}]"
     if isinstance(value, tuple):
-        return f"({', '.join(str_query_value(x, server_tz) for x in value)})"
+        return f"({', '.join(str_query_value(x, server_tz, map_literal) for x in value)})"
     if isinstance(value, dict):
         if common.get_setting("dict_parameter_format") == "json":
             return format_str(any_to_json(value).decode())
-        pairs = [str_query_value(k, server_tz) + ":" + str_query_value(v, server_tz) for k, v in value.items()]
-        return f"{{{', '.join(pairs)}}}"
+        if map_literal:
+            pairs = [str_query_value(k, server_tz, True) + ":" + str_query_value(v, server_tz, True) for k, v in value.items()]
+            return f"{{{', '.join(pairs)}}}"
+        # In SQL text "{" starts a query parameter, so a Map must be a map() call
+        items = [str_query_value(item, server_tz) for pair in value.items() for item in pair]
+        return f"map({', '.join(items)})"
     if isinstance(value, Enum):
-        return format_query_value(value.value, server_tz)
+        return format_query_value(value.value, server_tz, map_literal)
     if isinstance(value, (uuid.UUID, ipaddress.IPv4Address, ipaddress.IPv6Address)):
         return f"'{value}'"
     if isinstance(value, PurePath):
@@ -1393,8 +1494,8 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
     return value
 
 
-def str_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
-    return str(format_query_value(value, server_tz))
+def str_query_value(value: Any, server_tz: tzinfo | None = timezone.utc, map_literal: bool = False):
+    return str(format_query_value(value, server_tz, map_literal))
 
 
 def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_level: bool = True):
