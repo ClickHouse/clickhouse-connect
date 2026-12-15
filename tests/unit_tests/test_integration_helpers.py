@@ -8,7 +8,7 @@ import pytest
 from clickhouse_connect.driver.models import SettingDef
 from tests.integration_tests.conftest import nullable_tuple_settings
 from tests.integration_tests.test_http_retries import _RetryHandler, _RetryProxy
-from tests.integration_tests.test_tls import expected_hybrid_support
+from tests.integration_tests.test_tls import HYBRID_GROUP, expected_hybrid_support, handshake_failure
 
 
 @pytest.mark.parametrize("value", ["0", "1"])
@@ -91,6 +91,7 @@ def test_retry_proxy_query_release_timeout(monkeypatch):
         ("OpenSSL 3.4.3 30 Sep 2025", (3, 4, 0, 3, 0), "no:openssl<3.5.0"),
         ("OpenSSL 3.0.22 25 Aug 2026", (3, 0, 0, 22, 0), "no:openssl<3.5.0"),
         ("OpenSSL 1.1.1w  11 Sep 2023", (1, 1, 1, 23, 15), "no:openssl<3.5.0"),
+        ("OpenSSL 1.1.1za  26 Jun 2024", (1, 1, 1, 27, 15), "no:openssl<3.5.0"),
         ("OpenSSL 3.0.0 7 sep 2021", (3, 0, 0, 0, 0), "no:openssl<3.5.0"),
         ("OpenSSL 1.1.1k  FIPS 25 Mar 2021", (1, 1, 1, 11, 15), "no:openssl<3.5.0"),
         ("OpenSSL 1.1.1g FIPS  21 Apr 2020", (1, 1, 1, 7, 15), "no:openssl<3.5.0"),
@@ -125,3 +126,33 @@ def test_expected_hybrid_support_backport(version_text, version_info, expected):
     """A backport to an older release line is an entry for that line, not a lower threshold for all lines."""
     table = {(3, 0): (3, 0, 30), (3, 5): (3, 5, 0)}
     assert expected_hybrid_support(version_text, version_info, table) == expected
+
+
+HYBRID_OFFER = (HYBRID_GROUP, "X25519", "secp256r1")
+CLASSICAL_OFFER = ("X25519", "secp256r1")
+
+
+@pytest.mark.parametrize(
+    "hybrid_support, group, offered, expected",
+    [
+        ("yes", HYBRID_GROUP, HYBRID_OFFER, None),
+        ("yes", "X25519", HYBRID_OFFER, "Cloud selected X25519: the service does not negotiate X25519MLKEM768 yet."),
+        ("yes", "X25519", CLASSICAL_OFFER, "The client did not offer X25519MLKEM768 with "),
+        ("yes", HYBRID_GROUP, (HYBRID_GROUP,), "The client did not offer X25519 with "),
+        ("yes", HYBRID_GROUP, (), "it offered no groups read."),
+        ("no:openssl<3.5.0", "X25519", CLASSICAL_OFFER, None),
+        ("no:openssl<3.5.0", "secp256r1", CLASSICAL_OFFER, "Cloud selected secp256r1 with "),
+        ("no:openssl<3.5.0", HYBRID_GROUP, HYBRID_OFFER, "The client offered X25519MLKEM768 with "),
+        ("no:openssl<3.5.0", "X25519", ("secp256r1",), "The client did not offer X25519 with "),
+        # A runtime that the table cannot place fails, also with a classical or an empty offer
+        (None, "X25519", CLASSICAL_OFFER, "cannot place 'LibreSSL 3.8.2'"),
+        (None, HYBRID_GROUP, HYBRID_OFFER, "cannot place 'LibreSSL 3.8.2'"),
+        (None, "X25519", (), "cannot place 'LibreSSL 3.8.2'"),
+    ],
+)
+def test_handshake_failure(hybrid_support, group, offered, expected):
+    failure = handshake_failure(hybrid_support, group, offered, "LibreSSL 3.8.2 Python 3.12", "LibreSSL 3.8.2")
+    if expected is None:
+        assert failure is None
+    else:
+        assert failure is not None and expected in failure

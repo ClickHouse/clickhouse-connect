@@ -204,12 +204,42 @@ def expected_hybrid_support(version_text: str, version_info: tuple, table: dict 
     line = release[:2]
     if line in table:
         since = table[line]
+        if release >= since:
+            return "yes"
     elif line > max(table):
         return "yes"
     else:
-        # The first release with the group of the next line in the table
+        # A line that is earlier than the latest line in the table, and not in it, has no release with the group.
+        # The reason names the first release with the group of the next line in the table.
         since = table[min(entry for entry in table if entry > line)]
-    return "yes" if release >= since else f"no:openssl<{'.'.join(map(str, since))}"
+    return f"no:openssl<{'.'.join(map(str, since))}"
+
+
+def handshake_failure(hybrid_support: str | None, group: str, offered: tuple[str, ...], stack: str, version_text: str) -> str | None:
+    """Why one handshake of the Cloud test fails, or None when it passes.
+
+    group is the group that Cloud selected, and offered are the groups of the client's ClientHello. The messages
+    show group names only: they come from TLS_GROUPS or are code points.
+    """
+    offer = ", ".join(offered) or "no groups read"
+    if hybrid_support is None:
+        return (
+            f"OPENSSL_RELEASE and HYBRID_KEX_DEFAULT_SINCE cannot place {version_text!r}: the client offered {offer}, "
+            f"Cloud selected {group}. Update them."
+        )
+    if "X25519" not in offered:
+        return f"The client did not offer X25519 with {stack}, it offered {offer}. Check its TLS settings."
+    if hybrid_support == "yes":
+        if HYBRID_GROUP not in offered:
+            return f"The client did not offer {HYBRID_GROUP} with {stack}, it offered {offer}. Check its TLS settings and HYBRID_KEX_DEFAULT_SINCE."
+        if group != HYBRID_GROUP:
+            return f"Cloud selected {group}: the service does not negotiate {HYBRID_GROUP} yet."
+        return None
+    if HYBRID_GROUP in offered:
+        return f"The client offered {HYBRID_GROUP} with {stack}, it offered {offer}. Update HYBRID_KEX_DEFAULT_SINCE."
+    if group != "X25519":
+        return f"Cloud selected {group} with {stack}, expected X25519."
+    return None
 
 
 def error_chain(ex: BaseException | None) -> list[str]:
@@ -278,23 +308,8 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         pytest.fail("SELECT 1 did not return 1", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _, _ in handshakes.values()} == {"TLSv1.3"}
-    # Each connection on its own. The messages show group names only: they come from TLS_GROUPS or are code points.
+    # Each connection on its own
     for _, group, offered in handshakes.values():
-        offer = ", ".join(offered) or "no groups read"
-        if hybrid_support is None:
-            pytest.fail(
-                f"OPENSSL_RELEASE and HYBRID_KEX_DEFAULT_SINCE cannot place {ssl.OPENSSL_VERSION!r}: the client offered {offer}, "
-                f"Cloud selected {group}. Update them.",
-                pytrace=False,
-            )
-        assert "X25519" in offered, f"The client did not offer X25519 with {stack}, it offered {offer}. Check its TLS settings."
-        if hybrid_support == "yes":
-            assert HYBRID_GROUP in offered, (
-                f"The client did not offer {HYBRID_GROUP} with {stack}, it offered {offer}. Check its TLS settings and HYBRID_KEX_DEFAULT_SINCE."
-            )
-            assert group == HYBRID_GROUP, f"Cloud selected {group}: the service does not negotiate {HYBRID_GROUP} yet."
-        else:
-            assert HYBRID_GROUP not in offered, (
-                f"The client offered {HYBRID_GROUP} with {stack}, it offered {offer}. Update HYBRID_KEX_DEFAULT_SINCE."
-            )
-            assert group == "X25519", f"Cloud selected {group} with {stack}, expected X25519."
+        failure = handshake_failure(hybrid_support, group, offered, stack, ssl.OPENSSL_VERSION)
+        if failure:
+            pytest.fail(failure, pytrace=False)
