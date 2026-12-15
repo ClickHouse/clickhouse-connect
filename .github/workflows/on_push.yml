@@ -451,7 +451,7 @@ jobs:
           pytest -n 4 tests/integration_tests | tee "$RUNNER_TEMP/cloud-tests.log"
       - name: Check the TLS key exchange
         # test_cloud_tls_key_exchange prints a PQ-TLS line for each handshake and a PQ-TLS-RESULT line with its
-        # outcome. Each client, with each TLS options of the test, needs exactly one result, which passed, and only
+        # outcome. Each client, with each TLS option of the test, needs exactly one result, which passed, and only
         # hybrid TLS 1.3 handshakes on a runtime with hybrid support. A skipped, renamed, deselected or retried test
         # fails the job, and so does a result of a case that is not in the lists below (CLOUD_TLS_OPTIONS).
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
@@ -465,9 +465,9 @@ jobs:
               name="test_cloud_tls_key_exchange[${client}-${options}]"
               results=$(grep -aFc "PQ-TLS-RESULT ${name} " "$log" || true)
               passed=$(grep -aFc "PQ-TLS-RESULT ${name} passed" "$log" || true)
-              lines=$(grep -aF "PQ-TLS protocol=" "$log" | grep -aF " client=${client} options=${options}" || true)
+              lines=$(grep -aF "PQ-TLS protocol=" "$log" | grep -aE " client=${client} options=${options}( |$)" || true)
               total=$(printf '%s' "$lines" | grep -c "" || true)
-              hybrid=$(printf '%s' "$lines" | grep -Ec "PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes .* client=${client} options=${options}" || true)
+              hybrid=$(printf '%s' "$lines" | grep -Ec "PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes .* client=${client} options=${options}( |$)" || true)
               if [ "${results:-0}" -ne 1 ] || [ "${passed:-0}" -ne 1 ] || [ "$total" -eq 0 ] || [ "$hybrid" -ne "$total" ]; then
                 echo "::error::${name} did not pass once with a hybrid TLS 1.3 handshake on each connection"
                 status=1

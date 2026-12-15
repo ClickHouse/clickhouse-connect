@@ -1,5 +1,7 @@
 import asyncio
 import contextlib
+import datetime
+import hashlib
 import logging
 import os
 import platform
@@ -40,6 +42,8 @@ TLS_SERVER_HELLO = 2
 TLS_SUPPORTED_GROUPS = 10
 TLS_SUPPORTED_VERSIONS = 43
 TLS_KEY_SHARE = 51
+# The random of a HelloRetryRequest (RFC 8446, section 4.1.3), which has the message type of a ServerHello
+HELLO_RETRY_REQUEST_RANDOM = hashlib.sha256(b"HelloRetryRequest").digest()
 # Cloud service hosts are <id>.<region>.<provider>.clickhouse.cloud
 CLOUD_HOST = re.compile(r"[^.]+\.(?P<region>[^.]+)\.(?P<provider>[^.]+)\.clickhouse\.cloud")
 # The first release of each OpenSSL release line (major.minor) that offers X25519MLKEM768 by default. OpenSSL added
@@ -54,11 +58,12 @@ OPENSSL_RELEASE = re.compile(r"OpenSSL (\d+)\.(\d+)\.(\d+)[a-z]{0,2}(?: +FIPS)? 
 # the query ends (in the background)
 LATE_CONNECTION_WAIT_SECONDS = 0.5
 # Client options that select a TLS code path of their own, each with a value that works with Cloud. With each of
-# them, the sync client makes a pool of its own in place of the shared pool. The async client loads the CA file
-# into its TLS context for ca_cert, passes the server name with each request and its ping for server_host_name,
-# and makes the TLS connection inside the tunnel of the proxy for http_proxy and https_proxy. Not here: verify=False,
-# which would send the Cloud password with no certificate check, and client_cert, because Cloud has no client
-# certificate for the tests.
+# them, the sync client uses a pool of its own in place of the shared pool (for http_proxy, the one that it keeps for
+# the host and the proxy). The async client loads the CA file into its TLS context for ca_cert, passes the server
+# name with each request and its ping for server_host_name, and makes the TLS connection inside the tunnel of the
+# proxy for http_proxy and https_proxy. Not here: verify=False, which would send the Cloud password with no
+# certificate check; client_cert, because Cloud has no client certificate for the tests; a proxy URL with https://,
+# which needs a TLS proxy; and the native protocol (tcps), which has a Cloud job of its own.
 CLOUD_TLS_OPTIONS = ("default", "ca_cert", "server_host_name", "dedicated_pool", "http_proxy", "https_proxy")
 
 
@@ -125,8 +130,13 @@ def test_hybrid_tls_key_exchange(client_factory, call, monkeypatch):
     assert {connection.group() for connection in tls} == {"X25519MLKEM768"}
 
 
-def server_hello(message: bytes) -> tuple[str, str]:
-    """The TLS version and the key exchange group of a ServerHello handshake message."""
+def server_hello(message: bytes) -> tuple[str, str] | None:
+    """The TLS version and the key exchange group of a ServerHello handshake message.
+
+    None for a HelloRetryRequest: its group is the one that the server asks for, not the one of the handshake.
+    """
+    if message[6:38] == HELLO_RETRY_REQUEST_RANDOM:
+        return None
     version, group = int.from_bytes(message[4:6], "big"), None
     # Skip the handshake header, the version, the random, the session ID, the cipher suite and the compression method.
     position = 4 + 2 + 32
@@ -170,9 +180,11 @@ def client_hello_groups(message: bytes) -> tuple[str, ...]:
     return ()
 
 
-def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> tuple[dict, dict]:
-    """Record the TLS connections with server_hostname. The first dict maps a connection to the TLS version and the
-    key exchange group of its ServerHello, and the second maps it to the offered groups of its ClientHello.
+def record_tls(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> tuple[dict, dict]:
+    """Record the TLS connections with one of server_hostnames (a host name, or an address that a test dials).
+
+    The first dict maps a connection to the TLS version and the key exchange group of its ServerHello, and the
+    second maps it to the offered groups of its ClientHello.
 
     SSLSocket.group() exists only on Python 3.15 and later, so the version and the group come from the
     ServerHello, and the offered groups from the ClientHello, through the TLS message callback of the context
@@ -182,17 +194,20 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> tuple[d
     handshakes = {}
     offers = {}
     # The TLS layer can send the host name without its trailing dot
-    server_hostname = server_hostname.rstrip(".").lower()
+    names = {name.rstrip(".").lower() for name in server_hostnames}
 
     def on_message(connection, direction, _version, content_type, message_type, data):
-        if content_type != TLS_HANDSHAKE or (getattr(connection, "server_hostname", None) or "").rstrip(".").lower() != server_hostname:
+        if content_type != TLS_HANDSHAKE or server_name(connection) not in names:
             return
         if direction == "write" and message_type == TLS_CLIENT_HELLO:
             # After a HelloRetryRequest, the second ClientHello offers the same groups
             offers.setdefault(connection, client_hello_groups(data))
         elif direction == "read" and message_type == TLS_SERVER_HELLO:
-            # After a HelloRetryRequest, the second ServerHello replaces the first
-            handshakes[connection] = server_hello(data)
+            # Only the ServerHello that ends the key exchange: a connection that ends after a HelloRetryRequest has
+            # only its offer
+            record = server_hello(data)
+            if record:
+                handshakes[connection] = record
 
     for name in ("wrap_socket", "wrap_bio"):
         original = getattr(ssl.SSLContext, name)
@@ -203,6 +218,11 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> tuple[d
 
         monkeypatch.setattr(ssl.SSLContext, name, record)
     return handshakes, offers
+
+
+def server_name(connection) -> str:
+    """The server name of a TLS connection, or its address when the client dials one, without a trailing dot."""
+    return (getattr(connection, "server_hostname", None) or "").rstrip(".").lower()
 
 
 def expected_hybrid_support(version_text: str, version_info: tuple, table: dict = HYBRID_KEX_DEFAULT_SINCE) -> str | None:
@@ -274,6 +294,38 @@ def connection_failure(handshakes: dict, offers: dict, hybrid_support: str | Non
     return None
 
 
+def ca_file_with_test_root(directory) -> str:
+    """A CA file in directory with the CA certificates of certifi and a new root certificate.
+
+    The private key of the new root is not kept, so the root cannot sign a certificate, and no default CA store has
+    it. A connection that trusts the new root used the file.
+    """
+    # cryptography comes with the test requirements (pyjwt[crypto])
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "clickhouse-connect test root")])
+    key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.timezone.utc)
+    root = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    path = os.path.join(directory, "ca.pem")
+    with open(certifi.where(), "rb") as bundle, open(path, "wb") as ca_file:
+        ca_file.write(bundle.read() + b"\n" + root.public_bytes(serialization.Encoding.PEM))
+    return path
+
+
 def ca_cert_failure(connections, ca_file: str) -> str | None:
     """Why a TLS connection does not trust exactly the CA certificates of ca_file, or None when each one does.
 
@@ -287,18 +339,21 @@ def ca_cert_failure(connections, ca_file: str) -> str | None:
     return None
 
 
-def option_failure(tls_options: str, connections, tunnels: list, shared_pool_size: int, ca_file: str) -> str | None:
+def option_failure(tls_options: str, connections, tunnels: list, shared_pool_size: int, ca_file: str | None, host: str) -> str | None:
     """Why the client did not use its option of CLOUD_TLS_OPTIONS, or None when it did.
 
     connections are the TLS connections of record_tls, tunnels the tunnels of connect_proxy, and shared_pool_size
     the number of pools in the shared pool of the sync client after the test (0 for the async client). With ca_cert,
-    each connection must trust exactly the CA certificates of ca_file; with a proxy, each connection must go through
-    a tunnel; and with an option, the sync client must not use the shared pool, which has the default TLS settings.
+    each connection must trust exactly the CA certificates of ca_file; with server_host_name, each connection must
+    use host as its server name; with a proxy, each connection must go through a tunnel; and with an option, the
+    sync client must not use the shared pool, which has the default TLS settings.
     """
-    if tls_options == "ca_cert":
+    if tls_options == "ca_cert" and ca_file:
         failure = ca_cert_failure(connections, ca_file)
         if failure:
             return failure
+    if tls_options == "server_host_name" and any(server_name(connection) != host.rstrip(".").lower() for connection in connections):
+        return "A TLS connection did not use the server name of the server_host_name option."
     if tls_options.endswith("_proxy") and len(tunnels) < len(connections):
         return "A TLS connection did not go through the proxy of the option."
     if tls_options != "default" and shared_pool_size:
@@ -307,53 +362,70 @@ def option_failure(tls_options: str, connections, tunnels: list, shared_pool_siz
 
 
 @contextlib.contextmanager
-def connect_proxy():
-    """A local HTTP proxy that relays each CONNECT tunnel to its target. It yields its URL and the list of tunnels.
+def connect_proxy(target: str):
+    """A local HTTP proxy that relays a CONNECT tunnel to target ("host:port") and refuses any other request.
 
-    The TLS connection inside a tunnel is the one of the client, so the test records it as any other connection.
+    It yields its URL and the list of its tunnels. The TLS connection inside a tunnel is the one of the client, so the
+    test records it as any other connection. When the block ends, the proxy stops: it accepts no more connections and
+    ends its tunnels.
     """
     listener = socket.create_server(("127.0.0.1", 0))
-    tunnels: list[bytes] = []
+    tunnels: list[str] = []
+    sockets = [listener]
+    threads: list[threading.Thread] = []
 
-    def relay(source: socket.socket, target: socket.socket) -> None:
+    def start(function, *args) -> None:
+        thread = threading.Thread(target=function, args=args, daemon=True)
+        threads.append(thread)
+        thread.start()
+
+    def relay(source: socket.socket, destination: socket.socket) -> None:
         with contextlib.suppress(OSError):
             while data := source.recv(65536):
-                target.sendall(data)
+                destination.sendall(data)
         with contextlib.suppress(OSError):
-            target.shutdown(socket.SHUT_WR)
+            destination.shutdown(socket.SHUT_WR)
 
     def tunnel(connection: socket.socket) -> None:
         # The exceptions of a tunnel are not shown: they can name the host
-        with contextlib.suppress(Exception), connection:
+        with contextlib.suppress(Exception):
             request = b""
             while b"\r\n\r\n" not in request and len(request) < 65536:
                 data = connection.recv(4096)
                 if not data:
                     return
                 request += data
-            method, target = request.split()[:2]
-            if method != b"CONNECT":
+            method, requested = request.split()[:2]
+            if method != b"CONNECT" or requested.decode().lower() != target.lower():
+                connection.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 return
-            target_host, target_port = target.decode().rsplit(":", 1)
-            with socket.create_connection((target_host.strip("[]"), int(target_port)), timeout=30) as upstream:
-                connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                tunnels.append(target)
-                threading.Thread(target=relay, args=(upstream, connection), daemon=True).start()
-                relay(connection, upstream)
-                # Ends the other direction too: a close alone does not stop the thread that reads from upstream
-                with contextlib.suppress(OSError):
-                    upstream.shutdown(socket.SHUT_RDWR)
+            host, port = target.rsplit(":", 1)
+            upstream = socket.create_connection((host, int(port)), timeout=30)
+            sockets.append(upstream)
+            # Counted before the client can start its TLS connection in the tunnel
+            tunnels.append(target)
+            connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            start(relay, upstream, connection)
+            relay(connection, upstream)
 
     def serve() -> None:
         with contextlib.suppress(OSError):
             while True:
-                threading.Thread(target=tunnel, args=(listener.accept()[0],), daemon=True).start()
+                connection = listener.accept()[0]
+                sockets.append(connection)
+                start(tunnel, connection)
 
-    threading.Thread(target=serve, daemon=True).start()
+    start(serve)
     try:
         yield f"http://127.0.0.1:{listener.getsockname()[1]}", tunnels
     finally:
-        listener.close()
+        # A close alone does not stop a thread that waits on a socket, a shutdown does
+        for sock in list(sockets):
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+        for thread in list(threads):
+            thread.join(timeout=5)
 
 
 def error_chain(ex: BaseException | None) -> list[str]:
@@ -368,7 +440,7 @@ def error_chain(ex: BaseException | None) -> list[str]:
 
 
 @pytest.mark.parametrize("tls_options", CLOUD_TLS_OPTIONS)
-def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factory, call, monkeypatch, record_property):
+def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factory, call, monkeypatch, record_property, tmp_path):
     """The default TLS settings, and each option of CLOUD_TLS_OPTIONS, complete a TLS 1.3 handshake with Cloud,
     with the hybrid X25519MLKEM768 group.
 
@@ -377,9 +449,10 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
     fails. The test checks each TLS connection to Cloud until LATE_CONNECTION_WAIT_SECONDS after the query and the
     ping: the offer of each ClientHello, and the TLS version and the group of each ServerHello. It also checks that
-    the client used the option: with ca_cert, each connection trusts exactly the CA certificates of the option;
-    with a proxy, each connection goes through it; and the sync client does not use the shared pool. The Cloud job
-    fails when the test does not pass with a hybrid handshake.
+    the client used its option (option_failure): with ca_cert, a CA file with the CA certificates of certifi and a
+    new root, each connection trusts exactly the CA certificates of the file; with server_host_name, each connection
+    sends the name; with a proxy, each connection goes through it; and the sync client does not use the shared pool.
+    The Cloud job fails when the test does not pass with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
@@ -387,7 +460,14 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
         pytest.skip("Requires ClickHouse Cloud")
     # The PQ-TLS summary prints the outcome of each attempt, also of one that fails before its handshake
     record_property("pq_tls_attempt", client_mode)
-    recorded_handshakes, recorded_offers = record_tls(monkeypatch, test_config.host)
+    ca_file = ca_file_with_test_root(tmp_path) if tls_options == "ca_cert" else None
+    # The server_host_name case dials an address of the service, with its name as the server name for the TLS
+    # certificate and the Host header, as with a tunnel. The recorder also records the connections to the address,
+    # so that a TLS connection that does not send the name fails.
+    address = ""
+    if tls_options == "server_host_name":
+        address = socket.getaddrinfo(test_config.host, test_config.port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    recorded_handshakes, recorded_offers = record_tls(monkeypatch, test_config.host, *([address] if address else []))
     if client_mode == "sync":
         # A sync client with the defaults uses the shared pool, which keeps the connections of the session client.
         # Close them, so that the client opens a new TLS connection.
@@ -395,21 +475,20 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     error = []
     result = pinged = None
     tunnels: list = []
+    proxy = None
     shared_pool_size = 0
     # The logs and the error messages of a failed connection can show the host.
     log_threshold = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        with connect_proxy() if tls_options.endswith("_proxy") else contextlib.nullcontext((None, tunnels)) as (proxy, tunnels):
+        proxy_target = f"{test_config.host}:{test_config.port}"
+        with connect_proxy(proxy_target) if tls_options.endswith("_proxy") else contextlib.nullcontext((None, tunnels)) as (proxy, tunnels):
             if tls_options == "server_host_name":
-                # An address of the service as the host, and its name for the TLS certificate and the Host header,
-                # as with a tunnel. A client that ignores the option then fails.
-                address = socket.getaddrinfo(test_config.host, test_config.port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
                 options = {"host": address, "server_host_name": test_config.host}
             else:
                 options = {
                     "default": {},
-                    "ca_cert": {"ca_cert": "certifi"},
+                    "ca_cert": {"ca_cert": ca_file},
                     # The async client has no shared pool and ignores the option: its case checks the defaults
                     "dedicated_pool": {"dedicated_pool": True},
                     "http_proxy": {"http_proxy": proxy},
@@ -428,6 +507,10 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
         error = error_chain(ex)
     finally:
         logging.disable(log_threshold)
+    if tls_options == "http_proxy" and proxy:
+        # The sync client keeps a proxy pool for each host and proxy: close the one of the proxy of this test
+        for key in [key for key in httputil._proxy_managers if key.endswith(f"__{proxy}")]:
+            httputil._proxy_managers.pop(key).clear()
     if client_mode == "sync":
         # The shared pool has the default TLS settings: with an option, the client must not use it
         shared_pool_size = len(httputil.default_pool_manager().pools)
@@ -464,6 +547,6 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     # Each connection on its own, also one with no ServerHello
     failure = connection_failure(handshakes, offers, hybrid_support, stack, ssl.OPENSSL_VERSION)
     # The value of the option on each connection, so that a client that ignores the option fails too
-    failure = failure or option_failure(tls_options, {**offers, **handshakes}, tunnels, shared_pool_size, certifi.where())
+    failure = failure or option_failure(tls_options, {**offers, **handshakes}, tunnels, shared_pool_size, ca_file, test_config.host)
     if failure:
         pytest.fail(failure, pytrace=False)

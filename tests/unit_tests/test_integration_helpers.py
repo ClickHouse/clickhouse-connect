@@ -1,3 +1,4 @@
+import contextlib
 import ssl
 from io import BytesIO
 from types import SimpleNamespace
@@ -14,11 +15,13 @@ from tests.integration_tests.test_tls import (
     HYBRID_GROUP,
     HYBRID_KEX_DEFAULT_SINCE,
     ca_cert_failure,
+    ca_file_with_test_root,
     cert_dir,
     connection_failure,
     expected_hybrid_support,
     handshake_failure,
     option_failure,
+    record_tls,
 )
 
 TEST_CA = f"{cert_dir}ca.crt"
@@ -246,6 +249,9 @@ def test_ca_cert_failure(ca_files, expected):
         ("ca_cert", [()], [], 0, "did not use the CA certificates of the ca_cert option"),
         ("ca_cert", [(certifi.where(),)], [], 1, "used the shared pool with the option ca_cert"),
         ("server_host_name", [()], [], 0, None),
+        ("server_host_name", [(), "Service.Example.Test."], [], 0, None),
+        ("server_host_name", [(), "192.0.2.1"], [], 0, "did not use the server name of the server_host_name option"),
+        ("server_host_name", [(), None], [], 0, "did not use the server name of the server_host_name option"),
         ("server_host_name", [()], [], 1, "used the shared pool with the option server_host_name"),
         ("dedicated_pool", [()], [], 0, None),
         ("dedicated_pool", [()], [], 2, "used the shared pool with the option dedicated_pool"),
@@ -257,9 +263,56 @@ def test_ca_cert_failure(ca_files, expected):
     ],
 )
 def test_option_failure(tls_options, ca_files, tunnels, shared_pool_size, expected):
-    connections = [SimpleNamespace(context=tls_context(*files)) for files in ca_files]
-    failure = option_failure(tls_options, connections, tunnels, shared_pool_size, certifi.where())
+    # A string or None in ca_files is the server name of a connection with no CA certificates
+    connections = [
+        SimpleNamespace(context=tls_context(), server_hostname=files)
+        if not isinstance(files, tuple)
+        else SimpleNamespace(context=tls_context(*files), server_hostname="service.example.test")
+        for files in ca_files
+    ]
+    failure = option_failure(tls_options, connections, tunnels, shared_pool_size, certifi.where(), "service.example.test")
     if expected is None:
         assert failure is None
     else:
         assert failure is not None and expected in failure
+
+
+def test_ca_file_with_test_root(tmp_path):
+    """The file has the CA certificates of certifi and one more, which a default CA store does not have."""
+    loaded = set(tls_context(ca_file_with_test_root(tmp_path)).get_ca_certs(binary_form=True))
+    from_certifi = set(tls_context(certifi.where()).get_ca_certs(binary_form=True))
+    assert from_certifi < loaded and len(loaded - from_certifi) == 1
+    assert not loaded - from_certifi <= set(ssl.create_default_context().get_ca_certs(binary_form=True))
+
+
+def test_record_tls_hello_retry_request(monkeypatch):
+    """A connection that ends after a HelloRetryRequest has only its offer, and one that goes on gets the group of
+    its second ServerHello."""
+    handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    # The client offers P-256 with no key share, so the server asks for one
+    server_context.set_ecdh_curve("prime256v1")
+    client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
+    client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
+    server = server_context.wrap_bio(server_in, server_out, server_side=True)
+    with pytest.raises(ssl.SSLWantReadError):
+        client.do_handshake()
+    server_in.write(client_out.read())
+    with pytest.raises(ssl.SSLWantReadError):
+        server.do_handshake()
+    # The HelloRetryRequest
+    client_in.write(server_out.read())
+    with pytest.raises(ssl.SSLWantReadError):
+        client.do_handshake()
+    assert not handshakes
+    assert [("X25519" in offer, "secp256r1" in offer) for offer in offers.values()] == [(True, True)]
+    for _ in range(3):
+        server_in.write(client_out.read())
+        with contextlib.suppress(ssl.SSLWantReadError):
+            server.do_handshake()
+        client_in.write(server_out.read())
+        with contextlib.suppress(ssl.SSLWantReadError):
+            client.do_handshake()
+    assert client.version() == "TLSv1.3"
+    assert list(handshakes.values()) == [("TLSv1.3", "secp256r1")]
