@@ -18,6 +18,7 @@ from tests.integration_tests.test_tls import (
     connection_failure,
     expected_hybrid_support,
     handshake_failure,
+    option_failure,
 )
 
 TEST_CA = f"{cert_dir}ca.crt"
@@ -230,6 +231,34 @@ def tls_context(*ca_files: str) -> ssl.SSLContext:
 def test_ca_cert_failure(ca_files, expected):
     connections = [SimpleNamespace(context=tls_context(*files)) for files in ca_files]
     failure = ca_cert_failure(connections, certifi.where())
+    if expected is None:
+        assert failure is None
+    else:
+        assert failure is not None and expected in failure
+
+
+@pytest.mark.parametrize(
+    "tls_options, ca_files, tunnels, shared_pool_size, expected",
+    [
+        ("default", [(certifi.where(),)], [], 1, None),
+        ("default", [()], [], 0, None),
+        ("ca_cert", [(certifi.where(),)], [], 0, None),
+        ("ca_cert", [()], [], 0, "did not use the CA certificates of the ca_cert option"),
+        ("ca_cert", [(certifi.where(),)], [], 1, "used the shared pool with the option ca_cert"),
+        ("server_host_name", [()], [], 0, None),
+        ("server_host_name", [()], [], 1, "used the shared pool with the option server_host_name"),
+        ("dedicated_pool", [()], [], 0, None),
+        ("dedicated_pool", [()], [], 2, "used the shared pool with the option dedicated_pool"),
+        ("http_proxy", [(), ()], [b"t", b"t"], 0, None),
+        ("https_proxy", [()], [b"t"], 0, None),
+        ("https_proxy", [(), ()], [b"t"], 0, "did not go through the proxy of the option"),
+        ("http_proxy", [()], [], 0, "did not go through the proxy of the option"),
+        ("http_proxy", [()], [b"t"], 1, "used the shared pool with the option http_proxy"),
+    ],
+)
+def test_option_failure(tls_options, ca_files, tunnels, shared_pool_size, expected):
+    connections = [SimpleNamespace(context=tls_context(*files)) for files in ca_files]
+    failure = option_failure(tls_options, connections, tunnels, shared_pool_size, certifi.where())
     if expected is None:
         assert failure is None
     else:

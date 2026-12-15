@@ -1,9 +1,12 @@
 import asyncio
+import contextlib
 import logging
 import os
 import platform
 import re
+import socket
 import ssl
+import threading
 import time
 
 import certifi
@@ -52,8 +55,11 @@ OPENSSL_RELEASE = re.compile(r"OpenSSL (\d+)\.(\d+)\.(\d+)[a-z]{0,2}(?: +FIPS)? 
 LATE_CONNECTION_WAIT_SECONDS = 0.5
 # Client options that select a TLS code path of their own, each with a value that works with Cloud. With each of
 # them, the sync client makes a pool of its own in place of the shared pool. The async client loads the CA file
-# into its TLS context for ca_cert, and passes the server name with each request for server_host_name.
-CLOUD_TLS_OPTIONS = ("default", "ca_cert", "server_host_name", "dedicated_pool")
+# into its TLS context for ca_cert, passes the server name with each request and its ping for server_host_name,
+# and makes the TLS connection inside the tunnel of the proxy for http_proxy and https_proxy. Not here: verify=False,
+# which would send the Cloud password with no certificate check, and client_cert, because Cloud has no client
+# certificate for the tests.
+CLOUD_TLS_OPTIONS = ("default", "ca_cert", "server_host_name", "dedicated_pool", "http_proxy", "https_proxy")
 
 
 def test_basic_tls(client_factory, call):
@@ -281,6 +287,75 @@ def ca_cert_failure(connections, ca_file: str) -> str | None:
     return None
 
 
+def option_failure(tls_options: str, connections, tunnels: list, shared_pool_size: int, ca_file: str) -> str | None:
+    """Why the client did not use its option of CLOUD_TLS_OPTIONS, or None when it did.
+
+    connections are the TLS connections of record_tls, tunnels the tunnels of connect_proxy, and shared_pool_size
+    the number of pools in the shared pool of the sync client after the test (0 for the async client). With ca_cert,
+    each connection must trust exactly the CA certificates of ca_file; with a proxy, each connection must go through
+    a tunnel; and with an option, the sync client must not use the shared pool, which has the default TLS settings.
+    """
+    if tls_options == "ca_cert":
+        failure = ca_cert_failure(connections, ca_file)
+        if failure:
+            return failure
+    if tls_options.endswith("_proxy") and len(tunnels) < len(connections):
+        return "A TLS connection did not go through the proxy of the option."
+    if tls_options != "default" and shared_pool_size:
+        return f"The sync client used the shared pool with the option {tls_options}."
+    return None
+
+
+@contextlib.contextmanager
+def connect_proxy():
+    """A local HTTP proxy that relays each CONNECT tunnel to its target. It yields its URL and the list of tunnels.
+
+    The TLS connection inside a tunnel is the one of the client, so the test records it as any other connection.
+    """
+    listener = socket.create_server(("127.0.0.1", 0))
+    tunnels: list[bytes] = []
+
+    def relay(source: socket.socket, target: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := source.recv(65536):
+                target.sendall(data)
+        with contextlib.suppress(OSError):
+            target.shutdown(socket.SHUT_WR)
+
+    def tunnel(connection: socket.socket) -> None:
+        # The exceptions of a tunnel are not shown: they can name the host
+        with contextlib.suppress(Exception), connection:
+            request = b""
+            while b"\r\n\r\n" not in request and len(request) < 65536:
+                data = connection.recv(4096)
+                if not data:
+                    return
+                request += data
+            method, target = request.split()[:2]
+            if method != b"CONNECT":
+                return
+            target_host, target_port = target.decode().rsplit(":", 1)
+            with socket.create_connection((target_host.strip("[]"), int(target_port)), timeout=30) as upstream:
+                connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                tunnels.append(target)
+                threading.Thread(target=relay, args=(upstream, connection), daemon=True).start()
+                relay(connection, upstream)
+                # Ends the other direction too: a close alone does not stop the thread that reads from upstream
+                with contextlib.suppress(OSError):
+                    upstream.shutdown(socket.SHUT_RDWR)
+
+    def serve() -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                threading.Thread(target=tunnel, args=(listener.accept()[0],), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}", tunnels
+    finally:
+        listener.close()
+
+
 def error_chain(ex: BaseException | None) -> list[str]:
     """Exception names and OpenSSL reasons only. The messages can contain the host name."""
     chain: list[str] = []
@@ -300,21 +375,16 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     A Cloud service that selects a classical group fails the test. Each client offer must include the classical
     fallback X25519. The expected hybrid support of the runtime comes from HYBRID_KEX_DEFAULT_SINCE: a runtime
     marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
-    fails. The test checks each TLS connection to Cloud until LATE_CONNECTION_WAIT_SECONDS after the query: the
-    offer of each ClientHello, and the TLS version and the group of each ServerHello. With ca_cert, each connection
-    must also trust the CA certificates of the option. The Cloud job fails when the test does not pass with a
-    hybrid handshake.
+    fails. The test checks each TLS connection to Cloud until LATE_CONNECTION_WAIT_SECONDS after the query and the
+    ping: the offer of each ClientHello, and the TLS version and the group of each ServerHello. It also checks that
+    the client used the option: with ca_cert, each connection trusts exactly the CA certificates of the option;
+    with a proxy, each connection goes through it; and the sync client does not use the shared pool. The Cloud job
+    fails when the test does not pass with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
     if not test_config.cloud:
         pytest.skip("Requires ClickHouse Cloud")
-    options = {
-        "default": {},
-        "ca_cert": {"ca_cert": "certifi"},
-        "server_host_name": {"server_host_name": test_config.host},
-        "dedicated_pool": {"dedicated_pool": True},
-    }[tls_options]
     # The PQ-TLS summary prints the outcome of each attempt, also of one that fails before its handshake
     record_property("pq_tls_attempt", client_mode)
     recorded_handshakes, recorded_offers = record_tls(monkeypatch, test_config.host)
@@ -323,22 +393,44 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
         # Close them, so that the client opens a new TLS connection.
         httputil.default_pool_manager().clear()
     error = []
+    result = pinged = None
+    tunnels: list = []
+    shared_pool_size = 0
     # The logs and the error messages of a failed connection can show the host.
     log_threshold = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        client = client_factory(interface="https", **options)
-        result = call(client.command, "SELECT 1")
-        if client_mode == "sync":
-            time.sleep(LATE_CONNECTION_WAIT_SECONDS)
-        else:
-            # The tasks of the async client run only while the loop of the test runs
-            call(asyncio.sleep, LATE_CONNECTION_WAIT_SECONDS)
+        with connect_proxy() if tls_options.endswith("_proxy") else contextlib.nullcontext((None, tunnels)) as (proxy, tunnels):
+            if tls_options == "server_host_name":
+                # An address of the service as the host, and its name for the TLS certificate and the Host header,
+                # as with a tunnel. A client that ignores the option then fails.
+                address = socket.getaddrinfo(test_config.host, test_config.port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+                options = {"host": address, "server_host_name": test_config.host}
+            else:
+                options = {
+                    "default": {},
+                    "ca_cert": {"ca_cert": "certifi"},
+                    # The async client has no shared pool and ignores the option: its case checks the defaults
+                    "dedicated_pool": {"dedicated_pool": True},
+                    "http_proxy": {"http_proxy": proxy},
+                    "https_proxy": {"https_proxy": proxy},
+                }[tls_options]
+            client = client_factory(interface="https", **options)
+            result = call(client.command, "SELECT 1")
+            # The async client sends the server name of server_host_name with its ping on its own
+            pinged = call(client.ping)
+            if client_mode == "sync":
+                time.sleep(LATE_CONNECTION_WAIT_SECONDS)
+            else:
+                # The tasks of the async client run only while the loop of the test runs
+                call(asyncio.sleep, LATE_CONNECTION_WAIT_SECONDS)
     except Exception as ex:  # noqa: BLE001
         error = error_chain(ex)
     finally:
         logging.disable(log_threshold)
     if client_mode == "sync":
+        # The shared pool has the default TLS settings: with an option, the client must not use it
+        shared_pool_size = len(httputil.default_pool_manager().pools)
         # The recorder stays on the new connection: close it, so that later tests do not reuse it
         httputil.default_pool_manager().clear()
     # A copy of each record: a connection of another thread can still add to them. The handshakes first: a
@@ -365,12 +457,13 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     # Not an assert: pytest prints both sides of a failed comparison, and the response can contain server text
     if result != 1:
         pytest.fail("SELECT 1 did not return 1", pytrace=False)
+    if not pinged:
+        pytest.fail("The ping failed", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
     # Each connection on its own, also one with no ServerHello
     failure = connection_failure(handshakes, offers, hybrid_support, stack, ssl.OPENSSL_VERSION)
-    if tls_options == "ca_cert":
-        # The value of the option on each connection, so that a client that ignores the option fails too
-        failure = failure or ca_cert_failure({**offers, **handshakes}, certifi.where())
+    # The value of the option on each connection, so that a client that ignores the option fails too
+    failure = failure or option_failure(tls_options, {**offers, **handshakes}, tunnels, shared_pool_size, certifi.where())
     if failure:
         pytest.fail(failure, pytrace=False)
