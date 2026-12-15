@@ -38,20 +38,19 @@ pip install -r tests/test_requirements.txt
 pre-commit install
 ```
 
-### Run the setup script
+### Install the package
 
-The driver uses several Cython extensions that provide additional performance improvements 
-(see the [clickhouse_connect/driverc](clickhouse_connect/driverc) directory).
-To compile the extensions, run the following command:
-
-```bash
-python setup.py build_ext --inplace
-```
-
-Additionally, install the package in editable mode to register the SQLAlchemy entry points:
+Install the package in editable mode. This compiles the Cython extensions that provide additional performance improvements
+(see the [clickhouse_connect/driverc](clickhouse_connect/driverc) directory) and registers the SQLAlchemy entry points:
 
 ```bash
 pip install --no-build-isolation -e .
+```
+
+The editable install does not recompile the extensions when a `.pyx` or `.pxd` file changes. To recompile them, run:
+
+```bash
+python setup.py build_ext --inplace
 ```
 
 ### Add /etc/hosts entry
