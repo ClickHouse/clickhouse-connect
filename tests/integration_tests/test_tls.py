@@ -731,8 +731,8 @@ def test_cloud_tls_ca_cert_refused(request, client_mode, client_factory, call, m
         httputil.default_pool_manager().clear()
     pause = pause_for(client_mode, call)
     query_failed = False
-    # The logs, the warnings and the error messages of a failed connection can show the host: a client that does not
-    # check the certificate, which this test is for, gets a urllib3 warning with the host.
+    # The logs, the warnings and the error messages of a failed connection can show the host, for example the urllib3
+    # warning of a sync client that does not check the certificate.
     log_threshold = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
