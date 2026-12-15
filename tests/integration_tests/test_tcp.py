@@ -200,7 +200,7 @@ def test_tcp_cloud_idle_connection(tcp_factory, test_config):
 def test_tcp_query_codecs(tcp_client_factory, call, consume_stream, monkeypatch, native_codec):
     tcp = tcp_client_factory(native_codec=native_codec)
     core = pytest.importorskip("_ch_core")
-    check_block_decoder = native_codec == "rust" and getattr(core, "TCP_BLOCK_API_VERSION", 0) >= 1
+    check_block_decoder = native_codec == "rust"
     decoded_blocks = 0
     if check_block_decoder:
         original = core.TcpBlockDecoder

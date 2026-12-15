@@ -426,11 +426,9 @@ def render_command(result: QueryResult) -> bytes:
 
 def engine_factory() -> Callable[..., Any]:
     core = _ch_core_module()
-    if core is None or getattr(core, "TCP_API_VERSION", None) != 1:
+    if core is None or getattr(core, "TCP_API_VERSION", None) != 1 or not _core_supports_tcp_blocks(core):
         raise ImportError('The TCP interface requires clickhouse-connect-core 0.3.0 or later. Run pip install "clickhouse-connect[tcp]".')
-    if _core_supports_tcp_blocks(core):
-        return partial(core.TcpConnection, owned_blocks=True)
-    return core.TcpConnection
+    return partial(core.TcpConnection, owned_blocks=True)
 
 
 def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | None, bool]:

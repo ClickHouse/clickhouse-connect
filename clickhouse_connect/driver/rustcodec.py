@@ -354,9 +354,7 @@ class _RustNativeTransform:
         decoder_options: dict[str, Any] = {"has_block_info": context.block_info}
         if ambient_tz_name is not None:
             decoder_options["default_timezone"] = ambient_tz_name
-        if context.protocol_revision:
-            decoder_options["protocol_revision"] = context.protocol_revision
-        decode_blocks = context._tcp_decode_blocks = bool(context.protocol_revision and _core_supports_tcp_blocks(core))
+        decode_blocks = context._tcp_decode_blocks = bool(context.protocol_revision)
         if decode_blocks:
             decoder = core.TcpBlockDecoder(context.protocol_revision, ambient_tz_name)
         else:
