@@ -338,7 +338,9 @@ class Client(ABC):
                 # reject it.
                 if key in self.optional_transport_settings:
                     return None
-                if key in self._reserved_setting_names or key.startswith(self._reserved_setting_prefixes):
+                # The server reads its own request parameters in any letter case, so QUERY is the query too
+                lower_key = key.lower()
+                if lower_key in self._reserved_setting_names or lower_key.startswith(self._reserved_setting_prefixes):
                     raise ProgrammingError(f"{key} is a reserved transport parameter and cannot be sent as a setting") from None
                 if invalid_action == "drop":
                     # Honor the caller's opt-in to strip settings the client cannot validate,

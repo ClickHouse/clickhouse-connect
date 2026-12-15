@@ -20,6 +20,7 @@ from clickhouse_connect.driver._backend.http_async import HttpAsyncBackend, _pla
 from clickhouse_connect.driver._backend.http_sync import HttpSyncBackend, _plan_fields
 from clickhouse_connect.driver._backend.httpcommon import (
     QueryRequestPlan,
+    _read_request_retryable,
     apply_http_server_settings,
     columns_only_meta,
     plan_command_request,
@@ -1388,3 +1389,17 @@ async def test_async_insert_cancelled_during_body_read_releases_connection(monke
         await asyncio.gather(insert, read_waiter, return_exceptions=True)
         await close_live_backend("async", backend)
         await runner.cleanup()
+
+
+@pytest.mark.parametrize("key", ["QUERY", "Query"])
+@pytest.mark.parametrize("in_client_params", [False, True])
+def test_query_parameter_in_another_case_is_not_retried(key, in_client_params):
+    """The server runs a QUERY or Query URL parameter as SQL, so a read body alone does not make it safe to resend."""
+    settings = {key: "INSERT INTO t"}
+    params, client_params = ({}, settings) if in_client_params else (settings, {})
+
+    assert not _read_request_retryable(True, "SELECT 2", params, client_params)
+
+
+def test_read_request_without_query_parameter_stays_retryable():
+    assert _read_request_retryable(True, "SELECT 2", {"max_threads": "4"}, {"database": "db1"})
