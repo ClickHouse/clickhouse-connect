@@ -19,8 +19,9 @@ def clean_global_state():
 
 
 def pytest_terminal_summary(terminalreporter) -> None:
-    """Print the PQ-TLS lines that the TLS tests record, and the outcome of each of these tests.
+    """Print the PQ-TLS lines that the TLS tests record, and the outcome of each attempt of these tests.
 
+    An attempt that fails before its handshake has no PQ-TLS line, but its outcome is printed too.
     The xdist workers do not show test logs. The Cloud job checks these lines.
     """
     lines = []
@@ -28,8 +29,9 @@ def pytest_terminal_summary(terminalreporter) -> None:
         for report in reports:
             if getattr(report, "when", None) != "call":
                 continue
-            values = [value for name, value in getattr(report, "user_properties", ()) if name == "pq_tls"]
-            if values:
+            properties = getattr(report, "user_properties", ())
+            values = [value for name, value in properties if name == "pq_tls"]
+            if values or any(name == "pq_tls_attempt" for name, _ in properties):
                 lines.extend(values)
                 lines.append(f"PQ-TLS-RESULT {report.head_line} {report.outcome}")
     if lines:
