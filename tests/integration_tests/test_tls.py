@@ -62,6 +62,8 @@ LATE_CONNECTION_WAIT_SECONDS = 0.5
 # that the test also checks the group that Cloud selects for it. A connection that gets no ServerHello in this time is
 # checked by its offer only: a client can end a connection before its handshake, for example after a timeout.
 SERVER_HELLO_WAIT_SECONDS = 5
+# The timeout of the connection of the local proxy (connect_proxy) to Cloud
+PROXY_CONNECT_TIMEOUT_SECONDS = 10
 # Client options that select a TLS code path of their own, each with a value that works with Cloud. With each of
 # them, the sync client uses a pool of its own in place of the shared pool (for http_proxy, the one that it keeps for
 # the host and the proxy). The async client loads the CA file into its TLS context for ca_cert, passes the server
@@ -225,6 +227,17 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> tuple
 
         monkeypatch.setattr(ssl.SSLContext, name, record)
     return handshakes, offers
+
+
+def wait_for_server_hellos(handshakes: dict, offers: dict, pause, seconds: float = SERVER_HELLO_WAIT_SECONDS) -> None:
+    """Wait up to seconds, with pause(0.05), while a connection of record_tls has a ClientHello and no ServerHello.
+
+    handshakes and offers are the records of record_tls. pause must let the client go on (the event loop of the async
+    client runs only while the test waits on it).
+    """
+    deadline = time.monotonic() + seconds
+    while set(offers) - set(handshakes) and time.monotonic() < deadline:
+        pause(0.05)
 
 
 def server_name(connection) -> str:
@@ -413,7 +426,9 @@ def connect_proxy(target: str):
                 return
             host, port = target.rsplit(":", 1)
             try:
-                upstream = socket.create_connection((host, int(port)), timeout=30)
+                # Shorter than the join at the end of the block, so that no thread of the proxy outlives it
+                upstream = socket.create_connection((host, int(port)), timeout=PROXY_CONNECT_TIMEOUT_SECONDS)
+                upstream.settimeout(None)
             except OSError:
                 connection.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 connection.close()
@@ -472,13 +487,13 @@ def connect_proxy(target: str):
         # thread that waits on a socket, a shutdown does.
         with contextlib.suppress(OSError):
             listener.shutdown(socket.SHUT_RDWR)
-        accepting.join(timeout=5)
+        accepting.join(timeout=2 * PROXY_CONNECT_TIMEOUT_SECONDS)
         for sock in list(sockets):
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
             sock.close()
         for thread in list(threads):
-            thread.join(timeout=5)
+            thread.join(timeout=2 * PROXY_CONNECT_TIMEOUT_SECONDS)
 
 
 def error_chain(ex: BaseException | None) -> list[str]:
@@ -509,6 +524,8 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     sends the name; with a proxy, each connection goes through it; and the sync client does not use the shared pool.
     The Cloud job fails when the test does not pass with a hybrid handshake.
     """
+    # The PQ-TLS summary counts the runs of the body, also a second run in the same call
+    record_property("pq_tls_run", client_mode)
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
     if not test_config.cloud:
@@ -560,9 +577,7 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
             # The async client sends the server name of server_host_name with its ping on its own
             pinged = call(client.ping)
             pause(LATE_CONNECTION_WAIT_SECONDS)
-            deadline = time.monotonic() + SERVER_HELLO_WAIT_SECONDS
-            while set(recorded_offers) - set(recorded_handshakes) and time.monotonic() < deadline:
-                pause(0.05)
+            wait_for_server_hellos(recorded_handshakes, recorded_offers, pause)
     except Exception as ex:  # noqa: BLE001
         error = error_chain(ex)
     finally:

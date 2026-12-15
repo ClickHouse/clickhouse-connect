@@ -2,6 +2,7 @@ import contextlib
 import socket
 import ssl
 import threading
+import time
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +12,8 @@ import certifi
 import pytest
 
 from clickhouse_connect.driver.models import SettingDef
+from tests.conftest import pytest_runtest_setup, pytest_terminal_summary
+from tests.integration_tests import test_tls as cloud_tls
 from tests.integration_tests.conftest import nullable_tuple_settings
 from tests.integration_tests.test_http_retries import _RetryHandler, _RetryProxy
 from tests.integration_tests.test_tls import (
@@ -27,6 +30,7 @@ from tests.integration_tests.test_tls import (
     option_failure,
     record_tls,
     server_hello,
+    wait_for_server_hellos,
 )
 
 TEST_CA = f"{cert_dir}ca.crt"
@@ -473,16 +477,18 @@ def local_handshake(transport: str, server_context, client_context, server_hostn
 @pytest.mark.parametrize(
     "server_hostname, recorded",
     [
+        ("server1.clickhouse.test", True),
         # The second name of record_tls: the address that the server_host_name case dials
         ("127.0.0.1", True),
         # The same name with a trailing dot and in capitals
         ("SERVER1.clickhouse.test.", True),
         ("server2.clickhouse.test", False),
     ],
-    ids=["address", "name_with_dot", "other_name"],
+    ids=["name", "address", "name_with_dot", "other_name"],
 )
 def test_record_tls_server_names(monkeypatch, transport, server_hostname, recorded):
-    """The recorder records the TLS connections to each of its names, and no connection to another name."""
+    """The recorder records the TLS connections to each of its names, and no connection to another name. Its names
+    and the server names of the connections compare with no trailing dot and in lower case."""
     sent = []
     server_context = local_tls_server("prime256v1", ssl.TLSVersion.TLSv1_3, sent)
     client_context = ssl.create_default_context(cafile=TEST_CA)
@@ -495,7 +501,7 @@ def test_record_tls_server_names(monkeypatch, transport, server_hostname, record
             client_context,
             server_hostname,
             stack,
-            lambda: record_tls(monkeypatch, "server1.clickhouse.test", "127.0.0.1"),
+            lambda: record_tls(monkeypatch, "Server1.ClickHouse.test.", "127.0.0.1"),
         )
         assert client.version() == "TLSv1.3"
     assert sent
@@ -510,12 +516,21 @@ def local_listener():
         yield listener.getsockname()[1]
 
 
-def proxy_reply(proxy: str, target: str) -> bytes:
-    """The reply of the proxy at the URL proxy to a CONNECT request for target, read with a timeout."""
+def proxy_reply(proxy: str, target: str, until_closed: bool = True) -> bytes:
+    """The reply of the proxy at the URL proxy to a CONNECT request for target, read with a timeout.
+
+    With until_closed, it reads until the proxy closes the connection: a proxy that does not close it after a refusal
+    makes the read time out. A tunnel stays open, so for a tunnel it reads only the first block.
+    """
     port = int(proxy.rsplit(":", 1)[1])
     with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
         client.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
-        return client.recv(1024)
+        if not until_closed:
+            return client.recv(1024)
+        reply = b""
+        while data := client.recv(1024):
+            reply += data
+        return reply
 
 
 def test_connect_proxy_tunnel_and_direct_connections():
@@ -524,11 +539,14 @@ def test_connect_proxy_tunnel_and_direct_connections():
     with local_listener() as port:
         target = f"127.0.0.1:{port}"
         with connect_proxy(target) as (proxy, tunnels):
-            assert proxy_reply(proxy, target).startswith(b"HTTP/1.1 200 ")
+            assert proxy_reply(proxy, target, until_closed=False).startswith(b"HTTP/1.1 200 ")
             assert tunnels == [target]
             with pytest.raises(ConnectionRefusedError):
                 socket.create_connection(("127.0.0.1", port), timeout=3)
         socket.create_connection(("127.0.0.1", port), timeout=3).close()
+        with socket.socket() as sock:
+            assert sock.connect_ex(("127.0.0.1", port)) == 0
+    assert "connect" not in socket.socket.__dict__ and "connect_ex" not in socket.socket.__dict__
 
 
 def test_connect_proxy_upstream_refused():
@@ -550,6 +568,127 @@ def test_connect_proxy_stops():
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", int(proxy.rsplit(":", 1)[1])), timeout=3)
     assert not [thread for thread in threading.enumerate() if thread.name == "connect-proxy"]
+
+
+def test_connect_proxy_accept_while_stopping(monkeypatch):
+    """A connection that the proxy accepts while its block ends is closed too, and no thread of the proxy is left."""
+    accepted, stopping = threading.Event(), threading.Event()
+    create_server = socket.create_server
+
+    class SlowListener(socket.socket):
+        # accept() returns only after the block has started to stop the proxy
+        def accept(self):
+            result = super().accept()
+            accepted.set()
+            stopping.wait(3)
+            return result
+
+        def shutdown(self, how):
+            stopping.set()
+            return super().shutdown(how)
+
+    def slow_create_server(*args, **kwargs):
+        sock = create_server(*args, **kwargs)
+        return SlowListener(sock.family, sock.type, sock.proto, sock.detach())
+
+    monkeypatch.setattr(socket, "create_server", slow_create_server)
+    with local_listener() as port:
+        with connect_proxy(f"127.0.0.1:{port}") as (proxy, _):
+            client = socket.create_connection(("127.0.0.1", int(proxy.rsplit(":", 1)[1])), timeout=3)
+            assert accepted.wait(3)
+        with client:
+            with contextlib.suppress(OSError):
+                client.sendall(b"GET / HTTP/1.1\r\n\r\n")
+            # The proxy closed the connection: an empty read or a reset, no answer
+            try:
+                reply = client.recv(1024)
+            except ConnectionResetError:
+                reply = b""
+            assert reply == b""
+    assert not [thread for thread in threading.enumerate() if thread.name == "connect-proxy"]
+
+
+def test_wait_for_server_hellos():
+    """The Cloud test waits while a connection has a ClientHello and no ServerHello, and no longer."""
+    handshakes, offers, pauses = {}, {"connection": ("X25519",)}, []
+
+    def pause(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 3:
+            handshakes["connection"] = ("TLSv1.3", "X25519")
+
+    wait_for_server_hellos(handshakes, offers, pause)
+    assert len(pauses) == 3
+    pauses.clear()
+    wait_for_server_hellos(handshakes, offers, pause)
+    assert pauses == []
+    # A connection that gets no ServerHello: the wait ends at its time limit
+    start = time.monotonic()
+    wait_for_server_hellos({}, offers, lambda seconds: time.sleep(seconds), seconds=0.2)
+    assert 0.2 <= time.monotonic() - start < 2
+
+
+def pq_tls_report(when: str, outcome: str, properties: list) -> SimpleNamespace:
+    """A test report of the Cloud TLS test, as the PQ-TLS summary reads it."""
+    name = "test_cloud_tls_key_exchange[sync-default]"
+    return SimpleNamespace(when=when, outcome=outcome, nodeid=f"tests/test_tls.py::{name}", head_line=name, user_properties=properties)
+
+
+RECORD = ("pq_tls", "PQ-TLS protocol=https tls=TLSv1.3 group=X25519MLKEM768")
+ONE_RUN = [("pq_tls_attempt", "x"), ("pq_tls_run", "sync"), RECORD]
+
+
+@pytest.mark.parametrize(
+    "reports, expected",
+    [
+        ([pq_tls_report("call", "passed", ONE_RUN)], [RECORD[1], "passed"]),
+        ([pq_tls_report("call", "failed", [("pq_tls_attempt", "x"), ("pq_tls_run", "sync")])], ["failed"]),
+        # A second setup (a plugin that runs the test again), or a second run of the body in the same call
+        ([pq_tls_report("call", "passed", [("pq_tls_attempt", "x"), *ONE_RUN])], [RECORD[1], "retried", "passed"]),
+        ([pq_tls_report("call", "passed", [("pq_tls_run", "sync"), *ONE_RUN])], [RECORD[1], "retried", "passed"]),
+        # A rerun of the setup, then a pass
+        (
+            [
+                pq_tls_report("setup", "rerun", [("pq_tls_attempt", "x")]),
+                pq_tls_report("call", "passed", [("pq_tls_attempt", "x"), *ONE_RUN]),
+            ],
+            ["rerun", RECORD[1], "retried", "passed"],
+        ),
+        # A skip before the handshake, for example outside of Cloud, and the reports of setup and teardown
+        (
+            [
+                pq_tls_report("setup", "passed", [("pq_tls_attempt", "x")]),
+                pq_tls_report("call", "skipped", [("pq_tls_attempt", "x"), ("pq_tls_run", "sync")]),
+            ],
+            [],
+        ),
+        # Another test
+        (
+            [SimpleNamespace(when="call", outcome="passed", nodeid="tests/test_other.py::test_x", head_line="test_x", user_properties=[])],
+            [],
+        ),
+    ],
+    ids=["passed", "failed", "second_setup", "second_body_run", "setup_rerun", "skipped", "other_test"],
+)
+def test_pq_tls_summary(reports, expected):
+    """The PQ-TLS summary prints the records and one result line for each attempt."""
+    written = []
+    reporter = SimpleNamespace(stats={"": reports}, section=lambda title: written.append(f"== {title}"), write_line=written.append)
+    pytest_terminal_summary(reporter)
+    name = "test_cloud_tls_key_exchange[sync-default]"
+    lines = [line if line.startswith("PQ-TLS ") else line.removeprefix(f"PQ-TLS-RESULT {name} ") for line in written[1:]]
+    assert (written[:1], lines) == ((["== PQ-TLS"], expected) if expected else ([], []))
+
+
+def test_pq_tls_attempt_hook():
+    """The setup hook counts the attempts of a pq_tls test only, and the Cloud TLS test has the marker."""
+    marked = SimpleNamespace(name="marked", user_properties=[], get_closest_marker=lambda name: name == "pq_tls" or None)
+    other = SimpleNamespace(name="other", user_properties=[], get_closest_marker=lambda name: None)
+    for item in (marked, marked, other):
+        pytest_runtest_setup(item)
+    assert (marked.user_properties, other.user_properties) == ([("pq_tls_attempt", "marked")] * 2, [])
+    # Not imported by name: pytest would collect the test here too
+    assert "pq_tls" in [mark.name for mark in cloud_tls.test_cloud_tls_key_exchange.pytestmark]
 
 
 def test_option_failure_ca_cert_without_file():

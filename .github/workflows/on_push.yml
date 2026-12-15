@@ -491,7 +491,7 @@ jobs:
           fi
           all=$(grep -aFc "PQ-TLS-RESULT test_cloud_tls_key_exchange[" "$log" || true)
           if [ "${all:-0}" -ne "$cases" ]; then
-            echo "::error::test_cloud_tls_key_exchange has ${all:-0} results, expected ${cases}: update the cases of this step"
+            echo "::error::test_cloud_tls_key_exchange has ${all:-0} results, expected ${cases}: a case has no result or more than one, or the test has a case that is not in this step"
             status=1
           fi
           exit "$status"
