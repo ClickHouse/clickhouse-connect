@@ -20,6 +20,7 @@ from clickhouse_connect.driver._backend.http_async import HttpAsyncBackend, _pla
 from clickhouse_connect.driver._backend.http_sync import HttpSyncBackend, _plan_fields
 from clickhouse_connect.driver._backend.httpcommon import (
     QueryRequestPlan,
+    _prepare_params,
     apply_http_server_settings,
     columns_only_meta,
     plan_command_request,
@@ -29,7 +30,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     plan_raw_query_request,
 )
 from clickhouse_connect.driver._backend.models import Capabilities, QueryRuntime
-from clickhouse_connect.driver.binding import MAX_FORM_QUERY_BYTES, MAX_URL_BIND_PARAM_LENGTH
+from clickhouse_connect.driver.binding import MAX_FORM_QUERY_BYTES, MAX_URL_BIND_PARAM_LENGTH, str_query_value
 from clickhouse_connect.driver.exceptions import InternalError, OperationalError, ProgrammingError
 from tests.helpers import run_in_new_loop
 
@@ -685,6 +686,71 @@ class TestSyncFieldsMerge:
         assert _plan_fields(make_plan(form_files=files)) == files
 
 
+class TestPrepareParams:
+    @pytest.mark.parametrize(
+        "roles",
+        [
+            ["role_1", "role_2"],
+            ["role_1"],
+            ["role 1", "role_2"],
+            ["role_1, role_2", "role_3"],
+            ["it's", "role_2"],
+            ["back\\slash", "role_2"],
+            ["role_1', 'role_2"],
+            ["[role_1]", "role_2"],
+            ["`role_1`", "rôle_2"],
+            ["role\n1", "role\t2"],
+        ],
+    )
+    def test_role_list_becomes_one_pair_per_role(self, roles):
+        assert _prepare_params({"role": str_query_value(roles)}) == [("role", role) for role in roles]
+
+    def test_empty_role_list_sends_no_role(self):
+        assert _prepare_params({"role": str_query_value([])}) == []
+
+    @pytest.mark.parametrize("value", ["my_role", "[my_role", "my_role]", "[my_role]", "['role_1' 'role_2']", "['role_1',  'role_2']"])
+    def test_role_that_is_not_a_list_literal_is_unchanged(self, value):
+        assert _prepare_params({"role": value}) == [("role", value)]
+
+    def test_other_settings_are_unchanged_and_keep_order(self):
+        list_literal = str_query_value(["role_1", "role_2"])
+        params = {"max_threads": "13", "role": list_literal, "additional_table_filters": list_literal, "query_id": "q_1"}
+        assert _prepare_params(params) == [
+            ("max_threads", "13"),
+            ("role", "role_1"),
+            ("role", "role_2"),
+            ("additional_table_filters", list_literal),
+            ("query_id", "q_1"),
+        ]
+
+    def test_request_url_has_one_role_key_per_role(self):
+        backend = make_sync_backend()
+        backend.params = {"role": str_query_value(["role_1", "role_2, role_3"])}
+        backend.http.request.return_value = SimpleNamespace(status=200, headers={"Content-Length": "0"})
+
+        backend.request(b"SELECT 13", {"role": str_query_value(["role_4", "it's"])}, server_wait=False)
+        backend.request(b"SELECT 13", {}, server_wait=False)
+
+        sent_params = [parse_qs(urlsplit(request.args[1]).query)["role"] for request in backend.http.request.call_args_list]
+        assert sent_params == [["role_4", "it's"], ["role_1", "role_2, role_3"]]
+
+    @pytest.mark.asyncio
+    async def test_async_request_url_has_one_role_key_per_role(self):
+        backend = make_async_backend()
+        backend.client_settings = {"role": str_query_value(["role_1", "role_2, role_3"])}
+        response = SimpleNamespace(status=200, headers={})
+        backend.session = SimpleNamespace(closed=False, request=AsyncMock(return_value=response))
+
+        await backend.request(b"SELECT 13", {"role": str_query_value(["role_4", "it's"])}, server_wait=False)
+        await backend.request(b"SELECT 13", {}, server_wait=False)
+
+        sent_roles = []
+        for call in backend.session.request.call_args_list:
+            request = aiohttp.ClientRequest(**call.kwargs | {"url": URL(call.kwargs["url"])})
+            sent_roles.append(request.url.query.getall("role"))
+        assert sent_roles == [["role_4", "it's"], ["role_1", "role_2, role_3"]]
+
+
 class TestAsyncFilesMerge:
     def test_none_when_no_form_parts(self):
         assert _plan_files(make_plan()) is None
@@ -890,7 +956,7 @@ class TestAsyncRequestTargetPath:
     async def test_request_target(self, url, expected_url):
         sent_url, params = await self._sent_url(url)
         assert sent_url == expected_url
-        assert params == {"database": "db1"}
+        assert params == [("database", "db1")]
 
     @pytest.mark.asyncio
     async def test_ping_normalizes_trailing_proxy_path_slash(self):

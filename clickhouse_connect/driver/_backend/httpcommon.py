@@ -26,7 +26,13 @@ if TYPE_CHECKING:
 
 from clickhouse_connect import common
 from clickhouse_connect.driver._backend.models import QueryRuntime
-from clickhouse_connect.driver.binding import _query_has_trailing_limit_zero, _query_is_read_only, quote_identifier, use_form_encoding
+from clickhouse_connect.driver.binding import (
+    _decode_ch_string_literal,
+    _query_has_trailing_limit_zero,
+    _query_is_read_only,
+    quote_identifier,
+    use_form_encoding,
+)
 from clickhouse_connect.driver.common import ShowClickHouseErrors, coerce_bool, dict_copy
 from clickhouse_connect.driver.compression import LZ4_MISSING_MESSAGE, _lz4_decompressor, _zstd_decompress, available_compression
 from clickhouse_connect.driver.exceptions import (
@@ -47,6 +53,21 @@ ex_tag_header = "X-ClickHouse-Exception-Tag"
 query_id_header = "X-ClickHouse-Query-Id"
 auth_failed_ex_code = "516"  # ClickHouse AUTHENTICATION_FAILED
 retryable_http_statuses = (429, 503, 504)
+
+_QUOTED_ITEM = r"'(?:[^'\\]|\\.)*'"
+_ROLE_LIST_RE = re.compile(rf"\[(?:{_QUOTED_ITEM}(?:, {_QUOTED_ITEM})*)?\]", re.DOTALL)
+_ROLE_ITEM_RE = re.compile(_QUOTED_ITEM, re.DOTALL)
+
+
+def _prepare_params(params: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Send each role as its own `role` key. The client renders a role list as one literal, e.g. "['a', 'b']"."""
+    pairs: list[tuple[str, str]] = []
+    for key, value in params.items():
+        if key == "role" and _ROLE_LIST_RE.fullmatch(value):
+            pairs.extend((key, _decode_ch_string_literal(item)) for item in _ROLE_ITEM_RE.findall(value))
+        else:
+            pairs.append((key, value))
+    return pairs
 
 
 def _request_is_read_only(data: Any, params: Mapping[str, Any], fields: Mapping[str, Any] | None = None) -> bool:

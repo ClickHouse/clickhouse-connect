@@ -927,6 +927,51 @@ def test_role_setting_works(param_client: Client, test_config: TestConfig, clien
     assert res.result_rows == [([role_limited],)]
 
 
+@pytest.mark.http_only("The role setting is unavailable over TCP")
+def test_multiple_role_setting_works(param_client: Client, test_config: TestConfig, client_factory: Callable, call):
+    if test_config.cloud:
+        pytest.skip("Skipping role test in cloud mode - cannot create custom users")
+
+    role_1 = "test_role_1"
+    role_2 = "test_role_2"
+    user_limited = "limit_rows_user"
+    user_password = "R7m!pZt9qL#x"
+
+    call(param_client.command, f"CREATE ROLE IF NOT EXISTS {role_1}")
+    call(param_client.command, f"CREATE ROLE IF NOT EXISTS {role_2}")
+    call(param_client.command, f"CREATE USER IF NOT EXISTS {user_limited} IDENTIFIED BY '{user_password}'")
+    call(param_client.command, f"GRANT SELECT ON system.numbers TO {user_limited}")
+    call(param_client.command, f"GRANT {role_1} TO {user_limited}")
+    call(param_client.command, f"GRANT {role_2} TO {user_limited}")
+    call(param_client.command, f"SET DEFAULT ROLE NONE TO {user_limited}")
+
+    client = client_factory(
+        host=test_config.host,
+        port=test_config.port,
+        username=user_limited,
+        password=user_password,
+    )
+
+    # the default should not have the role
+    res = call(client.query, "SELECT currentRoles()")
+    assert res.result_rows == [([],)]
+
+    # passing it as a per-query setting should work
+    res = call(client.query, "SELECT currentRoles()", settings={"role": [role_1, role_2]})
+    assert res.result_rows == [([role_1, role_2],)]
+
+    # passing it as a per-client setting should work
+    role_client = client_factory(
+        host=test_config.host,
+        port=test_config.port,
+        username=user_limited,
+        password=user_password,
+        settings={"role": [role_1, role_2]},
+    )
+    res = call(role_client.query, "SELECT currentRoles()")
+    assert res.result_rows == [([role_1, role_2],)]
+
+
 def test_changeable_in_readonly_custom_setting(
     param_client: Client, test_config: TestConfig, client_factory: Callable, client_mode: str, call
 ):

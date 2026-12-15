@@ -27,6 +27,7 @@ from aiohttp.helpers import ceil_timeout
 from clickhouse_connect import common
 from clickhouse_connect.driver._backend.httpcommon import (
     _classify_request_read_only,
+    _prepare_params,
     _read_request_retryable,
     _request_is_read_only,
     auth_failed_ex_code,
@@ -720,7 +721,7 @@ class HttpAsyncBackend:
             try:
                 # Construct full URL (aiohttp doesn't have base_url)
                 url = self._base_url
-                request_kwargs = {"method": method, "url": url, "params": final_params, "headers": req_headers}
+                request_kwargs = {"method": method, "url": url, "params": _prepare_params(final_params), "headers": req_headers}
                 if self.server_host_name and self.ssl_context is not None:
                     request_kwargs["ssl"] = self.ssl_context
                     request_kwargs["server_hostname"] = self.server_host_name
