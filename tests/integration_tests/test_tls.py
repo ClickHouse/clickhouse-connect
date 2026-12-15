@@ -29,7 +29,9 @@ TLS_GROUPS = {
 }
 TLS_VERSIONS = {0x0301: "TLSv1", 0x0302: "TLSv1.1", 0x0303: "TLSv1.2", 0x0304: "TLSv1.3"}
 TLS_HANDSHAKE = 22
+TLS_CLIENT_HELLO = 1
 TLS_SERVER_HELLO = 2
+TLS_SUPPORTED_GROUPS = 10
 TLS_SUPPORTED_VERSIONS = 43
 TLS_KEY_SHARE = 51
 # Cloud service hosts are <id>.<region>.<provider>.clickhouse.cloud
@@ -122,22 +124,50 @@ def server_hello(message: bytes) -> tuple[str, str]:
     return TLS_VERSIONS.get(version, f"0x{version:04x}"), group_name
 
 
+def client_hello_groups(message: bytes) -> tuple[str, ...]:
+    """The supported_groups of a ClientHello handshake message, in the order of the client."""
+    # Skip the handshake header, the version, the random, the session ID, the cipher suites and the compression methods.
+    position = 4 + 2 + 32
+    for length_size in (1, 2, 1):
+        position += length_size + int.from_bytes(message[position : position + length_size], "big")
+    end = min(len(message), position + 2 + int.from_bytes(message[position : position + 2], "big"))
+    position += 2
+    while position + 4 <= end:
+        extension = int.from_bytes(message[position : position + 2], "big")
+        length = int.from_bytes(message[position + 2 : position + 4], "big")
+        position += 4
+        if extension == TLS_SUPPORTED_GROUPS:
+            codes = message[position + 2 : position + length]
+            return tuple(
+                TLS_GROUPS.get(code, f"0x{code:04x}")
+                for code in (int.from_bytes(codes[i : i + 2], "big") for i in range(0, len(codes) - 1, 2))
+            )
+        position += length
+    return ()
+
+
 def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> dict:
-    """Record the TLS version and key exchange group of each handshake that clients do with server_hostname.
+    """Record the TLS version, the key exchange group and the offered groups of each handshake with server_hostname.
 
     SSLSocket.group() exists only on Python 3.15 and later, so the version and the group come from the
-    ServerHello, through the TLS message callback of the context (the private debug hook of the ssl module).
-    They are read during the handshake, so a connection that closes before the test reads them still counts.
+    ServerHello, and the offered groups from the ClientHello, through the TLS message callback of the context
+    (the private debug hook of the ssl module). They are read during the handshake, so a connection that closes
+    before the test reads them still counts.
     """
     handshakes = {}
+    offers = {}
     # The TLS layer can send the host name without its trailing dot
     server_hostname = server_hostname.rstrip(".").lower()
 
     def on_message(connection, direction, _version, content_type, message_type, data):
-        if direction == "read" and content_type == TLS_HANDSHAKE and message_type == TLS_SERVER_HELLO:
-            if (getattr(connection, "server_hostname", None) or "").rstrip(".").lower() == server_hostname:
-                # After a HelloRetryRequest, the second ServerHello replaces the first
-                handshakes[connection] = server_hello(data)
+        if content_type != TLS_HANDSHAKE or (getattr(connection, "server_hostname", None) or "").rstrip(".").lower() != server_hostname:
+            return
+        if direction == "write" and message_type == TLS_CLIENT_HELLO:
+            # After a HelloRetryRequest, the second ClientHello offers the same groups
+            offers.setdefault(connection, client_hello_groups(data))
+        elif direction == "read" and message_type == TLS_SERVER_HELLO:
+            # After a HelloRetryRequest, the second ServerHello replaces the first
+            handshakes[connection] = (*server_hello(data), offers.get(connection, ()))
 
     for name in ("wrap_socket", "wrap_bio"):
         original = getattr(ssl.SSLContext, name)
@@ -165,7 +195,8 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     """The default TLS settings complete a TLS 1.3 handshake with Cloud, with the hybrid X25519MLKEM768 group.
 
     A Cloud service that selects a classical group fails the test. A runtime without X25519MLKEM768 (OpenSSL
-    older than 3.5) skips the group check, and the Cloud job fails when no hybrid handshake is reported.
+    older than 3.5) must not offer it and must negotiate X25519. The Cloud job fails when the test does not
+    pass with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
@@ -191,11 +222,13 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         # The recorder stays on the new connection: close it, so that later tests do not reuse it
         httputil.default_pool_manager().clear()
 
+    # The expected support: OpenSSL added X25519MLKEM768 in 3.5. A client offer that differs fails the test,
+    # for example after a backport, so that this rule is updated.
     hybrid_support = "yes" if ssl.OPENSSL_VERSION_INFO >= (3, 5) else "no:openssl<3.5"
     stack = f"{' '.join(ssl.OPENSSL_VERSION.split()[:2])} Python {platform.python_version()}"
     cloud = CLOUD_HOST.fullmatch(test_config.host.rstrip(".").lower())
     location = f"{cloud['provider']}/{cloud['region']}" if cloud else "unknown"
-    for version, group in handshakes.values():
+    for version, group, _ in handshakes.values():
         record_property(
             "pq_tls",
             f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support} "
@@ -209,7 +242,12 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     if result != 1:
         pytest.fail("SELECT 1 did not return 1", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
-    assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
-    if hybrid_support != "yes":
-        pytest.skip(f"X25519MLKEM768 needs OpenSSL 3.5 or later, found {stack}")
-    assert {group for _, group in handshakes.values()} == {HYBRID_GROUP}
+    assert {version for version, _, _ in handshakes.values()} == {"TLSv1.3"}
+    offers_hybrid = {HYBRID_GROUP in offered for _, _, offered in handshakes.values()}
+    groups = {group for _, group, _ in handshakes.values()}
+    if hybrid_support == "yes":
+        assert offers_hybrid == {True}, f"The client did not offer {HYBRID_GROUP} with {stack}. Check the OpenSSL configuration."
+        assert groups == {HYBRID_GROUP}
+    else:
+        assert offers_hybrid == {False}, f"The client offered {HYBRID_GROUP} with {stack}. Update the expected hybrid support."
+        assert groups == {"X25519"}

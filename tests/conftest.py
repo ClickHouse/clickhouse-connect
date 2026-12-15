@@ -19,15 +19,19 @@ def clean_global_state():
 
 
 def pytest_terminal_summary(terminalreporter) -> None:
-    """Print the PQ-TLS lines that the TLS tests record. The xdist workers do not show test logs."""
-    lines = [
-        value
-        for reports in terminalreporter.stats.values()
-        for report in reports
-        if getattr(report, "when", None) == "call"
-        for name, value in getattr(report, "user_properties", ())
-        if name == "pq_tls"
-    ]
+    """Print the PQ-TLS lines that the TLS tests record, and the outcome of each of these tests.
+
+    The xdist workers do not show test logs. The Cloud job checks these lines.
+    """
+    lines = []
+    for reports in terminalreporter.stats.values():
+        for report in reports:
+            if getattr(report, "when", None) != "call":
+                continue
+            values = [value for name, value in getattr(report, "user_properties", ()) if name == "pq_tls"]
+            if values:
+                lines.extend(values)
+                lines.append(f"PQ-TLS-RESULT {report.head_line} {report.outcome}")
     if lines:
         terminalreporter.section("PQ-TLS")
         for line in lines:
