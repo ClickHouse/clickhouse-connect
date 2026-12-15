@@ -243,10 +243,15 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         pytest.fail("SELECT 1 did not return 1", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _, _ in handshakes.values()} == {"TLSv1.3"}
+    # X25519 is the classical fallback, and an empty offer means that the ClientHello was not read
+    offers_x25519 = {"X25519" in offered for _, _, offered in handshakes.values()}
+    assert offers_x25519 == {True}, f"The client did not offer X25519 with {stack}. Check its TLS settings and the OpenSSL configuration."
     offers_hybrid = {HYBRID_GROUP in offered for _, _, offered in handshakes.values()}
     groups = {group for _, group, _ in handshakes.values()}
     if hybrid_support == "yes":
-        assert offers_hybrid == {True}, f"The client did not offer {HYBRID_GROUP} with {stack}. Check the OpenSSL configuration."
+        assert offers_hybrid == {True}, (
+            f"The client did not offer {HYBRID_GROUP} with {stack}. Check its TLS settings and the OpenSSL configuration."
+        )
         assert groups == {HYBRID_GROUP}
     else:
         assert offers_hybrid == {False}, f"The client offered {HYBRID_GROUP} with {stack}. Update the expected hybrid support."
