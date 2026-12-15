@@ -8,6 +8,7 @@ description = "ClickHouse Database Core Driver for Python, Pandas, and Superset"
 readme = "README.md"
 authors = [{ name = "ClickHouse Inc.", email = "clients@clickhouse.com" }]
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 keywords = ["clickhouse", "superset", "sqlalchemy", "http", "driver"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
