@@ -60,7 +60,7 @@ clickhousedb = "clickhouse_connect.cc_sqlalchemy.dialect:ClickHouseDialect"
 "clickhousedb.async" = "clickhouse_connect.cc_sqlalchemy.asyncio:ClickHouseAsyncDialect"
 
 [tool.setuptools]
-# Keep the `setup.py` defaults: the wheel ships no `.pyx`, `.pxd` or `.c` sources, and only regular packages.
+# The wheel ships no `.pyx`, `.pxd` or `.c` sources, and only regular packages, not namespace packages.
 include-package-data = false
 
 [tool.setuptools.dynamic]

@@ -51,5 +51,4 @@ else:
         c_module.optional = not require_c
 
 
-# The project metadata is in `pyproject.toml`. This file only adds the Cython extensions, because they need code.
 setup(ext_modules=c_modules)
