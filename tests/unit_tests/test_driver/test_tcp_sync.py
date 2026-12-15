@@ -3,6 +3,7 @@ import gc
 import socket
 import ssl
 import struct
+import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -15,7 +16,7 @@ import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import _tcpclient
-from clickhouse_connect.driver._backend import tcp_sync
+from clickhouse_connect.driver._backend import tcp_sync, tcpcommon
 from clickhouse_connect.driver._backend.httpcommon import parse_command_body
 from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver._backend.operations import CommandOp, QueryOp
@@ -1920,6 +1921,49 @@ def test_tcp_eof_is_not_http_error_text(scripted, codec):
         with pytest.raises(OperationalError) as error:
             next(stream)
     assert type(error.value) is OperationalError
+
+
+def test_tcp_rust_query_with_older_binding(scripted, monkeypatch):
+    backend, peer = scripted
+    core = pytest.importorskip("_ch_core")
+    excluded = {"TCP_BLOCK_API_VERSION", "TcpBlock", "TcpBlockDecoder"}
+    legacy_core = SimpleNamespace(**{name: value for name, value in vars(core).items() if name not in excluded})
+    monkeypatch.setitem(sys.modules, "_ch_core", legacy_core)
+    backend._engine = tcpcommon.engine_factory()
+    assert backend._engine is core.TcpConnection
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        sock.sendall(_data(_ROWS) + _END)
+
+    peer(respond)
+    context = QueryContext(apply_server_tz=True)
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    execution = backend.execute_query(context, runtime, "SELECT 13")
+    result = _make_native_transform("rust_strict").parse_response(RespBuffCls(execution.source), context)
+    assert result.result_rows == [(13,), (79,)]
+
+
+def test_tcp_schema_mismatch_raises_data_error(scripted):
+    backend, peer = scripted
+    core = pytest.importorskip("_ch_core")
+    if getattr(core, "TCP_BLOCK_API_VERSION", 0) < 1:
+        pytest.skip("Requires TCP block API 1")
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        different = _block(1, ("other", "UInt8", b"\x4f"))
+        sock.sendall(_data(_ROWS) + _data(different) + _END)
+
+    peer(respond)
+    context = QueryContext(streaming=True, apply_server_tz=True)
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    execution = backend.execute_query(context, runtime, "SELECT 13")
+    result = _make_native_transform("rust_strict").parse_response(RespBuffCls(execution.source), context)
+    with result.row_block_stream as stream:
+        assert next(stream) == [(13,), (79,)]
+        with pytest.raises(DataError, match="Block 1 schema differs from the first block"):
+            next(stream)
 
 
 def test_stream_reset_after_rows_is_operational_error(scripted):
