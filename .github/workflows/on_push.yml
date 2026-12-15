@@ -453,12 +453,14 @@ jobs:
         # test_cloud_tls_key_exchange prints a PQ-TLS line for each handshake and a PQ-TLS-RESULT line with its
         # outcome. Each client, with each TLS option of the test, needs exactly one result, which passed, and only
         # hybrid TLS 1.3 handshakes on a runtime with hybrid support. A skipped, renamed, deselected or retried test
-        # fails the job, and so does a result of a case that is not in the lists below (CLOUD_TLS_OPTIONS).
+        # fails the job, and so does a result of a case that is not in the lists below (CLOUD_TLS_OPTIONS), or a PQ-TLS
+        # record that is not in the form of the test.
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         run: |
           log="$RUNNER_TEMP/cloud-tests.log"
           status=0
           cases=0
+          records=0
           for client in sync async; do
             for options in default ca_cert server_host_name dedicated_pool http_proxy https_proxy; do
               cases=$((cases + 1))
@@ -467,6 +469,7 @@ jobs:
               passed=$(grep -aFc "PQ-TLS-RESULT ${name} passed" "$log" || true)
               lines=$(grep -aF "PQ-TLS protocol=" "$log" | grep -aE " client=${client} options=${options}( |$)" || true)
               total=$(printf '%s' "$lines" | grep -c "" || true)
+              records=$((records + total))
               hybrid=$(printf '%s' "$lines" | grep -Ec "PQ-TLS protocol=https tls=TLSv1\.3 group=X25519MLKEM768 hybrid_support=yes .* client=${client} options=${options}( |$)" || true)
               if [ "${results:-0}" -ne 1 ] || [ "${passed:-0}" -ne 1 ] || [ "$total" -eq 0 ] || [ "$hybrid" -ne "$total" ]; then
                 echo "::error::${name} did not pass once with a hybrid TLS 1.3 handshake on each connection"
@@ -474,6 +477,12 @@ jobs:
               fi
             done
           done
+          # Each record has one marker: a record in another form, or two records on one line, change the count
+          markers=$(grep -aoE "PQ-TLS [a-z_]+=" "$log" | wc -l)
+          if [ "$markers" -ne "$records" ]; then
+            echo "::error::the log has ${markers} PQ-TLS records, and ${records} of them are in the form of test_cloud_tls_key_exchange"
+            status=1
+          fi
           all=$(grep -aFc "PQ-TLS-RESULT test_cloud_tls_key_exchange[" "$log" || true)
           if [ "${all:-0}" -ne "$cases" ]; then
             echo "::error::test_cloud_tls_key_exchange has ${all:-0} results, expected ${cases}: update the cases of this step"
