@@ -894,6 +894,12 @@ def test_pq_tls_attempt_hook():
         ("us-east-2.aws.clickhouse.cloud", "unknown"),
         ("abc123.us-east-2.aws.clickhouse.cloud.example.com", "unknown"),
         ("abc123.us-east-2.aws.example.com", "unknown"),
+        # Each label of the suffix, and an empty service, region or provider
+        ("abc123.us-east-2.aws.clickhouse.com", "unknown"),
+        ("abc123.us-east-2.aws.example.cloud", "unknown"),
+        (".us-east-2.aws.clickhouse.cloud", "unknown"),
+        ("abc123..aws.clickhouse.cloud", "unknown"),
+        ("abc123.us-east-2..clickhouse.cloud", "unknown"),
     ],
     ids=[
         "aws",
@@ -908,6 +914,11 @@ def test_pq_tls_attempt_hook():
         "no_service",
         "other_domain_after",
         "other_domain",
+        "other_last_label",
+        "other_second_label",
+        "no_service_label",
+        "no_region",
+        "no_provider",
     ],
 )
 def test_cloud_location(host, location):

@@ -12,6 +12,7 @@ import ssl
 import tempfile
 import threading
 import time
+import warnings
 
 import certifi
 import pytest
@@ -730,17 +731,20 @@ def test_cloud_tls_ca_cert_refused(request, client_mode, client_factory, call, m
         httputil.default_pool_manager().clear()
     pause = pause_for(client_mode, call)
     query_failed = False
-    # The logs and the error messages of a failed connection can show the host.
+    # The logs, the warnings and the error messages of a failed connection can show the host: a client that does not
+    # check the certificate, which this test is for, gets a urllib3 warning with the host.
     log_threshold = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
-        try:
-            client = client_factory(interface="https", ca_cert=ca_file)
-            call(client.command, "SELECT 1")
-        except Exception:  # noqa: BLE001
-            query_failed = True
-        pause(LATE_CONNECTION_WAIT_SECONDS)
-        wait_for_trust_decisions(recorded, pause)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                client = client_factory(interface="https", ca_cert=ca_file)
+                call(client.command, "SELECT 1")
+            except Exception:  # noqa: BLE001
+                query_failed = True
+            pause(LATE_CONNECTION_WAIT_SECONDS)
+            wait_for_trust_decisions(recorded, pause)
     finally:
         logging.disable(log_threshold)
     if client_mode == "sync":
