@@ -1,5 +1,7 @@
 import contextlib
+import socket
 import ssl
+import threading
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -334,6 +336,41 @@ def test_record_tls_hello_retry_request(monkeypatch):
     assert list(handshakes.values()) == [("TLSv1.3", "secp256r1")]
 
 
+def local_tls_server(server_group: str, maximum_version: ssl.TLSVersion, sent: list) -> ssl.SSLContext:
+    """A TLS server context that allows only server_group, and adds each ServerHello that it sends to sent (a
+    HelloRetryRequest has the same message type)."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
+    context.maximum_version = maximum_version
+    try:
+        context.set_ecdh_curve(server_group)
+    except (ValueError, ssl.SSLError):
+        # Python 3.10, and a Python with OpenSSL 1.1.1, set the group through an EC key, and X25519 has none
+        if server_group != "X25519":
+            raise
+        pytest.skip("set_ecdh_curve() of this Python cannot select X25519")
+
+    def count_server_hellos(_connection, direction, _version, content_type, message_type, _data):
+        if direction == "write" and content_type == 22 and message_type == 2:
+            sent.append(message_type)
+
+    context._msg_callback = count_server_hellos
+    return context
+
+
+def handshake_in_memory(client, server, client_in, client_out, server_in, server_out) -> None:
+    """A fixed number of handshake rounds between two SSLObjects: a handshake that does not end in them is not
+    complete afterwards, the rounds do not wait."""
+    for _ in range(5):
+        with contextlib.suppress(ssl.SSLWantReadError):
+            client.do_handshake()
+        server_in.write(client_out.read())
+        with contextlib.suppress(ssl.SSLWantReadError):
+            server.do_handshake()
+        client_in.write(server_out.read())
+
+
+@pytest.mark.parametrize("transport", ["memory", "socket"])
 @pytest.mark.parametrize(
     "server_group, maximum_version, expected, server_hellos",
     [
@@ -346,45 +383,70 @@ def test_record_tls_hello_retry_request(monkeypatch):
     ],
     ids=["key_share", "hello_retry_request", "tls1.2"],
 )
-def test_record_tls_completed_handshake(monkeypatch, server_group, maximum_version, expected, server_hellos):
+def test_record_tls_completed_handshake(monkeypatch, transport, server_group, maximum_version, expected, server_hellos):
     """The recorder of the Cloud test reads the TLS version and the group of a complete handshake between a client
     with the default settings and a local server that allows only server_group.
 
     The server can select no other group, its version() is the version that it negotiated, and its own message
-    callback counts the ServerHello messages that it sent (a HelloRetryRequest has the same message type).
+    callback counts the ServerHello messages that it sent. The memory transport goes through wrap_bio (the async
+    client), the socket transport through wrap_socket (the sync client).
     """
-    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
-    server_context.maximum_version = maximum_version
-    try:
-        server_context.set_ecdh_curve(server_group)
-    except (ValueError, ssl.SSLError):
-        # Python 3.10, and a Python with OpenSSL 1.1.1, set the group through an EC key, and X25519 has none
-        pytest.skip(f"set_ecdh_curve() of this Python cannot select {server_group}")
     sent = []
+    server_context = local_tls_server(server_group, maximum_version, sent)
+    client_context = ssl.create_default_context(cafile=TEST_CA)
+    with contextlib.ExitStack() as stack:
+        if transport == "memory":
+            bios = [ssl.MemoryBIO() for _ in range(4)]
+            client_in, client_out, server_in, server_out = bios
+            # Before record_tls, so that the server keeps its own message callback
+            server = server_context.wrap_bio(server_in, server_out, server_side=True)
+            handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
+            client = client_context.wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
+            handshake_in_memory(client, server, *bios)
+        else:
+            client_socket, server_socket = socket.socketpair()
+            for sock in (client_socket, server_socket):
+                # A handshake that does not end fails at this timeout, it does not wait for ever
+                sock.settimeout(5)
+                stack.callback(sock.close)
+            server = server_context.wrap_socket(server_socket, server_side=True, do_handshake_on_connect=False)
+            stack.callback(server.close)
+            handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
+            client = client_context.wrap_socket(client_socket, server_hostname="server1.clickhouse.test", do_handshake_on_connect=False)
+            stack.callback(client.close)
+            errors = []
 
-    def count_server_hellos(_connection, direction, _version, content_type, message_type, _data):
-        if direction == "write" and content_type == 22 and message_type == 2:
-            sent.append(message_type)
+            def accept():
+                try:
+                    server.do_handshake()
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(ex)
 
-    server_context._msg_callback = count_server_hellos
-    client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
-    # Before record_tls, so that the server keeps its own message callback
-    server = server_context.wrap_bio(server_in, server_out, server_side=True)
-    handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
-    client = ssl.create_default_context(cafile=TEST_CA).wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
-    # A fixed number of rounds: a handshake that does not end in them fails below, it does not wait
-    for _ in range(5):
-        with contextlib.suppress(ssl.SSLWantReadError):
+            thread = threading.Thread(target=accept, daemon=True)
+            thread.start()
             client.do_handshake()
-        server_in.write(client_out.read())
-        with contextlib.suppress(ssl.SSLWantReadError):
-            server.do_handshake()
-        client_in.write(server_out.read())
-    assert (client.version(), server.version()) == (expected[0], expected[0])
+            thread.join(10)
+            assert not thread.is_alive() and not errors
+        assert (client.version(), server.version()) == (expected[0], expected[0])
     assert len(sent) == server_hellos
     assert list(handshakes.values()) == [expected]
     assert list(offers) == list(handshakes)
+
+
+def test_record_tls_other_server_name(monkeypatch):
+    """The recorder records no TLS connection to another server name."""
+    sent = []
+    server_context = local_tls_server("prime256v1", ssl.TLSVersion.TLSv1_3, sent)
+    bios = [ssl.MemoryBIO() for _ in range(4)]
+    server = server_context.wrap_bio(bios[2], bios[3], server_side=True)
+    handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
+    client_context = ssl.create_default_context(cafile=TEST_CA)
+    # The certificate is for server1.clickhouse.test: the client checks its CA, not its name
+    client_context.check_hostname = False
+    client = client_context.wrap_bio(bios[0], bios[1], server_hostname="server2.clickhouse.test")
+    handshake_in_memory(client, server, *bios)
+    assert client.version() == "TLSv1.3"
+    assert (handshakes, offers) == ({}, {})
 
 
 def test_option_failure_ca_cert_without_file():

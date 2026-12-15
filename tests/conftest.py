@@ -21,19 +21,28 @@ def clean_global_state():
 def pytest_terminal_summary(terminalreporter) -> None:
     """Print the PQ-TLS lines that the TLS tests record, and the outcome of each attempt of these tests.
 
-    An attempt that fails before its handshake has no PQ-TLS line, but its outcome is printed too.
-    The xdist workers do not show test logs. The Cloud job checks these lines.
+    An attempt that fails before its handshake has no PQ-TLS line, but its outcome is printed too. A test that
+    runs again (a rerun of its setup or its call, or a second run of its body in the same call) gets a line for
+    each attempt. The xdist workers do not show test logs. The Cloud job checks these lines.
     """
+    reports = [report for group in terminalreporter.stats.values() for report in group if hasattr(report, "when")]
+    pq_tests = {
+        report.nodeid
+        for report in reports
+        if any(name in ("pq_tls", "pq_tls_attempt") for name, _ in getattr(report, "user_properties", ()))
+    }
     lines = []
-    for reports in terminalreporter.stats.values():
-        for report in reports:
-            if getattr(report, "when", None) != "call":
-                continue
-            properties = getattr(report, "user_properties", ())
-            values = [value for name, value in properties if name == "pq_tls"]
-            if values or any(name == "pq_tls_attempt" for name, _ in properties):
-                lines.extend(values)
-                lines.append(f"PQ-TLS-RESULT {report.head_line} {report.outcome}")
+    for report in reports:
+        if report.nodeid not in pq_tests:
+            continue
+        properties = getattr(report, "user_properties", ())
+        if report.when == "call":
+            lines.extend(value for name, value in properties if name == "pq_tls")
+            # The properties of each run of the body add up in the report of its call
+            attempts = sum(name == "pq_tls_attempt" for name, _ in properties)
+            lines.extend([f"PQ-TLS-RESULT {report.head_line} {report.outcome}"] * max(attempts, 1))
+        elif report.outcome == "rerun":
+            lines.append(f"PQ-TLS-RESULT {report.head_line} {report.outcome}")
     if lines:
         terminalreporter.section("PQ-TLS")
         for line in lines:
