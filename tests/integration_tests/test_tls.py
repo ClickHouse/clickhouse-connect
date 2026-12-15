@@ -133,10 +133,10 @@ def test_hybrid_tls_key_exchange(client_factory, call, monkeypatch):
 def server_hello(message: bytes) -> tuple[str, str] | None:
     """The TLS version and the key exchange group of a ServerHello handshake message.
 
-    None for a HelloRetryRequest: its group is the one that the server asks for, not the one of the handshake.
+    A HelloRetryRequest has the message type of a ServerHello. With a key_share, it names the group that the server
+    selected, and the ServerHello that follows must have the same group (RFC 8446, section 4.2.8). With no key_share
+    (only a cookie), the server has selected no group yet: None.
     """
-    if message[6:38] == HELLO_RETRY_REQUEST_RANDOM:
-        return None
     version, group = int.from_bytes(message[4:6], "big"), None
     # Skip the handshake header, the version, the random, the session ID, the cipher suite and the compression method.
     position = 4 + 2 + 32
@@ -153,6 +153,8 @@ def server_hello(message: bytes) -> tuple[str, str] | None:
         elif extension == TLS_KEY_SHARE and length >= 2:
             group = int.from_bytes(message[position : position + 2], "big")
         position += length
+    if group is None and message[6:38] == HELLO_RETRY_REQUEST_RANDOM:
+        return None
     # A TLS 1.2 ServerHello has no key_share
     group_name = "unknown" if group is None else TLS_GROUPS.get(group, f"0x{group:04x}")
     return TLS_VERSIONS.get(version, f"0x{version:04x}"), group_name
@@ -203,8 +205,8 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, *server_hostnames: str) -> tuple
             # After a HelloRetryRequest, the second ClientHello offers the same groups
             offers.setdefault(connection, client_hello_groups(data))
         elif direction == "read" and message_type == TLS_SERVER_HELLO:
-            # Only the ServerHello that ends the key exchange: a connection that ends after a HelloRetryRequest has
-            # only its offer
+            # The ServerHello after a HelloRetryRequest replaces the record of the HelloRetryRequest, and a
+            # HelloRetryRequest with no group gives no record
             record = server_hello(data)
             if record:
                 handshakes[connection] = record
@@ -348,8 +350,8 @@ def option_failure(tls_options: str, connections, tunnels: list, shared_pool_siz
     use host as its server name; with a proxy, each connection must go through a tunnel; and with an option, the
     sync client must not use the shared pool, which has the default TLS settings.
     """
-    if tls_options == "ca_cert" and ca_file:
-        failure = ca_cert_failure(connections, ca_file)
+    if tls_options == "ca_cert":
+        failure = ca_cert_failure(connections, ca_file) if ca_file else "The ca_cert case has no CA file."
         if failure:
             return failure
     if tls_options == "server_host_name" and any(server_name(connection) != host.rstrip(".").lower() for connection in connections):
@@ -373,6 +375,7 @@ def connect_proxy(target: str):
     tunnels: list[str] = []
     sockets = [listener]
     threads: list[threading.Thread] = []
+    stopped = threading.Event()
 
     def start(function, *args) -> None:
         thread = threading.Thread(target=function, args=args, daemon=True)
@@ -395,13 +398,18 @@ def connect_proxy(target: str):
                 if not data:
                     return
                 request += data
-            method, requested = request.split()[:2]
-            if method != b"CONNECT" or requested.decode().lower() != target.lower():
+            parts = request.split()
+            requested = parts[1].decode("latin-1").lower() if len(parts) > 1 else ""
+            if parts[:1] != [b"CONNECT"] or requested != target.lower():
                 connection.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 return
             host, port = target.rsplit(":", 1)
             upstream = socket.create_connection((host, int(port)), timeout=30)
             sockets.append(upstream)
+            if stopped.is_set():
+                # The block ended while the proxy connected
+                upstream.close()
+                return
             # Counted before the client can start its TLS connection in the tunnel
             tunnels.append(target)
             connection.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -419,6 +427,7 @@ def connect_proxy(target: str):
     try:
         yield f"http://127.0.0.1:{listener.getsockname()[1]}", tunnels
     finally:
+        stopped.set()
         # A close alone does not stop a thread that waits on a socket, a shutdown does
         for sock in list(sockets):
             with contextlib.suppress(OSError):
@@ -463,7 +472,7 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     ca_file = ca_file_with_test_root(tmp_path) if tls_options == "ca_cert" else None
     # The server_host_name case dials an address of the service, with its name as the server name for the TLS
     # certificate and the Host header, as with a tunnel. The recorder also records the connections to the address,
-    # so that a TLS connection that does not send the name fails.
+    # so that a TLS connection that does not send the name fails. The test does not check the Host header.
     address = ""
     if tls_options == "server_host_name":
         address = socket.getaddrinfo(test_config.host, test_config.port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
@@ -510,7 +519,7 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     if tls_options == "http_proxy" and proxy:
         # The sync client keeps a proxy pool for each host and proxy: close the one of the proxy of this test
         for key in [key for key in httputil._proxy_managers if key.endswith(f"__{proxy}")]:
-            httputil._proxy_managers.pop(key).clear()
+            httputil._close_pool_manager(httputil._proxy_managers.pop(key))
     if client_mode == "sync":
         # The shared pool has the default TLS settings: with an option, the client must not use it
         shared_pool_size = len(httputil.default_pool_manager().pools)

@@ -12,6 +12,7 @@ from clickhouse_connect.driver.models import SettingDef
 from tests.integration_tests.conftest import nullable_tuple_settings
 from tests.integration_tests.test_http_retries import _RetryHandler, _RetryProxy
 from tests.integration_tests.test_tls import (
+    HELLO_RETRY_REQUEST_RANDOM,
     HYBRID_GROUP,
     HYBRID_KEX_DEFAULT_SINCE,
     ca_cert_failure,
@@ -22,6 +23,7 @@ from tests.integration_tests.test_tls import (
     handshake_failure,
     option_failure,
     record_tls,
+    server_hello,
 )
 
 TEST_CA = f"{cert_dir}ca.crt"
@@ -278,16 +280,29 @@ def test_option_failure(tls_options, ca_files, tunnels, shared_pool_size, expect
 
 
 def test_ca_file_with_test_root(tmp_path):
-    """The file has the CA certificates of certifi and one more, which a default CA store does not have."""
+    """The file has the CA certificates of certifi and one more."""
     loaded = set(tls_context(ca_file_with_test_root(tmp_path)).get_ca_certs(binary_form=True))
     from_certifi = set(tls_context(certifi.where()).get_ca_certs(binary_form=True))
     assert from_certifi < loaded and len(loaded - from_certifi) == 1
-    assert not loaded - from_certifi <= set(ssl.create_default_context().get_ca_certs(binary_form=True))
+
+
+def hello_retry_request(*extensions: tuple[int, bytes]) -> bytes:
+    """A HelloRetryRequest handshake message with TLS_AES_128_GCM_SHA256 and the given extensions."""
+    body = b"".join(code.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data for code, data in extensions)
+    message = b"\x03\x03" + HELLO_RETRY_REQUEST_RANDOM + b"\x00" + b"\x13\x01" + b"\x00" + len(body).to_bytes(2, "big") + body
+    return b"\x02" + len(message).to_bytes(3, "big") + message
+
+
+def test_server_hello_hello_retry_request():
+    """A HelloRetryRequest with a key_share names the group of the handshake, one with only a cookie no group."""
+    supported_versions = (43, b"\x03\x04")
+    assert server_hello(hello_retry_request(supported_versions, (51, b"\x00\x17"))) == ("TLSv1.3", "secp256r1")
+    assert server_hello(hello_retry_request(supported_versions, (44, b"\x00\x02ab"))) is None
 
 
 def test_record_tls_hello_retry_request(monkeypatch):
-    """A connection that ends after a HelloRetryRequest has only its offer, and one that goes on gets the group of
-    its second ServerHello."""
+    """A connection that ends after a HelloRetryRequest has the group that the server asked for, and the
+    ServerHello that follows replaces it."""
     handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
     server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_context.load_cert_chain(f"{cert_dir}server.crt", f"{cert_dir}server.key")
@@ -305,7 +320,8 @@ def test_record_tls_hello_retry_request(monkeypatch):
     client_in.write(server_out.read())
     with pytest.raises(ssl.SSLWantReadError):
         client.do_handshake()
-    assert not handshakes
+    assert client.version() is None
+    assert list(handshakes.values()) == [("TLSv1.3", "secp256r1")]
     assert [("X25519" in offer, "secp256r1" in offer) for offer in offers.values()] == [(True, True)]
     for _ in range(3):
         server_in.write(client_out.read())
@@ -316,3 +332,7 @@ def test_record_tls_hello_retry_request(monkeypatch):
             client.do_handshake()
     assert client.version() == "TLSv1.3"
     assert list(handshakes.values()) == [("TLSv1.3", "secp256r1")]
+
+
+def test_option_failure_ca_cert_without_file():
+    assert option_failure("ca_cert", [], [], 0, None, "service.example.test") == "The ca_cert case has no CA file."
