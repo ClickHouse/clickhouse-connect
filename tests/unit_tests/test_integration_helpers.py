@@ -8,7 +8,7 @@ import pytest
 from clickhouse_connect.driver.models import SettingDef
 from tests.integration_tests.conftest import nullable_tuple_settings
 from tests.integration_tests.test_http_retries import _RetryHandler, _RetryProxy
-from tests.integration_tests.test_tls import HYBRID_GROUP, expected_hybrid_support, handshake_failure
+from tests.integration_tests.test_tls import HYBRID_GROUP, HYBRID_KEX_DEFAULT_SINCE, expected_hybrid_support, handshake_failure
 
 
 @pytest.mark.parametrize("value", ["0", "1"])
@@ -110,6 +110,13 @@ def test_retry_proxy_query_release_timeout(monkeypatch):
 )
 def test_expected_hybrid_support(version_text, version_info, expected):
     assert expected_hybrid_support(version_text, version_info) == expected
+
+
+def test_hybrid_kex_default_since_entries():
+    """Each entry gives a release of its own line."""
+    assert HYBRID_KEX_DEFAULT_SINCE
+    for line, since in HYBRID_KEX_DEFAULT_SINCE.items():
+        assert len(line) == 2 and len(since) == 3 and since[:2] == line
 
 
 @pytest.mark.parametrize(

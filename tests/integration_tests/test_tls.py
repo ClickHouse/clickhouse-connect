@@ -219,7 +219,7 @@ def handshake_failure(hybrid_support: str | None, group: str, offered: tuple[str
     """Why one handshake of the Cloud test fails, or None when it passes.
 
     group is the group that Cloud selected, and offered are the groups of the client's ClientHello. The messages
-    show group names only: they come from TLS_GROUPS or are code points.
+    show only group names (from TLS_GROUPS, or code points), the stack text and the OpenSSL version text.
     """
     offer = ", ".join(offered) or "no groups read"
     if hybrid_support is None:
