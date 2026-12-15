@@ -46,9 +46,9 @@ HYBRID_KEX_DEFAULT_SINCE = {(3, 5): (3, 5, 0)}
 # or "OpenSSL 1.1.1k  FIPS 25 Mar 2021". Development and pre-release builds, builds with other text, forks and other
 # TLS libraries (LibreSSL, BoringSSL, AWS-LC) do not match.
 OPENSSL_RELEASE = re.compile(r"OpenSSL (\d+)\.(\d+)\.(\d+)[a-z]{0,2}(?: +FIPS)? +\d{1,2} [A-Za-z]{3} \d{4}")
-# The seconds that the Cloud test waits after its query, so that it also checks a connection that the client starts
-# after the query ends (in the background)
-LATE_CONNECTIONS = 0.5
+# The Cloud test waits this time after its query, so that it also checks a connection that the client starts after
+# the query ends (in the background)
+LATE_CONNECTION_WAIT_SECONDS = 0.5
 
 
 def test_basic_tls(client_factory, call):
@@ -159,13 +159,14 @@ def client_hello_groups(message: bytes) -> tuple[str, ...]:
     return ()
 
 
-def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> dict:
-    """Record the TLS version, the key exchange group and the offered groups of each handshake with server_hostname.
+def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> tuple[dict, dict]:
+    """Record the TLS connections with server_hostname: the offered groups of each ClientHello, and the TLS version,
+    the key exchange group and the offered groups of each ServerHello.
 
     SSLSocket.group() exists only on Python 3.15 and later, so the version and the group come from the
     ServerHello, and the offered groups from the ClientHello, through the TLS message callback of the context
     (the private debug hook of the ssl module). They are read during the handshake, so a connection that closes
-    before the test reads them still counts.
+    before the test reads them still counts. A connection with no ServerHello is only in the offers.
     """
     handshakes = {}
     offers = {}
@@ -190,7 +191,7 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> dict:
             return _original(context, *args, **kwargs)
 
         monkeypatch.setattr(ssl.SSLContext, name, record)
-    return handshakes
+    return handshakes, offers
 
 
 def expected_hybrid_support(version_text: str, version_info: tuple, table: dict = HYBRID_KEX_DEFAULT_SINCE) -> str | None:
@@ -220,29 +221,30 @@ def expected_hybrid_support(version_text: str, version_info: tuple, table: dict 
     return f"no:openssl<{'.'.join(map(str, since))}"
 
 
-def handshake_failure(hybrid_support: str | None, group: str, offered: tuple[str, ...], stack: str, version_text: str) -> str | None:
-    """Why one handshake of the Cloud test fails, or None when it passes.
+def handshake_failure(hybrid_support: str | None, group: str | None, offered: tuple[str, ...], stack: str, version_text: str) -> str | None:
+    """Why one TLS connection of the Cloud test fails, or None when it passes.
 
-    group is the group that Cloud selected, and offered are the groups of the client's ClientHello. The messages
-    show only group names (from TLS_GROUPS, or code points), the stack text and the OpenSSL version text.
+    group is the group that Cloud selected, or None when the connection got no ServerHello: then only the offer is
+    checked. offered are the groups of the client's ClientHello. The messages show only group names (from
+    TLS_GROUPS, or code points), the stack text and the OpenSSL version text.
     """
     offer = ", ".join(offered) or "no groups read"
     if hybrid_support is None:
         return (
             f"OPENSSL_RELEASE and HYBRID_KEX_DEFAULT_SINCE cannot place {version_text!r}: the client offered {offer}, "
-            f"Cloud selected {group}. Update them."
+            f"Cloud selected {group or 'no group'}. Update them."
         )
     if "X25519" not in offered:
         return f"The client did not offer X25519 with {stack}, it offered {offer}. Check its TLS settings."
     if hybrid_support == "yes":
         if HYBRID_GROUP not in offered:
             return f"The client did not offer {HYBRID_GROUP} with {stack}, it offered {offer}. Check its TLS settings and HYBRID_KEX_DEFAULT_SINCE."
-        if group != HYBRID_GROUP:
+        if group is not None and group != HYBRID_GROUP:
             return f"Cloud selected {group}: the service does not negotiate {HYBRID_GROUP} yet."
         return None
     if HYBRID_GROUP in offered:
         return f"The client offered {HYBRID_GROUP} with {stack}, it offered {offer}. Update HYBRID_KEX_DEFAULT_SINCE."
-    if group != "X25519":
+    if group is not None and group != "X25519":
         return f"Cloud selected {group} with {stack}, expected X25519."
     return None
 
@@ -264,8 +266,9 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     A Cloud service that selects a classical group fails the test. Each client offer must include the classical
     fallback X25519. The expected hybrid support of the runtime comes from HYBRID_KEX_DEFAULT_SINCE: a runtime
     marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
-    fails. Each TLS connection to Cloud is checked, also one that starts in LATE_CONNECTIONS after the query.
-    The Cloud job fails when the test does not pass with a hybrid handshake.
+    fails. The test checks each TLS connection to Cloud until LATE_CONNECTION_WAIT_SECONDS after the query: the
+    offer of each ClientHello, and the group of each ServerHello. The Cloud job fails when the test does not pass
+    with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
@@ -273,7 +276,7 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         pytest.skip("Requires ClickHouse Cloud")
     # The PQ-TLS summary prints the outcome of each attempt, also of one that fails before its handshake
     record_property("pq_tls_attempt", client_mode)
-    handshakes = record_tls(monkeypatch, test_config.host)
+    recorded_handshakes, recorded_offers = record_tls(monkeypatch, test_config.host)
     if client_mode == "sync":
         # A sync client uses the shared pool, which keeps the connections of the session client.
         # Close them, so that the client opens a new TLS connection.
@@ -286,10 +289,10 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         client = client_factory(interface="https")
         result = call(client.command, "SELECT 1")
         if client_mode == "sync":
-            time.sleep(LATE_CONNECTIONS)
+            time.sleep(LATE_CONNECTION_WAIT_SECONDS)
         else:
             # The tasks of the async client run only while the loop of the test runs
-            call(asyncio.sleep, LATE_CONNECTIONS)
+            call(asyncio.sleep, LATE_CONNECTION_WAIT_SECONDS)
     except Exception as ex:  # noqa: BLE001
         error = error_chain(ex)
     finally:
@@ -297,6 +300,9 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     if client_mode == "sync":
         # The recorder stays on the new connection: close it, so that later tests do not reuse it
         httputil.default_pool_manager().clear()
+    # One copy: a connection of another thread can still add to the records
+    handshakes = dict(recorded_handshakes)
+    offers = dict(recorded_offers)
 
     # The expected support. A client offer that differs fails the test, for example after a backport,
     # so that the table is updated.
@@ -319,8 +325,9 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         pytest.fail("SELECT 1 did not return 1", pytrace=False)
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _, _ in handshakes.values()} == {"TLSv1.3"}
-    # Each connection on its own
-    for _, group, offered in handshakes.values():
-        failure = handshake_failure(hybrid_support, group, offered, stack, ssl.OPENSSL_VERSION)
+    # Each connection on its own, also one with no ServerHello (a connection that is still open or that failed)
+    for connection in {**offers, **handshakes}:
+        group = handshakes[connection][1] if connection in handshakes else None
+        failure = handshake_failure(hybrid_support, group, offers.get(connection, ()), stack, ssl.OPENSSL_VERSION)
         if failure:
             pytest.fail(failure, pytrace=False)

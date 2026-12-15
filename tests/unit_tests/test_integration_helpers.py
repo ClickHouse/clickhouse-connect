@@ -155,6 +155,14 @@ CLASSICAL_OFFER = ("X25519", "secp256r1")
         (None, "X25519", CLASSICAL_OFFER, "cannot place 'LibreSSL 3.8.2'"),
         (None, HYBRID_GROUP, HYBRID_OFFER, "cannot place 'LibreSSL 3.8.2'"),
         (None, "X25519", (), "cannot place 'LibreSSL 3.8.2'"),
+        # A connection with no ServerHello: only its offer is checked
+        ("yes", None, HYBRID_OFFER, None),
+        ("yes", None, CLASSICAL_OFFER, "The client did not offer X25519MLKEM768 with "),
+        ("yes", None, (HYBRID_GROUP,), "The client did not offer X25519 with "),
+        ("no:openssl<3.5.0", None, CLASSICAL_OFFER, None),
+        ("no:openssl<3.5.0", None, HYBRID_OFFER, "The client offered X25519MLKEM768 with "),
+        ("no:openssl<3.5.0", None, ("secp256r1",), "The client did not offer X25519 with "),
+        (None, None, CLASSICAL_OFFER, "Cloud selected no group. Update them."),
     ],
 )
 def test_handshake_failure(hybrid_support, group, offered, expected):
