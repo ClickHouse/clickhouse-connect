@@ -414,38 +414,14 @@ def test_record_tls_completed_handshake(monkeypatch, transport, server_group, ma
     server_context = local_tls_server(server_group, maximum_version, sent)
     client_context = ssl.create_default_context(cafile=TEST_CA)
     with contextlib.ExitStack() as stack:
-        if transport == "memory":
-            bios = [ssl.MemoryBIO() for _ in range(4)]
-            client_in, client_out, server_in, server_out = bios
-            # Before record_tls, so that the server keeps its own message callback
-            server = server_context.wrap_bio(server_in, server_out, server_side=True)
-            handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
-            client = client_context.wrap_bio(client_in, client_out, server_hostname="server1.clickhouse.test")
-            handshake_in_memory(client, server, *bios)
-        else:
-            client_socket, server_socket = socket.socketpair()
-            for sock in (client_socket, server_socket):
-                # A handshake that does not end fails at this timeout, it does not wait for ever
-                sock.settimeout(5)
-                stack.callback(sock.close)
-            server = server_context.wrap_socket(server_socket, server_side=True, do_handshake_on_connect=False)
-            stack.callback(server.close)
-            handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
-            client = client_context.wrap_socket(client_socket, server_hostname="server1.clickhouse.test", do_handshake_on_connect=False)
-            stack.callback(client.close)
-            errors = []
-
-            def accept():
-                try:
-                    server.do_handshake()
-                except Exception as ex:  # noqa: BLE001
-                    errors.append(ex)
-
-            thread = threading.Thread(target=accept, daemon=True)
-            thread.start()
-            client.do_handshake()
-            thread.join(10)
-            assert not thread.is_alive() and not errors
+        client, server, (handshakes, offers) = local_handshake(
+            transport,
+            server_context,
+            client_context,
+            "server1.clickhouse.test",
+            stack,
+            lambda: record_tls(monkeypatch, "server1.clickhouse.test"),
+        )
         assert (client.version(), server.version()) == (expected[0], expected[0])
     assert list(handshakes.values()) == [expected]
     assert list(offers) == list(handshakes)
@@ -453,20 +429,77 @@ def test_record_tls_completed_handshake(monkeypatch, transport, server_group, ma
     skip_other_key_shares(retry, sent)
 
 
-def test_record_tls_other_server_name(monkeypatch):
-    """The recorder records no TLS connection to another server name."""
+def local_handshake(transport: str, server_context, client_context, server_hostname: str, stack, record):
+    """A complete handshake of a client with client_context and server_hostname, and a server with server_context.
+
+    The memory transport goes through wrap_bio, the socket transport through wrap_socket over a socket pair. record()
+    runs after the server is wrapped, so that the server keeps its own message callback, and before the client is.
+    stack closes the sockets. Returns the client, the server and the result of record(). A handshake that does not end
+    is not complete afterwards: the memory rounds do not wait, and the sockets have a timeout.
+    """
+    if transport == "memory":
+        bios = [ssl.MemoryBIO() for _ in range(4)]
+        server = server_context.wrap_bio(bios[2], bios[3], server_side=True)
+        recorded = record()
+        client = client_context.wrap_bio(bios[0], bios[1], server_hostname=server_hostname)
+        handshake_in_memory(client, server, *bios)
+        return client, server, recorded
+    client_socket, server_socket = socket.socketpair()
+    for sock in (client_socket, server_socket):
+        sock.settimeout(5)
+        stack.callback(sock.close)
+    server = server_context.wrap_socket(server_socket, server_side=True, do_handshake_on_connect=False)
+    stack.callback(server.close)
+    recorded = record()
+    client = client_context.wrap_socket(client_socket, server_hostname=server_hostname, do_handshake_on_connect=False)
+    stack.callback(client.close)
+    errors = []
+
+    def accept():
+        try:
+            server.do_handshake()
+        except Exception as ex:  # noqa: BLE001
+            errors.append(ex)
+
+    thread = threading.Thread(target=accept, daemon=True)
+    thread.start()
+    client.do_handshake()
+    thread.join(10)
+    assert not thread.is_alive() and not errors
+    return client, server, recorded
+
+
+@pytest.mark.parametrize("transport", ["memory", "socket"])
+@pytest.mark.parametrize(
+    "server_hostname, recorded",
+    [
+        # The second name of record_tls: the address that the server_host_name case dials
+        ("127.0.0.1", True),
+        # The same name with a trailing dot and in capitals
+        ("SERVER1.clickhouse.test.", True),
+        ("server2.clickhouse.test", False),
+    ],
+    ids=["address", "name_with_dot", "other_name"],
+)
+def test_record_tls_server_names(monkeypatch, transport, server_hostname, recorded):
+    """The recorder records the TLS connections to each of its names, and no connection to another name."""
     sent = []
     server_context = local_tls_server("prime256v1", ssl.TLSVersion.TLSv1_3, sent)
-    bios = [ssl.MemoryBIO() for _ in range(4)]
-    server = server_context.wrap_bio(bios[2], bios[3], server_side=True)
-    handshakes, offers = record_tls(monkeypatch, "server1.clickhouse.test")
     client_context = ssl.create_default_context(cafile=TEST_CA)
     # The certificate is for server1.clickhouse.test: the client checks its CA, not its name
     client_context.check_hostname = False
-    client = client_context.wrap_bio(bios[0], bios[1], server_hostname="server2.clickhouse.test")
-    handshake_in_memory(client, server, *bios)
-    assert client.version() == "TLSv1.3"
-    assert (handshakes, offers) == ({}, {})
+    with contextlib.ExitStack() as stack:
+        client, _, (handshakes, offers) = local_handshake(
+            transport,
+            server_context,
+            client_context,
+            server_hostname,
+            stack,
+            lambda: record_tls(monkeypatch, "server1.clickhouse.test", "127.0.0.1"),
+        )
+        assert client.version() == "TLSv1.3"
+    assert sent
+    assert (list(handshakes.values()), len(offers)) == (([("TLSv1.3", "secp256r1")], 1) if recorded else ([], 0))
 
 
 @contextlib.contextmanager

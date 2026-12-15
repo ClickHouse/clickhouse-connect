@@ -66,6 +66,7 @@ ignore_errors = true
 markers = [
     "local_only: skipped on ClickHouse Cloud",
     "http_only(reason): requires HTTP and is skipped for TCP clients",
+    "pq_tls: a TLS test whose attempts the PQ-TLS summary prints, one line for each attempt",
 ]
 log_cli = true
 log_cli_level = "INFO"

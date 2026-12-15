@@ -492,6 +492,7 @@ def error_chain(ex: BaseException | None) -> list[str]:
     return chain
 
 
+@pytest.mark.pq_tls
 @pytest.mark.parametrize("tls_options", CLOUD_TLS_OPTIONS)
 def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factory, call, monkeypatch, record_property, tmp_path):
     """The default TLS settings, and each option of CLOUD_TLS_OPTIONS, complete a TLS 1.3 handshake with Cloud,
@@ -512,8 +513,6 @@ def test_cloud_tls_key_exchange(request, tls_options, client_mode, client_factor
     test_config = request.getfixturevalue("test_config")
     if not test_config.cloud:
         pytest.skip("Requires ClickHouse Cloud")
-    # The PQ-TLS summary prints the outcome of each attempt, also of one that fails before its handshake
-    record_property("pq_tls_attempt", client_mode)
     ca_file = ca_file_with_test_root(tmp_path) if tls_options == "ca_cert" else None
     # The server_host_name case dials an address of the service, with its name as the server name for the TLS
     # certificate and the Host header, as with a tunnel. The recorder also records the connections to the address,
