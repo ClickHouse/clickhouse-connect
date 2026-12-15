@@ -319,8 +319,6 @@ _LIMIT_CLAUSE_BOUNDARIES = frozenset(
         "THEN",
         "ELSE",
         "INTERVAL",
-        "LIMIT",
-        "OFFSET",
     }
 )
 
@@ -332,6 +330,14 @@ def _can_end_limit_clause(tokens: list[tuple[int, str]], index: int) -> bool:
     if previous == "*":
         return index >= 2 and tokens[index - 2][1] in {"SELECT", "DISTINCT", "ALL", ".", ","}
     return previous not in _LIMIT_CLAUSE_BOUNDARIES and (previous[0].isalnum() or previous[0] in "_'\"`$\u2018\u201c{)]")
+
+
+def _is_sample_offset(tokens: list[tuple[int, str]], index: int) -> bool:
+    """Match SAMPLE with a numeric size or fraction before OFFSET."""
+    start = index
+    while start and (tokens[start - 1][1][0].isdigit() or tokens[start - 1][1] in (".", "/", "+", "-")):
+        start -= 1
+    return 0 < start < index and tokens[start - 1][1] == "SAMPLE" and (tokens[start][1][0].isdigit() or tokens[start][1] == ".")
 
 
 def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
@@ -354,13 +360,14 @@ def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
         start = end
 
     offset = None
+    limit_argument = None
     has_limit = False
     has_limit_by = False
     output = len(tokens)
     for index, (_, word) in enumerate(tokens[:-1]):
         following = tokens[index + 1][1]
         after_next = tokens[index + 2][1] if index + 2 < len(tokens) else ""
-        if not _can_end_limit_clause(tokens, index):
+        if index == limit_argument or not _can_end_limit_clause(tokens, index):
             continue
         if (
             (word == "SETTINGS" and after_next == "=")
@@ -375,11 +382,17 @@ def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
             has_limit_by = True
             has_limit = False
         if word in ("LIMIT", "OFFSET") and (following[0].isalnum() or following[0] in "_'\"`$\u2018\u201c{(+.-"):
+            limit_argument = index + 1
             if word == "LIMIT":
                 has_limit = True
-            else:
+            elif not has_limit and not _is_sample_offset(tokens, index):
                 offset = index
         elif word in ("UNION", "INTERSECT", "EXCEPT"):
+            if word == "EXCEPT" and following not in ("SELECT", "WITH", "ALL", "DISTINCT"):
+                if tokens[index - 1][1] == "*" or (
+                    index >= 3 and tokens[index - 1][1] == ")" and tokens[index - 3][1] in ("COLUMNS", "APPLY", "REPLACE", "EXCEPT")
+                ):
+                    continue
             if contains_limit or has_limit:
                 return query
             offset = None

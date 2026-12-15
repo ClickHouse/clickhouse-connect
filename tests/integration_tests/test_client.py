@@ -706,6 +706,34 @@ def test_query_limit_with_select_clauses(client_factory, call, suffix, expected)
     assert result.result_rows == [(number,) for number in expected]
 
 
+@pytest.mark.local_only
+def test_query_limit_with_sample_offset(client_factory, call):
+    client = client_factory(query_limit=2)
+    table = f"sample_limit_{uuid.uuid4().hex}"
+    call(client.command, f"CREATE TABLE {table} (v UInt8) ENGINE MergeTree ORDER BY v SAMPLE BY v")
+    try:
+        call(client.command, f"INSERT INTO {table} SELECT number * 32 FROM numbers(8)")
+        sql = f"SELECT v FROM {table} SAMPLE 1/2 OFFSET 1/2 WHERE v > 128 ORDER BY v"
+        assert call(client.query, sql).result_rows == [(160,), (192,)]
+    finally:
+        call(client.command, f"DROP TABLE IF EXISTS {table}")
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("SELECT number FROM numbers(10) ORDER BY number LIMIT 1 OFFSET 1 BY intDiv(number, 3)", [1, 4]),
+        (
+            "SELECT * EXCEPT extra FROM (SELECT number, 1 AS extra FROM numbers(5)) ORDER BY number LIMIT 1 BY number",
+            [0, 1],
+        ),
+    ],
+)
+def test_query_limit_with_limit_by(client_factory, call, sql, expected):
+    client = client_factory(query_limit=2)
+    assert call(client.query, sql).result_rows == [(number,) for number in expected]
+
+
 @pytest.mark.parametrize(
     "sql",
     [

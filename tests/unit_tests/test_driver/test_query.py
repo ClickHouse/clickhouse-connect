@@ -539,11 +539,30 @@ def test_prep_query_does_not_classify_without_query_limit():
     "sql",
     [
         "SELECT number FROM numbers(5) LIMIT 1 BY intDiv(number, 2) UNION ALL SELECT number FROM numbers(5)",
+        "SELECT number FROM numbers(9) ORDER BY replace(toString(number), 'x', 'y') EXCEPT SELECT number FROM numbers(5) LIMIT 1 BY number",
+        "WITH 3 AS offset SELECT number FROM numbers(5) LIMIT 1 BY offset LIMIT 3",
         "WITH 3 AS offset SELECT number FROM numbers(5) ORDER BY number LIMIT 1 BY intDiv(number, 2) LIMIT offset",
     ],
 )
 def test_prep_query_preserves_existing_limit(sql):
     assert Client._prep_query(SimpleNamespace(query_limit=2), QueryContext(sql)) == sql
+
+
+@pytest.mark.parametrize(
+    "prefix, suffix",
+    [
+        ("SELECT v FROM t SAMPLE 5e-1 OFFSET 1/2", ""),
+        ("SELECT v FROM t SAMPLE 1/2 OFFSET 1/2 ORDER BY v", "OFFSET 2"),
+        ("SELECT number AS sample FROM numbers(5) ORDER BY sample + 1", "OFFSET 1"),
+        ("SELECT * REPLACE(v + 1 AS v) EXCEPT extra FROM t LIMIT 1 BY v", ""),
+        ("WITH 3 AS offset SELECT offset", "SETTINGS max_threads = 1"),
+        ("WITH 3 AS offset SELECT number FROM numbers(5)", "OFFSET offset SETTINGS max_threads = 1"),
+    ],
+)
+def test_prep_query_result_limit_position(prefix, suffix):
+    sql = f"{prefix} {suffix}".rstrip()
+    result = Client._prep_query(SimpleNamespace(query_limit=2), QueryContext(sql))
+    assert result.split() == f"{prefix} LIMIT 2 {suffix}".split()
 
 
 def test_active_tz_utc_defaults_to_naive():
