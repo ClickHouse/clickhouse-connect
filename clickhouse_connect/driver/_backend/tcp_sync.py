@@ -25,6 +25,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     _Exchange,
     _output_clause,
     _sql_text,
+    _TcpBlock,
     _TransportError,
     _unsupported,
     _use_target,
@@ -70,7 +71,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_READ_SIZE = 64 * 1024
+_READ_SIZE = 1024 * 1024
+_PROBE_READ_SIZE = 64 * 1024
 _TLS_WRITE_SIZE = 256 * 1024
 _IDLE_PING_AFTER = 30
 _PING_TIMEOUT = 3
@@ -123,7 +125,7 @@ class _Connection(ConnectionState):
 
 
 class _TcpSource:
-    def __init__(self, gen: Iterator[bytes]):
+    def __init__(self, gen: Iterator[bytes | _TcpBlock]):
         self.gen = gen
 
     def close(self) -> None:
@@ -131,7 +133,7 @@ class _TcpSource:
 
 
 class _TcpStreamSource(_TcpSource):
-    def __init__(self, backend: TcpSyncBackend, exchange: _Exchange, gen: Iterator[bytes]):
+    def __init__(self, backend: TcpSyncBackend, exchange: _Exchange, gen: Iterator[bytes | _TcpBlock]):
         super().__init__(gen)
         self._release = finalize(self, backend._release, exchange)
 
@@ -256,7 +258,7 @@ class TcpSyncBackend:
     def _recv_nowait(sock: socket.socket, timeout: float) -> bytes | None:
         sock.setblocking(False)
         try:
-            return sock.recv(_READ_SIZE)
+            return sock.recv(_PROBE_READ_SIZE)
         except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return None
         finally:
@@ -265,10 +267,11 @@ class TcpSyncBackend:
     def _read_packets(
         self, exchange: _Exchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False
     ) -> Iterator[tuple[str, Any]]:
+        read_size = _READ_SIZE if conn.revision else _PROBE_READ_SIZE
         while True:
             try:
                 with conn.socket_io() as sock:
-                    data = self._recv_nowait(sock, self._io_timeout) if nonblocking else sock.recv(_READ_SIZE)
+                    data = self._recv_nowait(sock, self._io_timeout) if nonblocking else sock.recv(read_size)
             except TimeoutError as ex:
                 raise OperationalError(f"TCP read timed out: {ex}") from ex
             except ssl.SSLError as ex:
@@ -490,7 +493,7 @@ class TcpSyncBackend:
         queue_query(conn.engine.query, "SELECT currentDatabase()")
         exchange.completed = exchange.response_started = False
         self._send(conn)
-        blocks = (block for block, _, _, row_count in self._events(exchange, conn) if row_count)
+        blocks = (bytes(block) for block, _, _, row_count in self._events(exchange, conn) if row_count)
         context = QueryContext(query_formats={"String": "native"})
         context.block_info = True
         context.protocol_revision = conn.revision
@@ -559,6 +562,7 @@ class TcpSyncBackend:
             conn, blocks, first = self._start_query(exchange, sql, runtime, database, query_id, settings, parameters, use_target)
             context.block_info = True
             context.protocol_revision = conn.revision
+            context._tcp_decode_blocks = False
             context.show_clickhouse_errors = self.show_clickhouse_errors
             timezone = response_timezone(conn, settings)
             columns: list[dict[str, Any]] | None = None
@@ -566,7 +570,7 @@ class TcpSyncBackend:
                 _, header, column_count, row_count = first
                 if row_count:
                     break
-                if column_count and columns is None:
+                if header is not None and columns is None:
                     columns = read_columns(header, column_count)
                 first = next(blocks, None)
             if first is None:
@@ -575,14 +579,15 @@ class TcpSyncBackend:
             streaming = context.streaming
             first_block = first[0]
 
-            def data_blocks() -> Iterator[bytes]:
+            def data_blocks() -> Iterator[bytes | _TcpBlock]:
                 try:
+                    decode_blocks = context._tcp_decode_blocks
                     self._check_active(exchange)
-                    yield first_block
+                    yield first_block if decode_blocks else bytes(first_block)
                     for block, _, _, row_count in blocks:
                         self._check_active(exchange)
                         if row_count:
-                            yield block
+                            yield block if decode_blocks else bytes(block)
                     self._check_active(exchange)
                 except _TransportError as ex:
                     self._release(exchange)
