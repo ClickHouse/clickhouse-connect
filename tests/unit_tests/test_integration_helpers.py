@@ -8,6 +8,7 @@ import pytest
 from clickhouse_connect.driver.models import SettingDef
 from tests.integration_tests.conftest import nullable_tuple_settings
 from tests.integration_tests.test_http_retries import _RetryHandler, _RetryProxy
+from tests.integration_tests.test_tls import expected_hybrid_support
 
 
 @pytest.mark.parametrize("value", ["0", "1"])
@@ -79,3 +80,44 @@ def test_retry_proxy_query_release_timeout(monkeypatch):
         proxy.wait_for_query("/?query_id=user_1")
 
     proxy.observer.command.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "version_text, version_info, expected",
+    [
+        ("OpenSSL 3.5.10 1 Dec 2026", (3, 5, 0, 10, 0), "yes"),
+        ("OpenSSL 3.6.0 1 Oct 2025", (3, 6, 0, 0, 0), "yes"),
+        ("OpenSSL 4.0.0 14 Apr 2026", (4, 0, 0, 0, 0), "yes"),
+        ("OpenSSL 3.4.3 30 Sep 2025", (3, 4, 0, 3, 0), "no:openssl<3.5.0"),
+        ("OpenSSL 3.0.22 25 Aug 2026", (3, 0, 0, 22, 0), "no:openssl<3.5.0"),
+        ("OpenSSL 1.1.1w  11 Sep 2023", (1, 1, 1, 23, 15), "no:openssl<3.5.0"),
+        # Development and pre-release builds, forks, other TLS libraries, and texts that do not parse
+        ("OpenSSL 3.6.0-dev ", (3, 6, 0, 0, 0), None),
+        ("OpenSSL 3.5.0-alpha1 20 Feb 2025", (3, 5, 0, 0, 1), None),
+        ("OpenSSL 3.1.5+quic 30 Jan 2024", (3, 1, 0, 5, 0), None),
+        ("OpenSSL 1.1.1 (compatible; BoringSSL)", (1, 1, 1, 0, 15), None),
+        ("OpenSSL 1.1.1 (compatible; AWS-LC 1.48.0)", (1, 1, 1, 0, 15), None),
+        ("LibreSSL 3.8.2", (2, 0, 0, 0, 0), None),
+        ("", (3, 5, 0, 10, 0), None),
+        # The version text and the version number do not agree
+        ("OpenSSL 3.5.10 1 Dec 2026", (3, 0, 0, 22, 0), None),
+    ],
+)
+def test_expected_hybrid_support(version_text, version_info, expected):
+    assert expected_hybrid_support(version_text, version_info) == expected
+
+
+@pytest.mark.parametrize(
+    "version_text, version_info, expected",
+    [
+        ("OpenSSL 3.0.29 1 Jan 2027", (3, 0, 0, 29, 0), "no:openssl<3.0.30"),
+        ("OpenSSL 3.0.30 1 Feb 2027", (3, 0, 0, 30, 0), "yes"),
+        ("OpenSSL 3.2.6 30 Sep 2025", (3, 2, 0, 6, 0), "no:openssl<3.5.0"),
+        ("OpenSSL 3.5.0 8 Apr 2025", (3, 5, 0, 0, 0), "yes"),
+        ("OpenSSL 1.1.1w  11 Sep 2023", (1, 1, 1, 23, 15), "no:openssl<3.0.30"),
+    ],
+)
+def test_expected_hybrid_support_backport(version_text, version_info, expected):
+    """A backport to an older release line is an entry for that line, not a lower threshold for all lines."""
+    table = {(3, 0): (3, 0, 30), (3, 5): (3, 5, 0)}
+    assert expected_hybrid_support(version_text, version_info, table) == expected

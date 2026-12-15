@@ -36,6 +36,13 @@ TLS_SUPPORTED_VERSIONS = 43
 TLS_KEY_SHARE = 51
 # Cloud service hosts are <id>.<region>.<provider>.clickhouse.cloud
 CLOUD_HOST = re.compile(r"[^.]+\.(?P<region>[^.]+)\.(?P<provider>[^.]+)\.clickhouse\.cloud")
+# The first release of each OpenSSL release line (major.minor) that offers X25519MLKEM768 by default. OpenSSL added
+# the group in 3.5.0. A line that is not in the table is "yes" when it is later than the latest line in the table,
+# and "no" when it is earlier. A backport to an older line is a new entry for that line.
+HYBRID_KEX_DEFAULT_SINCE = {(3, 5): (3, 5, 0)}
+# The version text of an OpenSSL release, for example "OpenSSL 3.5.5 27 Jan 2026" or "OpenSSL 1.1.1w  11 Sep 2023".
+# Development and pre-release builds, forks and other TLS libraries (LibreSSL, BoringSSL, AWS-LC) do not match.
+OPENSSL_RELEASE = re.compile(r"OpenSSL (\d+)\.(\d+)\.(\d+)[a-z]{0,2} +\d{1,2} [A-Z][a-z]{2} \d{4}")
 
 
 def test_basic_tls(client_factory, call):
@@ -180,6 +187,30 @@ def record_tls(monkeypatch: pytest.MonkeyPatch, server_hostname: str) -> dict:
     return handshakes
 
 
+def expected_hybrid_support(version_text: str, version_info: tuple, table: dict = HYBRID_KEX_DEFAULT_SINCE) -> str | None:
+    """'yes' or 'no:<reason>': does the TLS library of the ssl module offer X25519MLKEM768 by default, by the table.
+
+    None when the table cannot place the library. The Cloud test then fails with a message to update the table:
+    such a library is never "no", because a "no" runtime passes with a classical group.
+    """
+    match = OPENSSL_RELEASE.match(version_text)
+    if match is None:
+        return None
+    release = tuple(int(part) for part in match.groups())
+    # ssl.OPENSSL_VERSION_INFO keeps the patch release of OpenSSL 3 in another field, but the line is the same
+    if tuple(version_info[:2]) != release[:2]:
+        return None
+    line = release[:2]
+    if line in table:
+        since = table[line]
+    elif line > max(table):
+        return "yes"
+    else:
+        # The first release with the group of the next line in the table
+        since = table[min(entry for entry in table if entry > line)]
+    return "yes" if release >= since else f"no:openssl<{'.'.join(map(str, since))}"
+
+
 def error_chain(ex: BaseException | None) -> list[str]:
     """Exception names and OpenSSL reasons only. The messages can contain the host name."""
     chain: list[str] = []
@@ -195,8 +226,9 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     """The default TLS settings complete a TLS 1.3 handshake with Cloud, with the hybrid X25519MLKEM768 group.
 
     A Cloud service that selects a classical group fails the test. Each client offer must include the classical
-    fallback X25519. A runtime without X25519MLKEM768 (OpenSSL older than 3.5) must not offer it and must
-    negotiate X25519. The Cloud job fails when the test does not pass with a hybrid handshake.
+    fallback X25519. The expected hybrid support of the runtime comes from HYBRID_KEX_DEFAULT_SINCE: a runtime
+    marked "no" must not offer X25519MLKEM768 and must negotiate X25519, and a runtime that the table cannot place
+    fails. The Cloud job fails when the test does not pass with a hybrid handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
@@ -222,16 +254,16 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         # The recorder stays on the new connection: close it, so that later tests do not reuse it
         httputil.default_pool_manager().clear()
 
-    # The expected support: OpenSSL added X25519MLKEM768 in 3.5. A client offer that differs fails the test,
-    # for example after a backport, so that this rule is updated.
-    hybrid_support = "yes" if ssl.OPENSSL_VERSION_INFO >= (3, 5) else "no:openssl<3.5"
+    # The expected support. A client offer that differs fails the test, for example after a backport,
+    # so that the table is updated.
+    hybrid_support = expected_hybrid_support(ssl.OPENSSL_VERSION, ssl.OPENSSL_VERSION_INFO)
     stack = f"{' '.join(ssl.OPENSSL_VERSION.split()[:2])} Python {platform.python_version()}"
     cloud = CLOUD_HOST.fullmatch(test_config.host.rstrip(".").lower())
     location = f"{cloud['provider']}/{cloud['region']}" if cloud else "unknown"
     for version, group, _ in handshakes.values():
         record_property(
             "pq_tls",
-            f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support} "
+            f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support or 'unknown'} "
             # strict=1: the group check is always on. The other ClickHouse clients log the same fields.
             f"stack={stack} cloud={location} strict=1 client={client_mode}",
         )
@@ -246,13 +278,20 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     # Group names only: they come from TLS_GROUPS or are code points
     offer = ", ".join(sorted({group for _, _, offered in handshakes.values() for group in offered})) or "no groups read"
     selected = ", ".join(sorted({group for _, group, _ in handshakes.values()}))
+    if hybrid_support is None:
+        pytest.fail(
+            f"HYBRID_KEX_DEFAULT_SINCE cannot place {ssl.OPENSSL_VERSION!r}: the client offered {offer}, Cloud selected {selected}. Update the table.",
+            pytrace=False,
+        )
     offers_x25519 = {"X25519" in offered for _, _, offered in handshakes.values()}
     assert offers_x25519 == {True}, f"The client did not offer X25519 with {stack}, it offered {offer}. Check its TLS settings."
     offers_hybrid = {HYBRID_GROUP in offered for _, _, offered in handshakes.values()}
     groups = {group for _, group, _ in handshakes.values()}
     if hybrid_support == "yes":
-        assert offers_hybrid == {True}, f"The client did not offer {HYBRID_GROUP} with {stack}, it offered {offer}. Check its TLS settings."
+        assert offers_hybrid == {True}, (
+            f"The client did not offer {HYBRID_GROUP} with {stack}, it offered {offer}. Check its TLS settings and HYBRID_KEX_DEFAULT_SINCE."
+        )
         assert groups == {HYBRID_GROUP}, f"Cloud selected {selected}: the service does not negotiate {HYBRID_GROUP} yet."
     else:
-        assert offers_hybrid == {False}, f"The client offered {HYBRID_GROUP} with {stack}. Update the expected hybrid support."
+        assert offers_hybrid == {False}, f"The client offered {HYBRID_GROUP} with {stack}. Update HYBRID_KEX_DEFAULT_SINCE."
         assert groups == {"X25519"}, f"Cloud selected {selected} with {stack}, expected X25519."
