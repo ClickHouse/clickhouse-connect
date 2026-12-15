@@ -151,14 +151,15 @@ def error_chain(ex: BaseException | None) -> list[str]:
     """Exception names and OpenSSL reasons only. The messages can contain the host name."""
     chain: list[str] = []
     while ex is not None and len(chain) < 10:
-        reason = ex.reason if isinstance(ex, ssl.SSLError) else None
+        # aiohttp's SSL errors subclass ssl.SSLError but have no reason; the reason is on their cause
+        reason = getattr(ex, "reason", None) if isinstance(ex, ssl.SSLError) else None
         chain.append(f"{type(ex).__name__}:{reason}" if reason else type(ex).__name__)
         ex = ex.__cause__ or ex.__context__
     return chain
 
 
-def test_cloud_tls_key_exchange(request, client_factory, call, monkeypatch, record_property):
-    """The default TLS settings complete a TLS 1.3 handshake with Cloud, hybrid or classical.
+def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monkeypatch, record_property):
+    """The default TLS settings complete a TLS 1.3 handshake with Cloud, with X25519MLKEM768 or X25519.
 
     Cloud is rolling out X25519MLKEM768 with X25519 as the fallback, so only CH_EXPECT_HYBRID_KEX=1
     requires the hybrid key exchange. Set it only when the service is known to be hybrid.
@@ -193,10 +194,11 @@ def test_cloud_tls_key_exchange(request, client_factory, call, monkeypatch, reco
         record_property(
             "pq_tls",
             f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support} "
-            f"stack={stack} cloud={location} strict={int(strict)}",
+            f"stack={stack} cloud={location} strict={int(strict)} client={client_mode}",
         )
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
+    assert {group for _, group in handshakes.values()} <= {HYBRID_GROUP, "X25519"}
     if strict:
         if hybrid_support != "yes":
             pytest.skip(f"CH_EXPECT_HYBRID_KEX needs OpenSSL 3.5 or later, found {stack}")
