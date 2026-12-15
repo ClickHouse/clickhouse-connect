@@ -94,6 +94,55 @@ def test_params(param_client: Client, call, table_context: Callable):
     assert result.first_row[0] == 1
 
 
+_BINARY_PARAM = b"\x00\xff"
+_MEMORYVIEW_PARAM_CASES = [
+    ("String", memoryview(_BINARY_PARAM), _BINARY_PARAM),
+    ("Array(String)", [memoryview(_BINARY_PARAM)], [_BINARY_PARAM]),
+    ("Tuple(String, UInt8)", (memoryview(_BINARY_PARAM), 13), (_BINARY_PARAM, 13)),
+    ("Array(Tuple(String, UInt8))", [(memoryview(_BINARY_PARAM), 13)], [(_BINARY_PARAM, 13)]),
+    ("Nullable(String)", memoryview(_BINARY_PARAM), _BINARY_PARAM),
+]
+
+
+@pytest.mark.parametrize("server_side", [False, True], ids=["client-side", "server-side"])
+@pytest.mark.parametrize(
+    "type_hint, value, expected", _MEMORYVIEW_PARAM_CASES, ids=["scalar", "array", "tuple", "array-of-tuples", "nullable"]
+)
+def test_memoryview_query_params(param_client: Client, call, server_side, type_hint, value, expected):
+    placeholder = f"{{value:{type_hint}}}" if server_side else "%(value)s"
+    row = call(
+        param_client.query,
+        f"SELECT CAST({placeholder} AS {type_hint})",
+        parameters={"value": value},
+        query_formats={"String": "bytes"},
+    ).first_row
+    assert row == (expected,)
+
+
+@pytest.mark.local_only
+def test_memoryview_insert_params(param_client: Client, call, table_context: Callable):
+    table = "test_memoryview_insert_params"
+    columns = ["bind_style UInt8"]
+    server_placeholders = []
+    client_placeholders = []
+    parameters = {}
+    expected_values = []
+    for index, (type_hint, value, expected) in enumerate(_MEMORYVIEW_PARAM_CASES):
+        name = f"value_{index}"
+        columns.append(f"{name} {type_hint}")
+        server_placeholders.append(f"{{{name}:{type_hint}}}")
+        client_placeholders.append(f"%({name})s")
+        parameters[name] = value
+        expected_values.append(expected)
+
+    with table_context(table, columns):
+        for bind_style, placeholders in enumerate((client_placeholders, server_placeholders)):
+            values = ", ".join(placeholders)
+            call(param_client.command, f"INSERT INTO {table} SELECT {bind_style}, {values}", parameters=parameters)
+        result = call(param_client.query, f"SELECT * FROM {table} ORDER BY bind_style", query_formats={"String": "bytes"})
+        assert result.result_rows == [(0, *expected_values), (1, *expected_values)]
+
+
 def test_path_params(param_client: Client, call):
     path = PureWindowsPath("C:\\tmp\\user_1's dir")
     assert call(param_client.query, "SELECT %s", parameters=[path]).first_row[0] == str(path)
