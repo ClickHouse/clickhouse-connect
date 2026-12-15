@@ -1347,6 +1347,7 @@ pub(super) fn try_fast_column_seq<S: FastSeq>(
         ChType::Interval(_) => prim::<IntervalVal, S>(py, name, ch_type, seq, row_count, nullable),
         ChType::Uuid => uuid_seq(py, seq, ch_type, name, row_count, nullable).map(Some),
         ChType::Ipv4 => ipv4_seq(py, seq, ch_type, name, row_count, nullable).map(Some),
+        ChType::Ipv6 => ipv6_seq(py, seq, ch_type, name, row_count, nullable).map(Some),
         ChType::Enum8 { variants } => {
             enum_seq(py, seq, ch_type, variants, name, row_count, nullable).map(Some)
         }
