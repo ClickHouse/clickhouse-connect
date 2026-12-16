@@ -25,7 +25,10 @@ fn _ch_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Native inserts accept per-column server type name origins.
     m.add("VARIANT_WIRE_ORDER_API_VERSION", 1)?;
     m.add("TCP_API_VERSION", 1)?;
+    m.add("TCP_BLOCK_API_VERSION", 1)?;
     m.add_class::<tcp::TcpConnection>()?;
+    m.add_class::<tcp::TcpBlock>()?;
+    m.add_class::<tcp::TcpBlockDecoder>()?;
     m.add_class::<batch::ColBatch>()?;
     m.add_class::<decoder::BlockDecoder>()?;
     m.add_class::<decoder::StreamDecoder>()?;

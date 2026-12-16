@@ -11,8 +11,9 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Context, Decimal, localcontext
+from functools import partial
 from math import copysign, isfinite
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 from clickhouse_connect import common
@@ -49,7 +50,7 @@ from clickhouse_connect.driver.exceptions import (
     StreamFailureError,
 )
 from clickhouse_connect.driver.query import QueryContext, QueryResult
-from clickhouse_connect.driver.rustcodec import _ch_core_module
+from clickhouse_connect.driver.rustcodec import _ch_core_module, _core_supports_tcp_blocks
 from clickhouse_connect.driver.transform import format_stream_error
 
 if TYPE_CHECKING:
@@ -80,9 +81,18 @@ _CLIENT_SET_EXCLUSIONS = TCP_TRANSPORT_SETTINGS | {"readonly"}
 _PROGRESS_KEYS = ("read_rows", "read_bytes", "total_rows_to_read", "written_rows", "written_bytes", "elapsed_ns")
 _PROTOCOL_REVISION = 54460
 _BLOCK_INFO_SIZE = 8
+_BLOCK_COUNT_PREFIX_SIZE = _BLOCK_INFO_SIZE + 2 * 10  # Two UInt64 varints.
 _BINARY_TYPE_SETTING = "output_format_native_encode_types_in_binary_format"
 _NETWORK_COMPRESSION_METHOD = "network_compression_method"
-_DataBlock = tuple[bytes, ByteArraySource, int, int]
+
+
+class _TcpBlock(Protocol):
+    def __len__(self) -> int: ...
+
+    def __bytes__(self) -> bytes: ...
+
+
+_DataBlock = tuple[bytes | _TcpBlock, ByteArraySource | None, int, int]
 _WireSetting = tuple[str, str, Literal["important", "custom"]]
 _TSV_ESCAPES = (
     (b"\\", b"\\\\"),
@@ -250,10 +260,16 @@ def _output_clause(sql: str) -> str | None:
     return None
 
 
-def _block_counts(block: bytes) -> tuple[ByteArraySource, int, int]:
-    source = ByteArraySource(block)
+def _block_counts(block: Any) -> tuple[ByteArraySource | None, int, int]:
+    source = ByteArraySource(bytes(memoryview(block)[:_BLOCK_COUNT_PREFIX_SIZE]))
     source.pos = _BLOCK_INFO_SIZE
-    return source, source.read_leb128(), source.read_leb128()
+    column_count = source.read_leb128()
+    row_count = source.read_leb128()
+    header = None
+    if not row_count and column_count:
+        header = ByteArraySource(bytes(block))
+        header.pos = source.pos
+    return header, column_count, row_count
 
 
 def _float_text(value: float, single: bool) -> str:
@@ -412,9 +428,9 @@ def render_command(result: QueryResult) -> bytes:
 
 def engine_factory() -> Callable[..., Any]:
     core = _ch_core_module()
-    if core is None or getattr(core, "TCP_API_VERSION", None) != 1:
+    if core is None or getattr(core, "TCP_API_VERSION", None) != 1 or not _core_supports_tcp_blocks(core):
         raise ImportError('The TCP interface requires clickhouse-connect-core 0.3.0 or later. Run pip install "clickhouse-connect[tcp]".')
-    return core.TcpConnection
+    return partial(core.TcpConnection, owned_blocks=True)
 
 
 def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | None, bool]:

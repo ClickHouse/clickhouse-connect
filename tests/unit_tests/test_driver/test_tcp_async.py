@@ -246,7 +246,7 @@ async def test_split_idle_exception_is_delivered_before_redial(setup, monkeypatc
 async def test_stream_shutdown_without_end_marker_is_an_error(setup):
     case = setup()
     exchange = case.module._AsyncExchange(blocks=AsyncSyncQueue())
-    source = case.module.TcpAsyncSource(case.backend, exchange, exchange.blocks)
+    source = case.module.TcpAsyncSource(case.backend, exchange, exchange.blocks, QueryContext())
     exchange.blocks.shutdown()
     with pytest.raises(OperationalError, match="connection was closed"):
         await asyncio.to_thread(list, source.gen)
