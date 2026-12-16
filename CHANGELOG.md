@@ -5,6 +5,12 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ## UNRELEASED
 
+## 1.15.0rc2, 2026-12-16
+
+### New Features
+
+- Alembic now generates database creates and comment changes for `ClickHouseDatabase` declarations. Set `clickhousedb_drop_undeclared_databases=True` to drop undeclared databases when the same revision drops all their objects. Explicit migrations can use `op.create_clickhouse_database`, `op.modify_clickhouse_database_comment`, and `op.drop_clickhouse_database`.
+
 ## 1.15.0rc1, 2026-12-14
 
 ### New Features
