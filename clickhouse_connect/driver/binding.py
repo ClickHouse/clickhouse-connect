@@ -413,18 +413,18 @@ def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
     elif not any(marker in lower for marker in _QUERY_LIMIT_MARKERS):
         return f"{query}\n LIMIT {limit}"
 
-    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query)} if "$" in query else {}
+    state = _SqlScanState()
     tokens: list[tuple[int, str]] = []
     depth = 0
     start = 0
     while start < len(query):
-        token, end = _next_sql_token(query, start, heredoc_ends)
+        token, end = _next_sql_token(query, start, state)
         if token in (_SQL_TOKEN_INVALID, _SQL_TOKEN_SEMICOLON):
             return query
         text = query[start:end]
         if text in (")", "]"):
             depth -= 1
-        if depth == 0 and token != _SQL_TOKEN_TRIVIA:
+        if depth == 0 and token not in _SQL_TRIVIA:
             tokens.append((start, text.upper() if token == _SQL_TOKEN_WORD else text))
         if text in ("(", "["):
             depth += 1
