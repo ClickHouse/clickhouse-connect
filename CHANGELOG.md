@@ -39,6 +39,8 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Improvements
 
+- Added `clickhouse_connect.driver.sqltokens.scan_sql` to identify comments, literals, identifiers, and other lexical spans in SQL text.
+- Query preparation is no longer slow on SQL with many unclosed `{name:` placeholders.
 - Reduced peak memory when buffering encoded blocks for inserts.
 - Native TCP uses larger socket reads, and the Rust codec decodes each TCP block in place with fewer copies.
 - The Python codec inserts `IPv6Address` objects faster.

@@ -73,10 +73,11 @@ from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_CLOSE_PAREN,
     _SQL_TOKEN_INVALID,
     _SQL_TOKEN_OPEN_PAREN,
-    _SQL_TOKEN_TRIVIA,
     _SQL_TOKEN_WORD,
+    _SQL_TRIVIA,
     _decode_ch_string_literal,
     _next_sql_token,
+    _SqlScanState,
     format_str,
     quote_identifier,
 )
@@ -236,12 +237,12 @@ def _function_catalog(connection: Connection, state: _ComparisonState) -> dict[s
 
 def _tokens(sql: str) -> Iterator[tuple[int, int, int]]:
     index = 0
-    heredocs: dict[str, int] = {}
+    scan_state = _SqlScanState({})
     while index < len(sql):
-        kind, end = _next_sql_token(sql, index, heredocs)
+        kind, end = _next_sql_token(sql, index, scan_state)
         if kind == _SQL_TOKEN_INVALID:
             raise ValueError("cannot tokenize SQL")
-        if kind != _SQL_TOKEN_TRIVIA:
+        if kind not in _SQL_TRIVIA:
             yield kind, index, end
         index = end
 
