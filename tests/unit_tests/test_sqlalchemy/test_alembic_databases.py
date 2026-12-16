@@ -119,7 +119,7 @@ def test_database_operation_without_state_cannot_reverse(operation):
         operation.reverse()
 
 
-def _compare(declarations=None, *, databases=(), relations=(), options=None, operations=()):
+def _compare(declarations=None, *, databases=(), relations=(), options=None, operations=(), unlisted=()):
     metadata = MetaData()
     if declarations is not None:
         register_entities(metadata, declarations)
@@ -139,6 +139,8 @@ def _compare(declarations=None, *, databases=(), relations=(), options=None, ope
             return relations
         if "FROM system.functions" in sql:
             return [SimpleNamespace(name="obsolete_fn", create_query="CREATE FUNCTION obsolete_fn AS x -> x")]
+        if sql.startswith("EXISTS DATABASE"):
+            return Mock(fetchone=lambda: (int(sql.split("`")[1] in unlisted),))
         raise AssertionError(sql)
 
     connection.execute.side_effect = execute
@@ -198,6 +200,12 @@ def test_database_operation_order():
     assert [op.name for op in upgrade.ops if isinstance(op, (CreateClickHouseDatabaseOp, DropClickHouseDatabaseOp))] == ["new", "old"]
     assert sum("FROM system.databases" in sql for sql in queries) == 1
     assert sum("FROM system.tables" in sql for sql in queries) == 1
+
+
+def test_database_missing_from_catalog_is_not_created():
+    upgrade, queries = _compare([ClickHouseDatabase("lake"), ClickHouseDatabase("new")], unlisted={"lake"})
+    assert upgrade.as_diffs() == [("create_clickhouse_database", "new", None, None)]
+    assert [sql for sql in queries if sql.startswith("EXISTS DATABASE")] == ["EXISTS DATABASE `lake`", "EXISTS DATABASE `new`"]
 
 
 @pytest.mark.parametrize("hook", ["include_name", "include_object"])

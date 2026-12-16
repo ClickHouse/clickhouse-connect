@@ -58,6 +58,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
 )
 from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import _parse_settings_clause
+from clickhouse_connect.cc_sqlalchemy.dialect import ClickHouseDialect
 from clickhouse_connect.cc_sqlalchemy.inspector import (
     _CATALOG_LIMIT,
     VIEW_ENGINE_KINDS,
@@ -858,6 +859,8 @@ def _compare_databases(
             continue
         if row is None:
             assert new is not None
+            if ClickHouseDialect.has_database(connection, name):
+                continue
             creates.append(CreateClickHouseDatabaseOp(name, engine=new.engine, comment=new.comment))
         elif new is None:
             if engine_hidden:
