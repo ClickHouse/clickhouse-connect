@@ -11,22 +11,27 @@ from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Column, MetaData, Table, event, literal_column, text
 
 from clickhouse_connect.cc_sqlalchemy import (
+    ClickHouseDatabase,
     ClickHouseFunction,
     ClickHouseMaterializedView,
     ClickHouseRefresh,
     ClickHouseView,
+    Dictionary,
     engines,
     register_entities,
     types,
 )
 from clickhouse_connect.cc_sqlalchemy.alembic import (
+    DROP_UNDECLARED_DATABASES_OPT,
     DROP_UNDECLARED_FUNCTIONS_OPT,
     DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT,
     DROP_UNDECLARED_VIEWS_OPT,
     ENTITY_SCRATCH_VIEWS_OPT,
+    CreateClickHouseDatabaseOp,
     CreateClickHouseFunctionOp,
     CreateClickHouseMaterializedViewOp,
     CreateClickHouseViewOp,
+    DropClickHouseDatabaseOp,
     DropClickHouseFunctionOp,
     DropClickHouseMaterializedViewOp,
     DropClickHouseViewOp,
@@ -1131,5 +1136,135 @@ def test_database_allowlist_prevents_view_changes_in_excluded_database(reflectio
             assert create.name == included
         finally:
             connection.exec_driver_sql(f"DROP DATABASE {outside} SYNC")
+
+    reflection_connection(check)
+
+
+@pytest.fixture
+def database_entities(reflection_connection, test_db):
+    databases = tuple(f"{test_db}_entities_{uuid4().hex}" for _ in range(2))
+    try:
+        yield databases
+    finally:
+
+        def cleanup(connection):
+            for name in databases:
+                connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {quote_identifier(name)} SYNC")
+
+        reflection_connection(cleanup)
+
+
+def test_database_entity_round_trip(reflection_connection, database_entities, test_db):
+    first, second = database_entities
+    comment = "team's \\ path and 100%% :value"
+    view = ClickHouseView(
+        "managed_view", f"SELECT id, '{test_db}' AS migration_database FROM {quote_identifier(first)}.source", schema=first
+    )
+    mv = ClickHouseMaterializedView("owned_mv", f"SELECT id FROM {quote_identifier(first)}.source", schema=first, engine="Memory")
+    metadata = _metadata(ClickHouseDatabase(first, comment=comment), ClickHouseDatabase(second, engine="Memory"), view, mv)
+    Table("source", metadata, Column("id", types.UInt64), engines.MergeTree(order_by="id"), schema=first)
+    Dictionary(
+        "managed_dict",
+        metadata,
+        Column("id", types.UInt64),
+        Column("value", types.String),
+        schema=first,
+        source="CLICKHOUSE(QUERY 'SELECT toUInt64(dummy) AS id, toString(dummy) AS value FROM system.one')",
+        layout="FLAT",
+        lifetime="0",
+        primary_key="id",
+    )
+    selected = frozenset(database_entities)
+
+    def check(connection):
+        context = MigrationContext.configure(
+            connection,
+            opts={
+                "include_schemas": True,
+                "include_name": make_include_name(selected, default_schema=test_db),
+                "include_object": make_include_object(include_schemas=selected),
+                DROP_UNDECLARED_DATABASES_OPT: True,
+                DROP_UNDECLARED_VIEWS_OPT: True,
+                DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT: True,
+            },
+        )
+
+        def stored():
+            return dict(
+                connection.execute(
+                    text("SELECT name, comment FROM system.databases WHERE name IN (:first, :second)"),
+                    {"first": first, "second": second},
+                ).all()
+            )
+
+        revision = produce_migrations(context, metadata)
+        assert [type(op) for op in revision.upgrade_ops.ops] == [
+            CreateClickHouseDatabaseOp,
+            CreateClickHouseDatabaseOp,
+            CreateTableOp,
+            CreateTableOp,
+            CreateClickHouseMaterializedViewOp,
+            CreateClickHouseViewOp,
+        ]
+        _run_revision(connection, context, revision.upgrade_ops)
+        assert stored() == {first: comment, second: ""}
+        assert compare_metadata(context, metadata) == []
+
+        dropping = produce_migrations(context, _metadata())
+        assert [type(op) for op in dropping.upgrade_ops.ops] == [
+            DropClickHouseMaterializedViewOp,
+            DropClickHouseViewOp,
+            DropTableOp,
+            DropTableOp,
+            DropClickHouseDatabaseOp,
+            DropClickHouseDatabaseOp,
+            _ReplayDatabaseCheck,
+        ]
+        assert any(
+            op.table_kw.get("clickhousedb_table_type") == "dictionary" for op in dropping.upgrade_ops.ops if isinstance(op, DropTableOp)
+        )
+        _run_revision(connection, context, dropping.upgrade_ops)
+        assert stored() == {}
+        assert isinstance(dropping.downgrade_ops.ops[0], _ReplayDatabaseCheck)
+        _run_revision(connection, context, dropping.downgrade_ops)
+        assert stored() == {first: comment, second: ""}
+        assert compare_metadata(context, metadata) == []
+        _run_revision(connection, context, revision.downgrade_ops)
+        assert stored() == {}
+
+    reflection_connection(check)
+
+
+def test_database_entity_comment_and_leftovers(reflection_connection, database_entities, test_db):
+    first, second = database_entities
+    quoted = quote_identifier(first)
+
+    def check(connection):
+        connection.exec_driver_sql(f"CREATE DATABASE {quoted} ENGINE = Memory COMMENT 'previous'")
+        connection.exec_driver_sql(f"CREATE TABLE {quoted}.kept (id UInt64) ENGINE Memory")
+        connection.exec_driver_sql(f"CREATE VIEW {quoted}.unmanaged AS SELECT toUInt64(13) AS id")
+        connection.exec_driver_sql(f"CREATE DATABASE {quote_identifier(second)}")
+        selected = frozenset((*database_entities, test_db, "system", "information_schema", "INFORMATION_SCHEMA"))
+        opts = {
+            "include_name": lambda name, type_, parents: type_ == "schema" and name in selected,
+            "include_object": make_include_object(include_schemas=selected),
+        }
+        metadata = _metadata(ClickHouseDatabase(first), ClickHouseDatabase(test_db, "invalid"), ClickHouseDatabase("system", "invalid"))
+        context = MigrationContext.configure(connection, opts=opts)
+        revision = produce_migrations(context, metadata)
+        assert [op.to_diff_tuple() for op in revision.upgrade_ops.ops] == [("modify_clickhouse_database_comment", first, "previous", None)]
+        _run_revision(connection, context, revision.upgrade_ops)
+        assert compare_metadata(context, metadata) == []
+        _run_revision(connection, context, revision.downgrade_ops)
+        assert compare_metadata(context, metadata) == [("modify_clickhouse_database_comment", first, "previous", None)]
+        with pytest.raises(EntityComparisonError, match="declared engine 'Atomic' differs from stored engine 'Memory'"):
+            produce_migrations(context, _metadata(ClickHouseDatabase(first, "Atomic")))
+
+        drop_context = MigrationContext.configure(connection, opts={**opts, DROP_UNDECLARED_DATABASES_OPT: True})
+        with pytest.raises(EntityComparisonError, match="objects remain in this revision") as raised:
+            produce_migrations(drop_context, _metadata())
+        assert raised.value.reason == f"objects remain in this revision: {quoted}.`kept`, {quoted}.`unmanaged`"
+        revision = produce_migrations(drop_context, metadata)
+        assert [op.to_diff_tuple() for op in revision.upgrade_ops.ops][-1] == ("drop_clickhouse_database", second)
 
     reflection_connection(check)

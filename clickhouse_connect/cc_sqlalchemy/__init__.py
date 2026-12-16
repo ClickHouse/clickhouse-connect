@@ -8,6 +8,7 @@ from clickhouse_connect.cc_sqlalchemy.datatypes.base import schema_types
 from clickhouse_connect.cc_sqlalchemy.ddl import tableengine as engines
 from clickhouse_connect.cc_sqlalchemy.ddl.dictionary import Dictionary
 from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
+    ClickHouseDatabase,
     ClickHouseEntity,
     ClickHouseFunction,
     ClickHouseMaterializedView,
@@ -54,6 +55,7 @@ __all__ = [
     "ClickHouseIndex",
     "ClickHouseProjection",
     "ClickHouseRefresh",
+    "ClickHouseDatabase",
     "ClickHouseEntity",
     "ClickHouseFunction",
     "ClickHouseMaterializedView",

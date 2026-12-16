@@ -27,14 +27,15 @@ from clickhouse_connect.datatypes.special import SimpleAggregateFunction
 from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_CLOSE_PAREN,
+    _SQL_TOKEN_INVALID,
     _SQL_TOKEN_OPEN_PAREN,
-    _SQL_TOKEN_OTHER,
+    _SQL_TOKEN_QUOTED_IDENTIFIER,
     _SQL_TOKEN_SEMICOLON,
-    _SQL_TOKEN_TRIVIA,
     _SQL_TOKEN_WORD,
+    _SQL_TRIVIA,
     _format_identifier,
-    _heredoc_start_re,
     _next_sql_token,
+    _SqlScanState,
     external_bind_re,
     format_str,
 )
@@ -173,9 +174,10 @@ def _use_target(sql: str, parameters: list[tuple[str, str]]) -> _UseTarget | Non
     start = 0
     use_statement = False
     target = None
+    scan_state = _SqlScanState({})
     while start < len(sql):
-        token, end = _next_sql_token(sql, start, {})
-        if token != _SQL_TOKEN_TRIVIA:
+        token, end = _next_sql_token(sql, start, scan_state)
+        if token not in _SQL_TRIVIA:
             text = sql[start:end]
             if use_statement:
                 if token == _SQL_TOKEN_SEMICOLON:
@@ -211,16 +213,16 @@ def _output_clause(sql: str) -> str | None:
     tokens: list[tuple[int, str]] = []
     depth = 0
     start = 0
-    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(sql)} if "$" in sql else {}
+    scan_state = _SqlScanState()
     while start < len(sql):
-        token, end = _next_sql_token(sql, start, heredoc_ends)
+        token, end = _next_sql_token(sql, start, scan_state)
         if token == _SQL_TOKEN_SEMICOLON:
             break
         if token == _SQL_TOKEN_OPEN_PAREN:
             depth += 1
         elif token == _SQL_TOKEN_CLOSE_PAREN:
             depth -= 1
-        if token != _SQL_TOKEN_TRIVIA and depth == 0:
+        if token not in _SQL_TRIVIA and depth == 0:
             tokens.append((token, sql[start:end].upper() if token == _SQL_TOKEN_WORD else sql[start:end]))
         start = end
     check_format = bool(tokens) and tokens[0][1] not in _NO_RESULT_STATEMENTS
@@ -232,14 +234,14 @@ def _output_clause(sql: str) -> str | None:
             word == "INTO"
             and len(following) == 2
             and following[0] == (_SQL_TOKEN_WORD, "OUTFILE")
-            and following[1][0] == _SQL_TOKEN_OTHER
+            and following[1][0] != _SQL_TOKEN_INVALID
             and following[1][1][0] in "'$"
         ):
             return "INTO OUTFILE"
         if word != "FORMAT" or not check_format or not index or not following:
             continue
         next_token, next_text = following[0]
-        if next_token != _SQL_TOKEN_WORD and not (next_token == _SQL_TOKEN_OTHER and next_text[0] in '"`'):
+        if next_token != _SQL_TOKEN_WORD and not (next_token == _SQL_TOKEN_QUOTED_IDENTIFIER and next_text[0] in '"`'):
             continue
         if len(following) == 2 and following[1] != (_SQL_TOKEN_WORD, "SETTINGS"):
             continue
