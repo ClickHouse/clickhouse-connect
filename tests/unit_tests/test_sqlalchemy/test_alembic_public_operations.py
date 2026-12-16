@@ -17,6 +17,11 @@ from tests.unit_tests.test_sqlalchemy.test_alembic_skip_indexes import _compare 
 
 INDEX = ch_alembic.ClickHouseIndex("value_idx", "value", "minmax", 1)
 PROJECTION = ch_alembic.ClickHouseProjection("value_projection", "SELECT value")
+DATABASE_OPERATIONS = (
+    ch_alembic.CreateClickHouseDatabaseOp("warehouse"),
+    ch_alembic.DropClickHouseDatabaseOp("warehouse"),
+    ch_alembic.ModifyClickHouseDatabaseCommentOp("warehouse", "current", existing_comment="previous"),
+)
 PUBLIC_OPERATIONS = [
     ch_alembic.AddClickHouseIndexOp("events", "value_idx", "value", "minmax", granularity=1),
     ch_alembic.AddClickHouseIndexesOp("events", [INDEX]),
@@ -53,6 +58,7 @@ PUBLIC_OPERATIONS = [
     ),
     ch_alembic.DropClickHouseDictionaryOp("value_dictionary"),
     ch_alembic.ReloadClickHouseDictionaryOp("value_dictionary"),
+    *DATABASE_OPERATIONS,
 ]
 
 
@@ -66,7 +72,8 @@ def test_public_identity_invocation_rendering_and_rewriter(operation):
     assert cls.__name__ in operations.__all__
     assert cls.__name__ in ch_alembic.__all__
     assert getattr(operations, cls.__name__) is cls
-    assert getattr(operations, "_" + cls.__name__) is cls
+    if operation not in DATABASE_OPERATIONS:
+        assert getattr(operations, "_" + cls.__name__) is cls
     direct, rendered = StringIO(), StringIO()
     Operations(offline_context(direct)).invoke(operation)
     context = MigrationContext.configure(dialect=ClickHouseDialect())
@@ -103,7 +110,7 @@ def test_public_identity_invocation_rendering_and_rewriter(operation):
 
 
 def test_public_export_set_is_complete():
-    assert len(PUBLIC_OPERATIONS) == 24
+    assert len(PUBLIC_OPERATIONS) == 27
     assert {type(op) for op in PUBLIC_OPERATIONS} == {getattr(operations, name) for name in operations.__all__ if name.endswith("Op")}
 
 
