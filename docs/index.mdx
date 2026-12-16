@@ -71,6 +71,7 @@ ClickHouse Connect can also be installed from source:
 
 * `git clone` the [GitHub repository](https://github.com/ClickHouse/clickhouse-connect).
 * Change to the project root and run `pip install .`. The build system installs Cython automatically to compile the optional C extensions.
+* To test native TCP from source before matching wheels are available, install Rust and Cargo, then run `pip install . ./rust/ch-core-py` from the project root.
 
 ### Source build modes {#source-build-modes}
 
@@ -193,15 +194,32 @@ The default database is in memory. Pass `path="/data/my_chdb"` or use `dsn="chdb
 
 ## Native TCP interface {#native-tcp-interface}
 
-The experimental native TCP interface connects to the ClickHouse native protocol port, 9000 by default, instead of the HTTP port. Install the `tcp` extra, which needs `clickhouse-connect-core` 0.3.0 or later, then select the interface with `interface="tcp"` or a `tcp://` DSN:
+The experimental native TCP interface connects to the ClickHouse native protocol port, 9000 by default. Install the `tcp` extra, which needs `clickhouse-connect-core` 0.3.0 or later.
+
+```bash
+pip install "clickhouse-connect[tcp]"
+```
+
+For this example, start a local ClickHouse server that listens on port 9000 and allows the `default` user to connect without a password. From the driver repository, `docker compose up -d clickhouse` starts a development server with this configuration. The example creates a temporary table, inserts two rows, and reads one row with a typed query parameter. ClickHouse removes the temporary table when the connection closes.
+
+From the driver repository, you can also run `python examples/quickstart.py --interface tcp`. Run the same script with `--interface http` to use the HTTP port, 8123.
 
 ```python
 import clickhouse_connect
 
 with clickhouse_connect.get_client(interface="tcp", host="localhost") as client:
-    result = client.query("SELECT number FROM numbers(3)")
+    client.command("CREATE TEMPORARY TABLE tcp_example (id UInt64, label String)")
+    client.insert(
+        "tcp_example",
+        [(13, "north"), (79, "south")],
+        column_names=["id", "label"],
+    )
+    result = client.query(
+        "SELECT id, label FROM tcp_example WHERE id >= {min_id:UInt64}",
+        parameters={"min_id": 79},
+    )
     print(result.result_rows)
-    # Output: [(0,), (1,), (2,)]
+    # Output: [(79, 'south')]
 ```
 
-Both client factories support TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Compression is on by default. Raw and Arrow methods, `insert_file`, and external data are not available yet. Defaults such as compression, `command()` result rendering, error naming, and reconnect behavior may change. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for the supported options and session rules.
+Both client factories support TCP. Use `interface="tcps"` for TLS on port 9440, the native port on ClickHouse Cloud. Make sure your network allows access to that port when switching from HTTPS on port 8443. Keep using an HTTP client for raw and Arrow methods, `insert_file`, and external data. The default, `compress=True`, requests ZSTD for responses. See [Native TCP interface](/integrations/language-clients/python/driver-api#native-tcp-interface) for connection examples, supported options, and session rules.
