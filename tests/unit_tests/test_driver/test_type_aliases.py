@@ -1,7 +1,8 @@
 import pytest
 
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.registry import get_from_name, parse_name
 from clickhouse_connect.driver.exceptions import InternalError
+from clickhouse_connect.driver.parser import parse_columns
 
 
 @pytest.mark.parametrize(
@@ -99,3 +100,68 @@ def test_registered_alias_names_and_cache_are_preserved():
     assert decimal.name == "Decimal(9, 2)"
     assert decimal.type_def.values == (2,)
     assert get_from_name("Decimal32(2)") is decimal
+
+
+@pytest.mark.parametrize(
+    "container, identifiers, expected_keys",
+    [
+        pytest.param("Tuple", ("count", "ratio", "payload"), ("count", "ratio", "payload"), id="named-tuple"),
+        pytest.param("Nested", ("count", "ratio", "payload"), ("count", "ratio", "payload"), id="named-nested"),
+        pytest.param(
+            "Tuple",
+            ("`BIGINT UNSIGNED`", '"DOUBLE PRECISION"', "`BINARY LARGE OBJECT`"),
+            ("BIGINT UNSIGNED", "DOUBLE PRECISION", "BINARY LARGE OBJECT"),
+            id="quoted-tuple-names",
+        ),
+    ],
+)
+def test_multiword_sql_alias_named_members(container, identifiers, expected_keys):
+    for aliases in (
+        ("BIGINT UNSIGNED", "DOUBLE PRECISION", "BINARY LARGE OBJECT"),
+        ("bigint unsigned", "double precision", "binary large object"),
+        ("BIGINT  UNSIGNED", "DOUBLE  PRECISION", "BINARY\tLARGE\tOBJECT"),
+    ):
+        members = ", ".join(f"{identifier} {alias}" for identifier, alias in zip(identifiers, aliases))
+        ch_type = get_from_name(f"{container}({members})")
+
+        assert ch_type.base_type == container
+        assert ch_type.type_def.keys == expected_keys
+        assert ch_type.type_def.values == aliases
+        assert tuple(element.base_type for element in ch_type.element_types) == ("UInt64", "Float64", "String")
+
+
+def test_multiword_sql_alias_variant_members():
+    with pytest.raises(InternalError, match="Unrecognized ClickHouse type base"):
+        get_from_name("Variant(value BIGINT UNSIGNED)")
+    ch_type = get_from_name("Variant(BIGINT UNSIGNED, DOUBLE PRECISION, BINARY LARGE OBJECT)")
+
+    assert ch_type.name == "Variant(Float64, String, UInt64)"
+    assert ch_type.type_def.keys == ()
+    assert ch_type.type_def.values == ("Float64", "String", "UInt64")
+    assert tuple(element.base_type for element in ch_type.element_types) == ("Float64", "String", "UInt64")
+
+
+def test_tuple_member_name_takes_precedence_over_a_multiword_alias():
+    assert parse_columns("(value BIGINT UNSIGNED)") == (("value",), ("BIGINTUNSIGNED",))
+    base, _, type_def = parse_name("Tuple(BIGINT UNSIGNED)")
+
+    assert base == "Tuple"
+    assert type_def.keys == ("BIGINT",)
+    assert type_def.values == ("UNSIGNED",)
+
+
+@pytest.mark.parametrize("type_name", ["Tuple(DOUBLE PRECISION)", "Tuple(BINARY LARGE OBJECT)"])
+def test_multiword_aliases_do_not_change_tuple_member_grammar(type_name):
+    with pytest.raises(InternalError, match="Unrecognized ClickHouse type base"):
+        get_from_name(type_name)
+
+
+def test_multiword_aliases_preserve_quoted_names_and_enum_labels():
+    enum_name = "Enum8('DOUBLE PRECISION' = 1, 'BINARY LARGE OBJECT' = 2)"
+    ch_type = get_from_name(f"Tuple(`BIGINT UNSIGNED` BINARY LARGE OBJECT, state {enum_name})")
+
+    assert ch_type.type_def.keys == ("BIGINT UNSIGNED", "state")
+    assert ch_type.type_def.values == ("BINARY LARGE OBJECT", enum_name)
+    assert ch_type.element_types[0].base_type == "String"
+    assert ch_type.element_types[1].type_def.keys == ("DOUBLE PRECISION", "BINARY LARGE OBJECT")
+    assert ch_type.element_types[1].type_def.values == (1, 2)

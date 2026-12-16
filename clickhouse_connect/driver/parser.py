@@ -1,3 +1,5 @@
+from collections.abc import Collection
+
 from clickhouse_connect.driver.common import unescape_identifier
 
 
@@ -174,22 +176,39 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     return tuple(sorted_keys), tuple(sorted_values)
 
 
-def parse_columns(expr: str, preserve_names: bool = False):
+def parse_columns(expr: str, preserve_names: bool = False, type_aliases: Collection[str] = (), unnamed_aliases: bool = False):
     """
     Parse a ClickHouse column list of the form (col1 String, col2 Array(Tuple(String, Int32))).  This also handles
     unnamed columns (such as Tuple definitions).  Mixed named and unnamed columns are not currently supported.
     :param expr: ClickHouse enum expression/arguments
     :param preserve_names: Keep identifier quoting in returned names. JSON parsing
         uses this to distinguish quoted typed paths from unquoted directives.
+    :param type_aliases: Known lowercase SQL aliases to preserve in type metadata.
+    :param unnamed_aliases: Match complete unnamed member types, as used by Variant.
     :return: Parallel tuples of column names and column types (strings)
     """
-    names = []
-    columns = []
+    names: list[str] = []
+    columns: list[str] = []
     pos = 1
+    column_start = pos
+    column_name = ""
     named = False
     level = 0
     label = ""
     quote = None
+
+    def add_column() -> None:
+        column = label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label
+        if type_aliases:
+            type_name = expr[column_start : pos - 1].strip()
+            if named and not unnamed_aliases:
+                type_name = type_name[len(column_name) :].strip()
+            if " ".join(type_name.split()).casefold() in type_aliases:
+                if named and unnamed_aliases:
+                    names.pop()
+                column = type_name
+        columns.append(column)
+
     while True:
         char = expr[pos]
         pos += 1
@@ -208,6 +227,7 @@ def parse_columns(expr: str, preserve_names: bool = False):
             if level == 0:
                 if char.isspace() or char == "=":
                     if label and not named:
+                        column_name = label
                         names.append(label if preserve_names else unescape_identifier(label))
                         label = ""
                         named = True
@@ -218,13 +238,15 @@ def parse_columns(expr: str, preserve_names: bool = False):
                     else:
                         char = ""
                 elif char == ",":
-                    columns.append(label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label)
+                    add_column()
+                    column_start = pos
+                    column_name = ""
                     named = False
                     label = ""
                     continue
                 elif char == ")":
                     if label or named or columns:
-                        columns.append(label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label)
+                        add_column()
                     break
             if char in ("'", '"', "`"):
                 quote = char

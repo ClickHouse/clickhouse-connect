@@ -27,6 +27,12 @@ _SQL_TYPE_ALIASES = {
 }
 
 
+def _canonicalize_multiword_alias(type_name: str) -> str:
+    """Keep the unnamed Tuple used internally by Nested unambiguous."""
+    alias_name = " ".join(type_name.split()).casefold()
+    return _SQL_TYPE_ALIASES.get(alias_name, type_name) if " " in alias_name else type_name
+
+
 def _canonicalize_variant_name(type_name: str, ch_type: ClickHouseType) -> str:
     """Use the parsed name when a descendant Variant needs canonical ordering."""
     return ch_type.name if _contains_variant_name(type_name) else type_name
@@ -98,16 +104,16 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
             else:
                 raise InternalError("Generic Enum values must fit in Enum16")
     elif base.startswith("Nested"):
-        keys, values = parse_columns(base[6:])
+        keys, values = parse_columns(base[6:], type_aliases=_SQL_TYPE_ALIASES)
         if not values:
             raise InternalError("Nested must contain at least one type")
         base = "Nested"
     elif base.startswith("Tuple"):
         if base != "Tuple":
-            keys, values = parse_columns(base[5:])
+            keys, values = parse_columns(base[5:], type_aliases=_SQL_TYPE_ALIASES)
         base = "Tuple"
     elif base.startswith("Variant"):
-        keys, values = parse_columns(base[7:])
+        keys, values = parse_columns(base[7:], type_aliases=_SQL_TYPE_ALIASES, unnamed_aliases=True)
         if not values:
             raise InternalError("Variant must contain at least one type")
         base = "Variant"
