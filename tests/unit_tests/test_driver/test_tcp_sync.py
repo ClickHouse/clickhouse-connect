@@ -493,16 +493,15 @@ def test_per_call_setting_kinds(monkeypatch):
             return "26.8.1.2041", "UTC"
         assert isinstance(operation, QueryOp)
         assert operation.text == "SELECT name, value, readonly, type FROM system.settings LIMIT 10000"
-        return [
-            {"name": name, "value": "1", "readonly": 0, "type": kind}
-            for name, kind in (
-                ("max_insert_block_size", "NonZeroUInt64"),
-                ("max_insert_block_size_rows", "NonZeroUInt64"),
-                ("max_threads", "MaxThreads"),
-                ("readonly", "UInt64"),
-                ("SQL_profile_79", "Custom"),
-            )
-        ]
+        rows = (
+            ("max_insert_block_size", "1", 0, "NonZeroUInt64"),
+            ("max_insert_block_size_rows", "1", 0, "NonZeroUInt64"),
+            ("max_threads", "1", 0, "MaxThreads"),
+            ("readonly", "1", 0, "UInt64"),
+            ("SQL_profile_79", "1", 0, "Custom"),
+        )
+        columns = tuple(zip(*rows))
+        return QueryResult(block_gen=(block for block in (columns,)), column_names=("name", "value", "readonly", "type"))
 
     monkeypatch.setattr(_tcpclient.TcpClient, "_execute_operation", execute)
     client = _tcpclient.TcpClient("example.test", settings={"readonly": 2}, native_codec="python")
@@ -1920,6 +1919,25 @@ def test_tcp_eof_is_not_http_error_text(scripted, codec):
         with pytest.raises(OperationalError) as error:
             next(stream)
     assert type(error.value) is OperationalError
+
+
+def test_tcp_schema_mismatch_raises_data_error(scripted):
+    backend, peer = scripted
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        different = _block(1, ("other", "UInt8", b"\x4f"))
+        sock.sendall(_data(_ROWS) + _data(different) + _END)
+
+    peer(respond)
+    context = QueryContext(streaming=True, apply_server_tz=True)
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    execution = backend.execute_query(context, runtime, "SELECT 13")
+    result = _make_native_transform("rust_strict").parse_response(RespBuffCls(execution.source), context)
+    with result.row_block_stream as stream:
+        assert next(stream) == [(13,), (79,)]
+        with pytest.raises(DataError, match="Block 1 schema differs from the first block"):
+            next(stream)
 
 
 def test_stream_reset_after_rows_is_operational_error(scripted):
