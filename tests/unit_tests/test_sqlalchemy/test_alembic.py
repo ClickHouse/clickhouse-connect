@@ -1226,12 +1226,15 @@ def test_alembic_public_exports():
         "ResetClickHouseTableSettingsOp",
         "CreateClickHouseViewOp",
         "DropClickHouseViewOp",
+        "CreateClickHouseDatabaseOp",
         "CreateClickHouseFunctionOp",
+        "DropClickHouseDatabaseOp",
         "DropClickHouseFunctionOp",
         "CreateClickHouseMaterializedViewOp",
         "DropClickHouseMaterializedViewOp",
         "ModifyClickHouseMaterializedViewRefreshOp",
         "ModifyClickHouseMaterializedViewQueryOp",
+        "ModifyClickHouseDatabaseCommentOp",
         "ModifyClickHouseViewSQLSecurityOp",
         "CreateClickHouseDictionaryOp",
         "DropClickHouseDictionaryOp",
@@ -1240,6 +1243,7 @@ def test_alembic_public_exports():
         "COMPARE_INDEXES_OPT",
         "COMPARE_PROJECTIONS_OPT",
         "COMPARE_ENTITIES_OPT",
+        "DROP_UNDECLARED_DATABASES_OPT",
         "DROP_UNDECLARED_FUNCTIONS_OPT",
         "DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT",
         "DROP_UNDECLARED_VIEWS_OPT",
@@ -1257,6 +1261,7 @@ def test_alembic_public_exports():
         "ClickHouseIndex",
         "ClickHouseProjection",
         "ClickHouseRefresh",
+        "ClickHouseDatabase",
         "ClickHouseEntity",
         "ClickHouseFunction",
         "ClickHouseMaterializedView",
@@ -1265,7 +1270,8 @@ def test_alembic_public_exports():
         "TableOptionDrift",
         "UnsupportedTableChangeError",
     }
-    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 24
+    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 27
+    assert cc_sqlalchemy.ClickHouseDatabase is ch_alembic.ClickHouseDatabase
     assert cc_sqlalchemy.ClickHouseRefresh is ch_alembic.ClickHouseRefresh
     assert cc_sqlalchemy.ClickHouseMaterializedView is ch_alembic.ClickHouseMaterializedView
 
