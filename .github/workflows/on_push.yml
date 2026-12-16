@@ -436,6 +436,8 @@ jobs:
         run: python setup.py build_ext --inplace
       - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
         run: pip install -e . --no-deps
+      - name: Check OpenSSL version for X25519MLKEM768
+        run: python -c "import ssl; assert ssl.OPENSSL_VERSION_INFO >= (3, 5), ssl.OPENSSL_VERSION"
       - name: Run tests
         env:
           CLICKHOUSE_CONNECT_TEST_FUZZ: 10
@@ -443,6 +445,6 @@ jobs:
           CLICKHOUSE_CONNECT_TEST_PORT: 8443
           CLICKHOUSE_CONNECT_TEST_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT_PROD }}
           CLICKHOUSE_CONNECT_TEST_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT_PROD }}
-          CLICKHOUSE_CONNECT_TEST_JWT_SECRET: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_JWT_DESERT_VM_43 }}
+          CLICKHOUSE_CONNECT_TEST_JWT_PRIVATE_KEY: ${{ secrets.CLICKHOUSE_CONNECT_TEST_JWT_PRIVATE_KEY }}
           SQLALCHEMY_SILENCE_UBER_WARNING: 1
         run: pytest -n 4 tests/integration_tests
