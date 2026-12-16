@@ -1921,6 +1921,25 @@ def test_tcp_eof_is_not_http_error_text(scripted, codec):
     assert type(error.value) is OperationalError
 
 
+def test_tcp_schema_mismatch_raises_data_error(scripted):
+    backend, peer = scripted
+
+    def respond(sock, engine):
+        _request(sock, engine, "SELECT 13")
+        different = _block(1, ("other", "UInt8", b"\x4f"))
+        sock.sendall(_data(_ROWS) + _data(different) + _END)
+
+    peer(respond)
+    context = QueryContext(streaming=True, apply_server_tz=True)
+    runtime = QueryRuntime(settings={"query_id": _QUERY_ID})
+    execution = backend.execute_query(context, runtime, "SELECT 13")
+    result = _make_native_transform("rust_strict").parse_response(RespBuffCls(execution.source), context)
+    with result.row_block_stream as stream:
+        assert next(stream) == [(13,), (79,)]
+        with pytest.raises(DataError, match="Block 1 schema differs from the first block"):
+            next(stream)
+
+
 def test_stream_reset_after_rows_is_operational_error(scripted):
     backend, peer = scripted
     received_rows = Event()
