@@ -44,8 +44,11 @@ __all__ = [
     "ResetClickHouseTableSettingsOp",
     "CreateClickHouseViewOp",
     "DropClickHouseViewOp",
+    "ModifyClickHouseDatabaseCommentOp",
     "ModifyClickHouseViewSQLSecurityOp",
+    "CreateClickHouseDatabaseOp",
     "CreateClickHouseFunctionOp",
+    "DropClickHouseDatabaseOp",
     "DropClickHouseFunctionOp",
     "CreateClickHouseMaterializedViewOp",
     "DropClickHouseMaterializedViewOp",
@@ -1138,6 +1141,94 @@ class ModifyClickHouseViewSQLSecurityOp(MigrateOperation):
 def _modify_clickhouse_view_sql_security(operations: Operations, operation: ModifyClickHouseViewSQLSecurityOp) -> None:
     security = " ".join(_view_security_clauses(operation.definer, operation.sql_security))
     _exec_sql(operations, f"ALTER TABLE {_view_identifier(operation.name, operation.schema)} MODIFY {security}")
+
+
+@Operations.register_operation("create_clickhouse_database")
+class CreateClickHouseDatabaseOp(MigrateOperation):
+    def __init__(self, name: str, *, engine: str | None = None, comment: str | None = None, if_not_exists: bool = False) -> None:
+        self.name = name
+        self.engine = engine
+        self.comment = comment
+        self.if_not_exists = if_not_exists
+
+    @classmethod
+    def create_clickhouse_database(
+        cls, operations: Operations, name: str, *, engine: str | None = None, comment: str | None = None, if_not_exists: bool = False
+    ) -> Any:
+        """Create a database. Omit engine to use the server default."""
+        return operations.invoke(cls(name, engine=engine, comment=comment, if_not_exists=if_not_exists))
+
+    def reverse(self) -> DropClickHouseDatabaseOp:
+        if self.if_not_exists:
+            raise NotImplementedError("Guarded creation requires an explicit downgrade")
+        return DropClickHouseDatabaseOp(self.name, if_exists=True, existing_engine=self.engine, existing_comment=self.comment or "")
+
+    def to_diff_tuple(self) -> tuple[str, str, str | None, str | None]:
+        return "create_clickhouse_database", self.name, self.engine, self.comment
+
+
+@Operations.implementation_for(CreateClickHouseDatabaseOp)
+def _create_clickhouse_database(operations: Operations, operation: CreateClickHouseDatabaseOp) -> None:
+    exists = " IF NOT EXISTS" if operation.if_not_exists else ""
+    engine = f" ENGINE = {operation.engine}" if operation.engine is not None else ""
+    comment = f" COMMENT {format_str(operation.comment)}" if operation.comment is not None else ""
+    _exec_sql(operations, f"CREATE DATABASE{exists} {quote_identifier(operation.name)}{engine}{comment}")
+
+
+@Operations.register_operation("drop_clickhouse_database")
+class DropClickHouseDatabaseOp(MigrateOperation):
+    def __init__(
+        self, name: str, *, if_exists: bool = False, existing_engine: str | None = None, existing_comment: str | None = None
+    ) -> None:
+        self.name = name
+        self.if_exists = if_exists
+        self.existing_engine = existing_engine
+        self.existing_comment = existing_comment
+
+    @classmethod
+    def drop_clickhouse_database(cls, operations: Operations, name: str, *, if_exists: bool = False) -> Any:
+        """Drop a database and its contents with DROP DATABASE ... SYNC."""
+        return operations.invoke(cls(name, if_exists=if_exists))
+
+    def reverse(self) -> CreateClickHouseDatabaseOp:
+        if self.existing_engine is None and self.existing_comment is None:
+            raise NotImplementedError("drop_clickhouse_database needs the existing engine or comment to reverse")
+        return CreateClickHouseDatabaseOp(self.name, engine=self.existing_engine, comment=self.existing_comment or None)
+
+    def to_diff_tuple(self) -> tuple[str, str]:
+        return "drop_clickhouse_database", self.name
+
+
+@Operations.implementation_for(DropClickHouseDatabaseOp)
+def _drop_clickhouse_database(operations: Operations, operation: DropClickHouseDatabaseOp) -> None:
+    exists = " IF EXISTS" if operation.if_exists else ""
+    _exec_sql(operations, f"DROP DATABASE{exists} {quote_identifier(operation.name)} SYNC")
+
+
+@Operations.register_operation("modify_clickhouse_database_comment")
+class ModifyClickHouseDatabaseCommentOp(MigrateOperation):
+    def __init__(self, name: str, comment: str | None, *, existing_comment: str | None = None) -> None:
+        self.name = name
+        self.comment = comment
+        self.existing_comment = existing_comment
+
+    @classmethod
+    def modify_clickhouse_database_comment(cls, operations: Operations, name: str, comment: str | None) -> Any:
+        """Change a database comment. Pass None to clear it."""
+        return operations.invoke(cls(name, comment))
+
+    def reverse(self) -> ModifyClickHouseDatabaseCommentOp:
+        if self.existing_comment is None:
+            raise NotImplementedError("modify_clickhouse_database_comment needs existing_comment to reverse")
+        return ModifyClickHouseDatabaseCommentOp(self.name, self.existing_comment, existing_comment=self.comment or "")
+
+    def to_diff_tuple(self) -> tuple[str, str, str | None, str | None]:
+        return "modify_clickhouse_database_comment", self.name, self.existing_comment, self.comment
+
+
+@Operations.implementation_for(ModifyClickHouseDatabaseCommentOp)
+def _modify_clickhouse_database_comment(operations: Operations, operation: ModifyClickHouseDatabaseCommentOp) -> None:
+    _exec_sql(operations, f"ALTER DATABASE {quote_identifier(operation.name)} MODIFY COMMENT {format_str(operation.comment or '')}")
 
 
 @Operations.register_operation("create_clickhouse_function")
