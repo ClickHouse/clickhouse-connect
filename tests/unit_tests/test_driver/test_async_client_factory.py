@@ -1,8 +1,10 @@
 import ssl
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
+import certifi
 import pytest
 
 from clickhouse_connect.driver import create_async_client, create_client
@@ -85,6 +87,26 @@ async def _create_factory_client(
             return create_client(**kwargs)
     with patch.object(AsyncClient, "_initialize", new=AsyncMock()):
         return await create_async_client(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_ca_cert", [False, True], ids=["system", "explicit"])
+async def test_async_https_ca_store(monkeypatch, tmp_path, use_ca_cert):
+    ca_cert = Path(__file__).resolve().parents[3] / ".docker/clickhouse/single_node_tls/certificates/ca.crt"
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    options = {"interface": "https"}
+    if use_ca_cert:
+        options["ca_cert"] = str(ca_cert)
+    client = await _create_factory_client("async", "kwargs", options)
+    try:
+        context = client._backend.connector_kwargs["ssl"]
+        expected = ssl.create_default_context(cafile=str(ca_cert) if use_ca_cert else None)
+        expected_certs = set(expected.get_ca_certs(binary_form=True))
+        assert expected_certs
+        assert set(context.get_ca_certs(binary_form=True)) == expected_certs
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize("value,expected", (*_TLS_BOOL_CASES, pytest.param(None, False, id="default")))

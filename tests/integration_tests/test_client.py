@@ -169,12 +169,12 @@ def test_client_name(param_client, client_mode, call, test_config):
     if test_config.interface == "tcp":
         assert isinstance(param_client, TcpClient if client_mode == "sync" else TcpAsyncClient)
         name = call(param_client.query, "SELECT client_name FROM system.processes WHERE query_id = currentQueryID()").first_row[0]
-        assert f"int_tests/param_{client_mode}" in name
-        return
-    user_agent = param_client.headers["User-Agent"]
-    assert "test" in user_agent or "param" in user_agent
-    assert "py/" in user_agent
-    assert f"mode:{client_mode}" in user_agent
+    else:
+        name = param_client.headers["User-Agent"]
+    assert name.startswith(f"int_tests/param_{client_mode} ")
+    assert "py/" in name
+    assert f"mode:{client_mode};" in name
+    assert f"protocol:{test_config.interface};" in name
 
 
 def test_transport_settings(param_client, call):

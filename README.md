@@ -20,7 +20,8 @@ ClickHouse Connect uses the ClickHouse HTTP interface for maximum compatibility.
 in-process engine with `get_client(interface='chdb')`. Install it with `pip install clickhouse-connect[chdb]`.
 An experimental native TCP interface is available with `get_client(interface='tcp')` and
 `get_async_client(interface='tcp')`. It needs
-`clickhouse-connect-core` 0.3.0 or later, which `pip install clickhouse-connect[tcp]` installs.
+`clickhouse-connect-core` 0.3.0 or later, which `pip install "clickhouse-connect[tcp]"` installs.
+See the [native TCP quickstart](docs/index.mdx#native-tcp-interface) for a complete insert and query example.
 
 ### Installation
 
@@ -29,6 +30,8 @@ pip install clickhouse-connect
 ```
 
 ClickHouse Connect requires Python 3.10 or higher. Python 3.10 is deprecated and will be removed in a future release. Importing `clickhouse_connect` on 3.10 emits a `FutureWarning`. Use Python 3.11 or later.
+
+If you use `clickhouse-driver`, see [Migrate from clickhouse-driver to ClickHouse Connect over TCP](MIGRATING_FROM_CLICKHOUSE_DRIVER.md).
 
 #### Upgrading from 0.x
 
@@ -50,6 +53,7 @@ versions of Superset, please use clickhouse-connect v0.5.25.
 
 When creating a Superset Data Source, either use the provided connection dialog, or a SqlAlchemy DSN in the form
 `clickhousedb://{username}:{password}@{host}:{port}`.
+For a remote server, use its HTTPS port and append `?secure=true`.
 
 ### SQLAlchemy Implementation
 

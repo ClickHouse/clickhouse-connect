@@ -11,10 +11,11 @@ from clickhouse_connect.driver._asyncbackendclient import AsyncBackendClient
 from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver._backend.tcp_async import TcpAsyncBackend
 from clickhouse_connect.driver._backend.tcpcommon import (
+    _NETWORK_COMPRESSION_METHOD,
     TCP_TRANSPORT_SETTINGS,
     _unsupported,
     negotiate_tcp_compression,
-    pin_tcp_response_method,
+    tcp_response_method_override,
 )
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, coerce_show_clickhouse_errors, format_uri_host
@@ -74,7 +75,7 @@ class TcpAsyncClient(AsyncBackendClient):
         show_clickhouse_errors: bool | str | None = None,
         rename_response_column: str | None = None,
     ) -> None:
-        compression, self._response_method = negotiate_tcp_compression(compress)
+        compression, self._response_method, self._explicit_response_method = negotiate_tcp_compression(compress)
         ssl_context = None
         if secure:
             verify, _ = _normalize_tls_options(verify, tls_mode)
@@ -115,7 +116,8 @@ class TcpAsyncClient(AsyncBackendClient):
     def _apply_init_result(self, result: InitializationResult) -> None:
         self._backend._builtin_settings = result.builtin_settings
         super()._apply_init_result(result)
-        pin_tcp_response_method(self, self._response_method, logger)
+        if method := tcp_response_method_override(self, self._response_method, logger, explicit=self._explicit_response_method):
+            self._backend.set_client_setting(_NETWORK_COMPRESSION_METHOD, method, automatic=not self._explicit_response_method)
 
     def _prepare_insert_context(self, context: InsertContext) -> None:
         context.protocol_revision = self.protocol_version

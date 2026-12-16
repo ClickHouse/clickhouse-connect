@@ -28,7 +28,9 @@ from clickhouse_connect.driver.constants import PROTOCOL_VERSION_WITH_LOW_CARD
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.models import SettingDef
+from clickhouse_connect.driver.query import QueryResult
 from clickhouse_connect.driver.summary import QuerySummary
+from clickhouse_connect.driver.types import Matrix
 from tests.helpers import run_in_new_loop
 
 PROTOCOL_RESPONSE = b"\x00" * 8 + b"\x01\x01\x05check"
@@ -82,13 +84,21 @@ class FakeAsyncExecutor:
         return response
 
 
-def _server_settings(*, writable: bool = True) -> list[dict[str, object]]:
+def _settings_result(rows: Matrix, *, typed: bool = False) -> QueryResult:
+    columns = ("name", "value", "readonly", "type") if typed else ("name", "value", "readonly")
+    result = QueryResult(rows, column_names=columns)
+    result.close()
+    return result
+
+
+def _server_settings(*, writable: bool = True) -> QueryResult:
     readonly = 0 if writable else 1
-    return [
-        {"name": "date_time_input_format", "value": "basic", "readonly": readonly},
-        {"name": "cast_string_to_dynamic_use_inference", "value": "0", "readonly": readonly},
-        {"name": "max_threads", "value": "8", "readonly": 0},
-    ]
+    columns = (
+        ("date_time_input_format", "cast_string_to_dynamic_use_inference", "max_threads"),
+        ("basic", "0", "8"),
+        (readonly, readonly, 0),
+    )
+    return QueryResult(block_gen=(block for block in (columns,)), column_names=("name", "value", "readonly"))
 
 
 def _run_both(
@@ -121,24 +131,41 @@ def test_sync_and_async_init_sequences_have_identical_operations_and_results():
     )
 
 
+def test_init_sequence_accepts_empty_settings_result():
+    result, _, _ = _run_both([("25.8.12.129", "UTC"), QueryResult([]), PROTOCOL_RESPONSE])
+
+    assert result.server_info.settings == {}
+    assert result.client_setting_writes == ()
+
+
 def test_init_sequence_can_read_setting_types():
     config = ClientConfig(probe_http_protocol=False, include_setting_types=True)
-    rows = [
-        {"name": "max_threads", "value": "8", "readonly": 0, "type": "MaxThreads"},
-        {"name": "SQL_profile_79", "value": "value", "readonly": 0, "type": "Custom"},
-    ]
-    responses = [("25.8.12.129", "UTC"), rows]
+    settings = _settings_result([("max_threads", "8", 0, "MaxThreads"), ("SQL_profile_79", "value", 0, "Custom")], typed=True)
+    responses = [("25.8.12.129", "UTC"), settings]
     result, sync_backend, async_backend = _run_both(responses, config)
 
     typed_settings_op = QueryOp("SELECT name, value, readonly, type FROM system.settings LIMIT 10000")
     assert sync_backend.operations == async_backend.operations == [VERSION_OP, typed_settings_op]
     assert result.builtin_settings == frozenset({"max_threads"})
 
-    invalid_responses = [responses[0], [{**rows[0], "type": None}]]
+    invalid_responses = [responses[0], _settings_result([("max_threads", "8", 0, None)], typed=True)]
     with pytest.raises(OperationalError, match="Unexpected row in server settings query"):
         run_sync(init_sequence(config), FakeSyncExecutor(invalid_responses).execute)
     with pytest.raises(OperationalError, match="Unexpected row in server settings query"):
         run_in_new_loop(run_async(init_sequence(config), FakeAsyncExecutor(invalid_responses).execute))
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ([{"name": "max_threads", "value": "8", "readonly": 0}], "Unexpected response to server settings query"),
+        (QueryResult(column_names=("name", "value")), "Unexpected row in server settings query: missing column 'readonly'"),
+        (_settings_result([("max_threads", 8, 0)]), "Unexpected row in server settings query"),
+    ],
+)
+def test_init_sequence_rejects_invalid_settings_result(settings, message):
+    with pytest.raises(OperationalError, match=message):
+        run_sync(init_sequence(ClientConfig()), FakeSyncExecutor([("25.8.12.129", "UTC"), settings]).execute)
 
 
 def test_unresolvable_server_timezone_falls_back_to_utc():
