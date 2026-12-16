@@ -154,6 +154,42 @@ def test_totals_query():
         assert _ch_core.ColBatch.decode_native(block, protocol_revision=54460).to_python_rows() == rows
 
 
+def test_owned_result_blocks():
+    assert _ch_core.TCP_BLOCK_API_VERSION == 1
+    connection = _ready(compression=True, owned_blocks=True)
+    connection.query(_TOTALS_SQL)
+    events, error = connection.feed(_capture("tcp_compressed_query_lz4_totals_extremes_server_rev54460.packets"))
+    assert error is None
+    expected = _totals_events(_capture("tcp_query_totals_server_rev54460.packets"))[:4]
+    decoder = _ch_core.TcpBlockDecoder(connection.revision)
+    for (kind, block), (expected_kind, raw), rows in zip(
+        events[:4], expected, [[], [(0, 3), (1, 2)], [(0, 5)], [(0, 2), (1, 3)]], strict=True
+    ):
+        assert kind == expected_kind
+        assert isinstance(block, _ch_core.TcpBlock)
+        view = memoryview(block)
+        assert view.readonly and view.format == "B"
+        assert len(block) == len(raw)
+        assert view == bytes(block) == raw
+        assert decoder.decode(block).to_python_rows() == rows
+
+    del block, events
+    assert view == raw
+
+
+def test_tcp_block_decoder_rejects_invalid_blocks():
+    block = _ch_core.encode_native_block(["n"], ["UInt64"], [[13]], 1, protocol_revision=54460)
+    different = _ch_core.encode_native_block(["m"], ["UInt64"], [[79]], 1, protocol_revision=54460)
+    decoder = _ch_core.TcpBlockDecoder(54460)
+    assert decoder.decode(_ch_core.TcpBlock(block)).to_python_rows() == [(13,)]
+    with pytest.raises(ValueError, match="Block 1 schema differs from the first block"):
+        decoder.decode(_ch_core.TcpBlock(different))
+    with pytest.raises(EOFError, match="Truncated Native data"):
+        decoder.decode(_ch_core.TcpBlock(block[:-1]))
+    with pytest.raises(ValueError, match="Trailing bytes after Native block"):
+        decoder.decode(_ch_core.TcpBlock(block + block))
+
+
 def test_progress_and_profile_info_field_order():
     connection = _ready()
     connection.query("SELECT 1")
