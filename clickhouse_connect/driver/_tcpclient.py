@@ -40,10 +40,11 @@ from clickhouse_connect import common
 from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver._backend.tcp_sync import TcpSyncBackend
 from clickhouse_connect.driver._backend.tcpcommon import (
+    _NETWORK_COMPRESSION_METHOD,
     TCP_TRANSPORT_SETTINGS,
     _unsupported,
     negotiate_tcp_compression,
-    pin_tcp_response_method,
+    tcp_response_method_override,
 )
 from clickhouse_connect.driver._backendclient import SyncBackendClient
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
@@ -102,7 +103,7 @@ class TcpClient(SyncBackendClient):
         show_clickhouse_errors: bool | str | None = None,
         rename_response_column: str | None = None,
     ) -> None:
-        compression, response_method = negotiate_tcp_compression(compress)
+        compression, response_method, explicit_method = negotiate_tcp_compression(compress)
         ssl_context = None
         if secure:
             verify, _ = _normalize_tls_options(verify, tls_mode)
@@ -137,7 +138,8 @@ class TcpClient(SyncBackendClient):
         try:
             self.protocol_version = self._backend.connect()
             self._init_common_settings(self.tz_source)
-            pin_tcp_response_method(self, response_method, logger)
+            if method := tcp_response_method_override(self, response_method, logger, explicit=explicit_method):
+                self._backend.set_client_setting(_NETWORK_COMPRESSION_METHOD, method, automatic=not explicit_method)
             for key, value in (settings or {}).items():
                 self.set_client_setting(key, value)
             # Apply the validated settings before returning the client.

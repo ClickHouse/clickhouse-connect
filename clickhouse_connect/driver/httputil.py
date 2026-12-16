@@ -84,12 +84,13 @@ def _create_ssl_context(
     client_cert_key: str | None,
 ) -> ssl.SSLContext:
     verify = _parse_bool_option("verify", verify, default=True)
-    context = ssl.create_default_context()
+    if verify and ca_cert:
+        context = ssl.create_default_context(cafile=resolve_ca_cert(ca_cert))
+    else:
+        context = ssl.create_default_context()
     if not verify:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-    elif ca_cert:
-        context.load_verify_locations(resolve_ca_cert(ca_cert))
     if client_cert:
         context.load_cert_chain(client_cert, client_cert_key)
     return context

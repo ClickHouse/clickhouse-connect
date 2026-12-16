@@ -36,9 +36,11 @@ jobs:
       (github.event.issue.pull_request &&
        startsWith(github.event.comment.body, '/benchmark-compare') &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
-    uses: ClickHouse/integrations-shared-workflows/.github/workflows/clickhouse-benchmark.yml@main
+    uses: ClickHouse/integrations-shared-workflows/.github/workflows/clickhouse-benchmark.yml@6934351d2132ec2cd7a0694bf2eb41ea51b432e1 # main
     with:
       client: clickhouse-connect
       profile: pr-compare
       pr_number: ${{ github.event.issue.number || inputs.pr_number }}
-    secrets: inherit
+    secrets:
+      WORKFLOW_AUTH_PUBLIC_APP_ID: ${{ secrets.WORKFLOW_AUTH_PUBLIC_APP_ID }}
+      WORKFLOW_AUTH_PUBLIC_PRIVATE_KEY: ${{ secrets.WORKFLOW_AUTH_PUBLIC_PRIVATE_KEY }}

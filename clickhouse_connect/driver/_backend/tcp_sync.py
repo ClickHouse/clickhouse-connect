@@ -19,11 +19,13 @@ from clickhouse_connect.driver import tzutil
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
 from clickhouse_connect.driver._backend.tcpcommon import (
     _CLIENT_SET_EXCLUSIONS,
+    _NETWORK_COMPRESSION_METHOD,
     ConnectionState,
     _DataBlock,
     _Exchange,
     _output_clause,
     _sql_text,
+    _TcpBlock,
     _TransportError,
     _unsupported,
     _use_target,
@@ -38,6 +40,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     create_engine,
     engine_factory,
     fold_event,
+    is_compression_setting_rejection,
     queue_query,
     read_columns,
     render_command,
@@ -68,7 +71,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_READ_SIZE = 64 * 1024
+_READ_SIZE = 1024 * 1024
+_PROBE_READ_SIZE = 64 * 1024
 _TLS_WRITE_SIZE = 256 * 1024
 _IDLE_PING_AFTER = 30
 _PING_TIMEOUT = 3
@@ -121,7 +125,7 @@ class _Connection(ConnectionState):
 
 
 class _TcpSource:
-    def __init__(self, gen: Iterator[bytes]):
+    def __init__(self, gen: Iterator[bytes | _TcpBlock]):
         self.gen = gen
 
     def close(self) -> None:
@@ -129,7 +133,7 @@ class _TcpSource:
 
 
 class _TcpStreamSource(_TcpSource):
-    def __init__(self, backend: TcpSyncBackend, exchange: _Exchange, gen: Iterator[bytes]):
+    def __init__(self, backend: TcpSyncBackend, exchange: _Exchange, gen: Iterator[bytes | _TcpBlock]):
         super().__init__(gen)
         self._release = finalize(self, backend._release, exchange)
 
@@ -167,6 +171,7 @@ class TcpSyncBackend:
         self._active: _Exchange | None = None
         self._connection: _Connection | None = None
         self._settings: dict[str, str] = {}
+        self._automatic_response_method = False
         self._builtin_settings: frozenset[str] = frozenset()
         self._session_database: _UseTarget | None = None
 
@@ -253,7 +258,7 @@ class TcpSyncBackend:
     def _recv_nowait(sock: socket.socket, timeout: float) -> bytes | None:
         sock.setblocking(False)
         try:
-            return sock.recv(_READ_SIZE)
+            return sock.recv(_PROBE_READ_SIZE)
         except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
             return None
         finally:
@@ -262,10 +267,11 @@ class TcpSyncBackend:
     def _read_packets(
         self, exchange: _Exchange, conn: _Connection, *, nonblocking: bool = False, once: bool = False
     ) -> Iterator[tuple[str, Any]]:
+        read_size = _READ_SIZE if conn.revision else _PROBE_READ_SIZE
         while True:
             try:
                 with conn.socket_io() as sock:
-                    data = self._recv_nowait(sock, self._io_timeout) if nonblocking else sock.recv(_READ_SIZE)
+                    data = self._recv_nowait(sock, self._io_timeout) if nonblocking else sock.recv(read_size)
             except TimeoutError as ex:
                 raise OperationalError(f"TCP read timed out: {ex}") from ex
             except ssl.SSLError as ex:
@@ -419,20 +425,38 @@ class TcpSyncBackend:
                 return
             exchange.completed = False
             settings, conn.pending_settings = conn.pending_settings, {}
+            automatic = settings.pop(_NETWORK_COMPRESSION_METHOD, None) if self._automatic_response_method else None
         try:
             if conn.default_database is None and conn.database is None:
                 self._learn_default_database(exchange, conn)
-            statement = client_set_statement(settings)
-            queue_query(conn.engine.query, statement)
-            exchange.completed = exchange.response_started = False
-            self._send(conn)
-            for _ in self._events(exchange, conn):
-                pass
+            if automatic is not None:
+                try:
+                    self._set_client_settings(exchange, conn, {_NETWORK_COMPRESSION_METHOD: automatic})
+                except DatabaseError as ex:
+                    if not is_compression_setting_rejection(ex):
+                        raise
+                    logger.debug("ClickHouse rejected the automatic network_compression_method setting (code %s).", ex.code)
+                    with self._state:
+                        self._check_active(exchange)
+                        if self._automatic_response_method:
+                            del self._settings[_NETWORK_COMPRESSION_METHOD]
+                            self._automatic_response_method = False
+                    if not exchange.completed:
+                        raise
+            if settings:
+                self._set_client_settings(exchange, conn, settings)
         except BaseException:
             exchange.completed = False
             raise
         if "session_timezone" in settings:
             conn.session_timezone = settings["session_timezone"]
+
+    def _set_client_settings(self, exchange: _Exchange, conn: _Connection, settings: dict[str, str]) -> None:
+        queue_query(conn.engine.query, client_set_statement(settings))
+        exchange.completed = exchange.response_started = False
+        self._send(conn)
+        for _ in self._events(exchange, conn):
+            pass
 
     def _select_database(self, exchange: _Exchange, conn: _Connection, database: str | None) -> None:
         with self._state:
@@ -469,7 +493,7 @@ class TcpSyncBackend:
         queue_query(conn.engine.query, "SELECT currentDatabase()")
         exchange.completed = exchange.response_started = False
         self._send(conn)
-        blocks = (block for block, _, _, row_count in self._events(exchange, conn) if row_count)
+        blocks = (bytes(block) for block, _, _, row_count in self._events(exchange, conn) if row_count)
         context = QueryContext(query_formats={"String": "native"})
         context.block_info = True
         context.protocol_revision = conn.revision
@@ -538,6 +562,7 @@ class TcpSyncBackend:
             conn, blocks, first = self._start_query(exchange, sql, runtime, database, query_id, settings, parameters, use_target)
             context.block_info = True
             context.protocol_revision = conn.revision
+            context._tcp_decode_blocks = False
             context.show_clickhouse_errors = self.show_clickhouse_errors
             timezone = response_timezone(conn, settings)
             columns: list[dict[str, Any]] | None = None
@@ -545,7 +570,7 @@ class TcpSyncBackend:
                 _, header, column_count, row_count = first
                 if row_count:
                     break
-                if column_count and columns is None:
+                if header is not None and columns is None:
                     columns = read_columns(header, column_count)
                 first = next(blocks, None)
             if first is None:
@@ -554,14 +579,15 @@ class TcpSyncBackend:
             streaming = context.streaming
             first_block = first[0]
 
-            def data_blocks() -> Iterator[bytes]:
+            def data_blocks() -> Iterator[bytes | _TcpBlock]:
                 try:
+                    decode_blocks = context._tcp_decode_blocks
                     self._check_active(exchange)
-                    yield first_block
+                    yield first_block if decode_blocks else bytes(first_block)
                     for block, _, _, row_count in blocks:
                         self._check_active(exchange)
                         if row_count:
-                            yield block
+                            yield block if decode_blocks else bytes(block)
                     self._check_active(exchange)
                 except _TransportError as ex:
                     self._release(exchange)
@@ -807,10 +833,12 @@ class TcpSyncBackend:
     ) -> io.IOBase:
         raise _unsupported("raw streams")
 
-    def set_client_setting(self, key: str, value: str) -> None:
+    def set_client_setting(self, key: str, value: str, *, automatic: bool = False) -> None:
         validate_client_setting(key, value)
         with self._state:
             self._settings[key] = value
+            if key == _NETWORK_COMPRESSION_METHOD:
+                self._automatic_response_method = automatic
             if key == "quota_key":
                 self._hello["quota_key"] = value
             if self._connection is not None and key not in _CLIENT_SET_EXCLUSIONS:

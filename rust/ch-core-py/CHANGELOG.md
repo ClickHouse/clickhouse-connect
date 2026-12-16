@@ -9,6 +9,8 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Improvements
 
+- `TCP_BLOCK_API_VERSION = 1` adds `TcpConnection(owned_blocks=True)` and `TcpBlockDecoder`. With this option, Data, Totals, and Extremes carry `TcpBlock` objects with read-only buffers. The decoder reads each block in place and checks the schema across blocks.
+- IPv6 inserts of `IPv6Address` objects and strings are faster.
 - Added the optional `leaf_materializer` callback to `ColBatch.column_data`. It receives each flat typed leaf before containers and Variant or Dynamic rows are assembled. Temporal leaves retain raw ticks, and shared Dynamic and JSON values retain their encoded bytes. Non-nullable primitive leaves use copied native buffers except for Bool and BFloat16. This lets the driver apply NumPy and pandas value policies without losing type metadata or timestamp precision.
 - Added the `TcpConnection` binding for the native TCP protocol. It accepts `client_version_major`, `client_version_minor`, `os_user`, and `client_hostname` to identify the client. Supply a nonzero major or minor version for distributed queries. `TCP_API_VERSION = 1` identifies this capability in core 0.3.0.
 - `TcpConnection.query` and `TcpConnection.insert` accept `"important"`, `"optional"`, or `"custom"` as the third item in a setting tuple. Pairs use `"important"`.
