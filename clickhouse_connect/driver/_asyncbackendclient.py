@@ -1011,7 +1011,7 @@ class AsyncBackendClient(Client):
         loop = asyncio.get_running_loop()
         serializer_error: BaseException | None = None
 
-        active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop, maxsize=10)
+        active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop)
         if not native:
             active_source.start_producer()
 
@@ -1036,7 +1036,7 @@ class AsyncBackendClient(Client):
                 raise serializer_error
             context.current_row = 0
             context.current_block = 0
-            active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop, maxsize=10)
+            active_source = StreamingInsertSource(transform=self._transform, context=context, loop=loop)
             active_source.start_producer()
             return active_source.async_generator()
 

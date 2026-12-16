@@ -1,6 +1,6 @@
 import socket
 from collections.abc import MutableSequence, Sequence
-from ipaddress import IPv4Address, IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address, v6_int_to_packed
 from typing import Any
 
 from clickhouse_connect.datatypes.base import ClickHouseType
@@ -104,6 +104,10 @@ class IPv6(ClickHouseType):
         for value in column:
             if value is None:
                 dest += V6_NULL
+                continue
+
+            if type(value) is IPv6Address:
+                dest += v6_int_to_packed(value._ip)  # type: ignore[attr-defined]
                 continue
 
             # ip_address() re-parses address objects from their string form

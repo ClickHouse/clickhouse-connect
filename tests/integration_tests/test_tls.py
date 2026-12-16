@@ -162,16 +162,16 @@ def error_chain(ex: BaseException | None) -> list[str]:
 
 
 def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monkeypatch, record_property):
-    """The default TLS settings complete a TLS 1.3 handshake with Cloud, with X25519MLKEM768 or X25519.
+    """The default TLS settings complete a TLS 1.3 handshake with Cloud, with X25519MLKEM768.
 
-    Cloud is rolling out X25519MLKEM768 with X25519 as the fallback, so only CH_EXPECT_HYBRID_KEX=1
-    requires the hybrid key exchange. Set it only when the service is known to be hybrid.
+    OpenSSL older than 3.5 cannot offer X25519MLKEM768, so there the test only requires X25519 and
+    then skips. The Cloud job checks the OpenSSL version before the tests, so that this skip cannot
+    hide a classical handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
     if not test_config.cloud:
         pytest.skip("Requires ClickHouse Cloud")
-    strict = coerce_bool(os.environ.get("CH_EXPECT_HYBRID_KEX", "False"))
     handshakes = record_tls(monkeypatch, test_config.host)
     if client_mode == "sync":
         # A sync client uses the shared pool, which keeps the connections of the session client.
@@ -200,7 +200,7 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
         record_property(
             "pq_tls",
             f"PQ-TLS protocol=https tls={version} group={group} hybrid_support={hybrid_support} "
-            f"stack={stack} cloud={location} strict={int(strict)} client={client_mode}",
+            f"stack={stack} cloud={location} strict=1 client={client_mode}",
         )
     # Outside of the except block, so the failure does not keep the original exception
     if error:
@@ -209,7 +209,6 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
     assert {group for _, group in handshakes.values()} <= {HYBRID_GROUP, "X25519"}
-    if strict:
-        if hybrid_support != "yes":
-            pytest.skip(f"CH_EXPECT_HYBRID_KEX needs OpenSSL 3.5 or later, found {stack}")
-        assert {group for _, group in handshakes.values()} == {HYBRID_GROUP}
+    if hybrid_support != "yes":
+        pytest.skip(f"X25519MLKEM768 needs OpenSSL 3.5 or later, found {ssl.OPENSSL_VERSION}")
+    assert {group for _, group in handshakes.values()} == {HYBRID_GROUP}
