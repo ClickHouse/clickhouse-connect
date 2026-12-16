@@ -635,3 +635,18 @@ def test_remove_comments_separates_tokens(sql: str, expected: str):
 )
 def test_remove_comments_lexer_forms(sql: str, expected: str):
     assert remove_sql_comments(sql) == expected
+
+
+def test_json_shared_paths_round_trip():
+    name = "JSON(max_dynamic_paths=5, SHARED z UInt64, a String, shared\t  `b c` Array(String), SKIP d)"
+    ch_type = get_from_name(name)
+    assert ch_type.typed_paths == ["a", "b c", "z"]
+    assert [t.name for t in ch_type.typed_types] == ["String", "Array(String)", "UInt64"]
+    assert ch_type.name == "JSON(max_dynamic_paths = 5, `a` String, SHARED `b c` Array(String), SHARED `z` UInt64, SKIP `d`)"
+    assert get_from_name(ch_type.name).type_def == ch_type.type_def
+
+
+def test_json_shared_modifier_is_distinct_from_a_quoted_path():
+    assert get_from_name("JSON(`SHARED` UInt64)").name == "JSON(`SHARED` UInt64)"
+    assert get_from_name("Array(JSON(SHARED a UInt64))").name == "Array(JSON(SHARED `a` UInt64))"
+    assert get_from_name("JSON(SHARED a UInt64)").type_def != get_from_name("JSON(a UInt64)").type_def

@@ -207,6 +207,12 @@ def parse_columns(expr: str, preserve_names: bool = False):
         else:
             if level == 0:
                 if char.isspace() or char == "=":
+                    if preserve_names and not named and label.upper() == "SHARED" and char.isspace():
+                        # Keep the modifier with the path, before the type separator.
+                        label = "SHARED "
+                        while pos < len(expr) and expr[pos].isspace():
+                            pos += 1
+                        continue
                     if label and not named:
                         names.append(label if preserve_names else unescape_identifier(label))
                         label = ""

@@ -166,7 +166,9 @@ def _variant_member_name(ch_type: ClickHouseType, legacy: bool = False) -> str:
             if key in ("max_dynamic_types", "max_dynamic_paths")
         ]
         for path, path_type in zip(ch_type.typed_paths, ch_type.typed_types):
-            path_name = _format_identifier(path) if path.lower() == "skip" else _server_type_identifier(path, legacy)
+            path_name = _format_identifier(path) if path.lower() in ("skip", "shared") else _server_type_identifier(path, legacy)
+            if path in ch_type.shared_paths:
+                path_name = f"SHARED {path_name}"
             args.append(f"{path_name} {_variant_member_name(path_type, legacy)}")
         args.extend(f"SKIP {_server_type_identifier(path, legacy)}" for path in ch_type.skip_paths)
         args.extend(f"SKIP REGEXP '{escape_enum_key(regexp)}'" for regexp in ch_type.skip_regexps)
@@ -742,7 +744,7 @@ class SharedVariant(String):
 
 
 class JSON(ClickHouseType):
-    __slots__ = "typed_paths", "typed_types", "skips", "skip_paths", "skip_regexps"
+    __slots__ = "shared_paths", "typed_paths", "typed_types", "skips", "skip_paths", "skip_regexps"
     python_type = dict
     valid_formats = "string", "native"
     _data_size = json_sample_size
@@ -750,6 +752,7 @@ class JSON(ClickHouseType):
     shared_data_type: ClickHouseType
     max_dynamic_paths = 0
     max_dynamic_types = 0
+    shared_paths: set[str]
     typed_paths: list[str]
     typed_types: list[ClickHouseType]
     skips: list[str]
@@ -763,6 +766,7 @@ class JSON(ClickHouseType):
 
     def __init__(self, type_def: TypeDef):
         limits: dict[str, int] = {}
+        self.shared_paths = set()
         typed: list[tuple[str, ClickHouseType]] = []
         skip_paths: set[str] = set()
         skip_regexps: list[str] = []
@@ -788,6 +792,9 @@ class JSON(ClickHouseType):
                 else:
                     skip_paths.add(unescape_identifier(value))
             else:
+                if key.startswith("SHARED "):
+                    key = key.removeprefix("SHARED ")
+                    self.shared_paths.add(unescape_identifier(key))
                 typed.append((unescape_identifier(key), get_from_name(value)))
 
         typed.sort(key=lambda item: item[0])
@@ -813,6 +820,8 @@ class JSON(ClickHouseType):
                 parts.append(f"{key} = {limit_value}")
         for path, ch_type in typed:
             quoted_path = _format_identifier(path)
+            if path in self.shared_paths:
+                quoted_path = f"SHARED {quoted_path}"
             keys.append(quoted_path)
             values.append(ch_type.name)
             parts.append(f"{quoted_path} {ch_type.name}")
