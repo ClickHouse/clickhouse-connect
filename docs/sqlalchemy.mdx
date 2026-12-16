@@ -829,6 +829,7 @@ ClickHouse-specific `op.*` helpers cover:
 - Data skipping indexes, including add, materialize, and drop operations.
 - Projections, including add, materialize, and drop operations.
 - MergeTree table setting modification and reset.
+- Database creation, comment changes, and removal.
 - Ordinary view and SQL function creation, replacement, and removal.
 - Materialized view creation with target tables or inner engines, refresh schedules, query and refresh modification, and removal.
 - Column lists, definers, and SQL security on ordinary and materialized views, and SQL security and definer modification.
@@ -908,21 +909,46 @@ context.configure(connection=connection, target_metadata=metadata, clickhousedb_
 
 A view with `schema=None` belongs to the connection's default database. ClickHouse also resolves unqualified source names in the session database, even when the view belongs to a different database. Use qualified source names if migration connections use different default databases.
 
-Alembic places ordinary and materialized view drops first, then function creates and replacements, other table operations, view creates and edits, table drops, and function drops. If a new view reuses a table name, that table drops after the other view edits and before the new view and its declared dependents are created. Table and dictionary drops also follow the server's loading dependencies in `system.tables`, so a dictionary or a table that reads it with `dictGet` drops before its source. The downgrade reverses this order, restoring a dropped source table before reverting the view query. Declare `depends_on` to put dependencies first in the create groups and dependents first in the drop group. A refresh schedule's `depends_on` also orders registered materialized views. Alembic raises `EntityComparisonError` for a dependency cycle. With scratch comparison enabled, a changed declared dependency can trigger an edit in the same run, including through intermediate dependencies. Undeclared dependents are left alone.
+Alembic places database creates first. Then it orders database comment changes, ordinary and materialized view drops, function creates and replacements, other table operations, view creates and edits, table drops, and function drops. Database drops come last. If a new view reuses a table name, that table drops after the other view edits and before the new view and its declared dependents are created. Table and dictionary drops also follow the server's loading dependencies in `system.tables`, so a dictionary or a table that reads it with `dictGet` drops before its source. The downgrade reverses this order, restoring a dropped source table before reverting the view query. Declare `depends_on` to put dependencies first in the create groups and dependents first in the drop group. A refresh schedule's `depends_on` also orders registered materialized views. Alembic raises `EntityComparisonError` for a dependency cycle. With scratch comparison enabled, a changed declared dependency can trigger an edit in the same run, including through intermediate dependencies. Undeclared dependents are left alone.
 
 | `context.configure()` option | Default |
 | --- | --- |
 | `clickhousedb_compare_entities` | `True`. Pass `False` to disable entity comparison. |
 | `clickhousedb_drop_undeclared_views` | Unset. Drop undeclared views in compared schemas when at least one view is registered. |
 | `clickhousedb_drop_undeclared_materialized_views` | Unset. Drop undeclared materialized views in compared schemas when at least one materialized view is registered. |
+| `clickhousedb_drop_undeclared_databases` | Unset. Keep undeclared databases. |
 | `clickhousedb_drop_undeclared_functions` | Unset. Keep undeclared SQL functions. |
 | `clickhousedb_entity_scratch_views` | `False`. Comparison is read-only. |
 
-Set a drop option to `False` to keep all undeclared objects of that kind. Set it to `True` to drop undeclared objects of that kind, including after you remove the last declaration. Call `register_entities(metadata, [])` if you remove every entity. Use `include_name` and `include_object` to limit the comparison. Compared schemas include the default database, schemas selected through `include_schemas`, and each declared ordinary or materialized view's schema. Declaring a view in another database does not override a schema allowlist from `make_include_name` or `make_include_object`. Use `make_include_name` with `default_schema` to apply a nonempty allowlist to unqualified views. Global SQL functions are outside those allowlists. The system and information schema databases are excluded. The callbacks receive `type_="view"`, `type_="materialized_view"`, or `type_="function"`. The `include_object` callback receives an entity object, built from the catalog for reflected objects.
+Set a drop option to `False` to keep all undeclared objects of that kind. Set it to `True` to drop undeclared objects of that kind, including after you remove the last declaration. Call `register_entities(metadata, [])` if you remove every entity declaration. Use `include_name` and `include_object` to limit the comparison. Compared schemas include the default database, schemas selected through `include_schemas`, and each declared ordinary or materialized view's schema. Declaring a view in another database does not override a schema allowlist from `make_include_name` or `make_include_object`. Use `make_include_name` with `default_schema` to apply a nonempty allowlist to unqualified views. Global SQL functions are outside those allowlists. The system and information schema databases are excluded. The callbacks receive `type_="view"`, `type_="materialized_view"`, or `type_="function"`. The `include_object` callback receives an entity object, built from the catalog for reflected objects.
+
+#### Database autogenerate
+
+Declare each managed database with `ClickHouseDatabase(name, engine=None, comment=None)`. Use an existing database for the migration connection and Alembic version table. Alembic ignores database declarations for the current database, `system`, `information_schema`, and `INFORMATION_SCHEMA`. It never generates drops for those databases or for `default`. You can declare `default` and manage its comment when you connect to a different database.
+
+Use `schema` to place tables, dictionaries, and views in a managed database. Alembic can generate a database and its objects in one revision. Set `include_schemas=True` so Alembic also reflects tables and dictionaries in existing managed databases. Limit which databases Alembic reflects and manages with `make_include_name` and `make_include_object`. For database entities, `include_name` receives `type_="schema"` and `include_object` receives `type_="database"`. Both filters apply to declared and undeclared databases.
+
+Omit `engine` to use the server default and skip engine comparison. This works on ClickHouse Cloud. An explicit engine is the SQL expression after `ENGINE =`. A different declared engine raises `EntityComparisonError`. For engines with secret arguments, omit `engine` once the database exists because the catalog masks those arguments. Use `comment=None` or `comment=""` for an empty comment. A comment change generates `ALTER DATABASE ... MODIFY COMMENT`.
+
+Set `clickhousedb_drop_undeclared_databases=True` to remove undeclared databases. Use a schema allowlist with this option. Every unprotected, undeclared database that passes your filters is a drop candidate. During autogenerate, a kept or filtered object blocks the database drop. Each materialized view drop covers its owned inner table. For a database with views, set the relevant view drop options. Use a connection that can see all objects in each managed database. The generated drop also removes any objects added after autogenerate.
+
+On downgrade Alembic restores the database definition before its objects. For Atomic and Shared engines without arguments, the downgrade uses the server default. For other engines it uses the catalog definition. Autogenerate raises `EntityComparisonError` if it cannot recover the engine definition, including when the catalog masks secret arguments. The downgrade restores definitions. Dropped data is lost.
+
+Use these operations in explicit migrations as well:
+
+```python
+op.create_clickhouse_database("analytics", comment="Application events", if_not_exists=True)
+op.modify_clickhouse_database_comment("analytics", None)
+op.drop_clickhouse_database("analytics", if_exists=True)
+```
+
+The drop helper uses `DROP DATABASE ... SYNC` and removes the database and its contents. Use `if_not_exists` and `if_exists` to guard creation and removal.
+
+#### View and function comparison
 
 Ordinary view comparison checks the SELECT and any declared `sql_security`, `definer`, and `columns`. It checks column names and types only. When a replacement leaves security or the definer unspecified, it carries the stored value forward. An explicit definer alone selects `DEFINER` mode. An autogenerated replacement drops the view-level `COMMENT`. The downgrade also omits that comment. Downgrades use stored definitions, which can contain expanded function bodies. A stored reference to the generation database can be explicit or added by ClickHouse. Alembic preserves the reference and checks the database before any downgrade DDL. The check uses SQL tokens, so an alias or string value that looks like the database name can also trigger it. Write an explicit downgrade if it must run in other databases.
 
-Enable `clickhousedb_entity_scratch_views=True` on each autogenerate run for ordinary or materialized views that call SQL functions. ClickHouse stores their expanded bodies, so read-only comparison raises `EntityComparisonError` when the definitions differ. It also raises when it cannot compare a declaration with unbound parameters. The error exposes `kind`, `name`, `schema`, `declared`, `reflected`, and `reason`. The option lets Alembic create and drop a uniquely named ordinary view in the session database to check the server's stored text. The connection needs `CREATE VIEW` and `DROP VIEW` in that database, access to the source objects, and catalog read access. This costs about one second per scratch comparison on ClickHouse Cloud. If a table appears directly on the right of `IN`, qualify its name in the declaration or enable scratch comparison. Bare `INTERSECT` and `EXCEPT` can be stored as `INTERSECT ALL` and `EXCEPT ALL`, which produces repeated changes in read-only mode. Specify the intended mode explicitly.
+Enable `clickhousedb_entity_scratch_views=True` on each autogenerate run for ordinary or materialized views that call SQL functions. ClickHouse stores their expanded bodies, so read-only comparison raises `EntityComparisonError` when the definitions differ. It also raises when it cannot compare a declaration with unbound parameters. The error exposes `kind`, `name`, `schema`, `declared`, `reflected`, `reason`, and `advice`. The option lets Alembic create and drop a uniquely named ordinary view in the session database to check the server's stored text. The connection needs `CREATE VIEW` and `DROP VIEW` in that database, access to the source objects, and catalog read access. This costs about one second per scratch comparison on ClickHouse Cloud. If a table appears directly on the right of `IN`, qualify its name in the declaration or enable scratch comparison. Bare `INTERSECT` and `EXCEPT` can be stored as `INTERSECT ALL` and `EXCEPT ALL`, which produces repeated changes in read-only mode. Specify the intended mode explicitly.
 
 Declare a materialized view with `ClickHouseMaterializedView` from `clickhouse_connect.cc_sqlalchemy`. Supply either `to_table` or `engine`, and add `refresh=ClickHouseRefresh(...)` for a refreshable view. Unqualified targets and refresh dependencies use the session database. Alembic uses `MODIFY QUERY`, `MODIFY REFRESH`, or the SQL security operation for changes that ClickHouse can apply in place. For a materialized view outside the session database, qualify source names in its SELECT so in-place edits resolve them correctly. ClickHouse resolves unqualified source names in `MODIFY QUERY` against the view's database. For a refresh edit on a view declared with a schema, Alembic qualifies bare dependency names with the database used for autogenerate. For a view without a schema, Alembic qualifies them with the session database when the migration runs. Offline SQL keeps them bare, which leaves the view waiting for its dependencies on ClickHouse 26.3. Qualify them in offline migrations for that version. Declaring `sql_security` or `definer` for a live materialized view with no stored security clause raises `EntityComparisonError`, including when other changes require a drop and create.
 
@@ -936,11 +962,12 @@ See the complete [Alembic worked example](https://github.com/ClickHouse/clickhou
 
 ### Classify generated operations before rendering
 
-All 24 ClickHouse migration operation classes are public from
+All 27 ClickHouse migration operation classes are public from
 `clickhouse_connect.cc_sqlalchemy.alembic` and its `operations` module. Use
 `isinstance` to inspect them in `process_revision_directives` or register them
 with Alembic's `Rewriter.rewrites`. The old underscore names remain aliases of
-the same classes, so existing registrations and imports keep working.
+the same classes, so existing registrations and imports keep working. The three
+database operations have no underscore aliases.
 
 The public inspection fields match constructor arguments. Table operations expose
 `table_name`, `schema`, and `clickhouse_settings`. Single index operations expose
@@ -952,6 +979,11 @@ expose `if_exists` and, for single indexes or projections, `existing_index` or
 expose `if_exists` and `partition`. Grouped additions store `indexes` or
 `projections` as tuples of `ClickHouseIndex` or `ClickHouseProjection`. Grouped
 drops store `names` as a tuple. Inspect every member of a grouped operation.
+
+`CreateClickHouseDatabaseOp` exposes `name`, `engine`, `comment`, and
+`if_not_exists`. `DropClickHouseDatabaseOp` exposes `name`, `if_exists`,
+`existing_engine`, and `existing_comment`. `ModifyClickHouseDatabaseCommentOp`
+exposes `name`, `comment`, and `existing_comment`.
 
 `ModifyClickHouseTableSettingsOp` exposes `settings` and optional
 `existing_settings`. `ResetClickHouseTableSettingsOp` exposes a tuple of `names`.
