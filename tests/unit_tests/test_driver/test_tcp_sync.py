@@ -493,16 +493,15 @@ def test_per_call_setting_kinds(monkeypatch):
             return "26.8.1.2041", "UTC"
         assert isinstance(operation, QueryOp)
         assert operation.text == "SELECT name, value, readonly, type FROM system.settings LIMIT 10000"
-        return [
-            {"name": name, "value": "1", "readonly": 0, "type": kind}
-            for name, kind in (
-                ("max_insert_block_size", "NonZeroUInt64"),
-                ("max_insert_block_size_rows", "NonZeroUInt64"),
-                ("max_threads", "MaxThreads"),
-                ("readonly", "UInt64"),
-                ("SQL_profile_79", "Custom"),
-            )
-        ]
+        rows = (
+            ("max_insert_block_size", "1", 0, "NonZeroUInt64"),
+            ("max_insert_block_size_rows", "1", 0, "NonZeroUInt64"),
+            ("max_threads", "1", 0, "MaxThreads"),
+            ("readonly", "1", 0, "UInt64"),
+            ("SQL_profile_79", "1", 0, "Custom"),
+        )
+        columns = tuple(zip(*rows))
+        return QueryResult(block_gen=(block for block in (columns,)), column_names=("name", "value", "readonly", "type"))
 
     monkeypatch.setattr(_tcpclient.TcpClient, "_execute_operation", execute)
     client = _tcpclient.TcpClient("example.test", settings={"readonly": 2}, native_codec="python")
