@@ -1,4 +1,4 @@
-"""Autogenerate comparison of ClickHouse views, materialized views and SQL functions."""
+"""Autogenerate comparison of ClickHouse databases, views, materialized views and SQL functions."""
 
 from __future__ import annotations
 
@@ -24,12 +24,17 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.types import TypeEngine
 
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
+    CreateClickHouseDatabaseOp,
+    CreateClickHouseDictionaryOp,
     CreateClickHouseFunctionOp,
     CreateClickHouseMaterializedViewOp,
     CreateClickHouseViewOp,
+    DropClickHouseDatabaseOp,
+    DropClickHouseDictionaryOp,
     DropClickHouseFunctionOp,
     DropClickHouseMaterializedViewOp,
     DropClickHouseViewOp,
+    ModifyClickHouseDatabaseCommentOp,
     ModifyClickHouseMaterializedViewQueryOp,
     ModifyClickHouseMaterializedViewRefreshOp,
     ModifyClickHouseViewSQLSecurityOp,
@@ -41,6 +46,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.projections import _function_names
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import sqla_type_from_name
 from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
     _ENTITY_INFO_KEY,
+    ClickHouseDatabase,
     ClickHouseEntity,
     ClickHouseFunction,
     ClickHouseMaterializedView,
@@ -52,7 +58,13 @@ from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
 )
 from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import _parse_settings_clause
-from clickhouse_connect.cc_sqlalchemy.inspector import _CATALOG_LIMIT, _database_name, get_columns, with_internal_query_formats
+from clickhouse_connect.cc_sqlalchemy.inspector import (
+    _CATALOG_LIMIT,
+    VIEW_ENGINE_KINDS,
+    _database_name,
+    get_columns,
+    with_internal_query_formats,
+)
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import ClickHouseDDLHelper, column_specification
 from clickhouse_connect.cc_sqlalchemy.sql.preparer import literal_dialect
 from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import find_top_level_clause, split_top_level
@@ -75,8 +87,11 @@ logger: logging.Logger = logging.getLogger("alembic.autogenerate.compare.clickho
 COMPARE_ENTITIES_OPT = "clickhousedb_compare_entities"
 DROP_UNDECLARED_VIEWS_OPT = "clickhousedb_drop_undeclared_views"
 DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT = "clickhousedb_drop_undeclared_materialized_views"
+DROP_UNDECLARED_DATABASES_OPT = "clickhousedb_drop_undeclared_databases"
 DROP_UNDECLARED_FUNCTIONS_OPT = "clickhousedb_drop_undeclared_functions"
 ENTITY_SCRATCH_VIEWS_OPT = "clickhousedb_entity_scratch_views"
+
+_DATABASE_DROP_ADVICE = f"Limit database drops with schema filters or pass {DROP_UNDECLARED_DATABASES_OPT}=False to context.configure()."
 
 _SCRATCH_PREFIX = "_cc_scratch_"
 _SYSTEM_DATABASES = frozenset({"system", "information_schema", "INFORMATION_SCHEMA"})
@@ -100,9 +115,11 @@ class EntityComparisonError(CommandError):
         kind: str,
         name: str | None,
         schema: str | None,
-        declared: ClickHouseEntity | None,
-        reflected: ClickHouseEntity | None,
+        declared: ClickHouseEntity | ClickHouseDatabase | None,
+        reflected: ClickHouseEntity | ClickHouseDatabase | None,
         reason: str,
+        *,
+        advice: str | None = None,
     ) -> None:
         self.kind = kind
         self.name = name
@@ -111,10 +128,10 @@ class EntityComparisonError(CommandError):
         self.reflected = reflected
         self.reason = reason
         target = _view_identifier(name, schema) if name is not None else schema or "catalog"
-        super().__init__(
-            f"Cannot compare ClickHouse {kind} {target}: {reason}. "
-            f"Write an explicit migration or pass {COMPARE_ENTITIES_OPT}=False to context.configure()."
-        )
+        if advice is None:
+            advice = f"Write an explicit migration or pass {COMPARE_ENTITIES_OPT}=False to context.configure()."
+        self.advice = advice
+        super().__init__(f"Cannot compare ClickHouse {kind} {target}: {reason}. {self.advice}")
 
 
 class _ReplayDatabaseCheck(ops.OpContainer):
@@ -744,15 +761,166 @@ def _ordered(dependencies: dict[_EntityKey, set[_EntityKey]]) -> Iterator[_Entit
             heapq.heappush(ready, (_sort_key(next_key), next_key))
 
 
+def _check_database_drops(connection: Connection, operations: list[ops.MigrateOperation], drops: list[DropClickHouseDatabaseOp]) -> None:
+    names = {drop.name for drop in drops}
+    removed: set[tuple[str | None, str, str]] = set()
+    owned_views: set[tuple[str | None, str]] = set()
+    created: set[tuple[str, str]] = set()
+    for op in operations:
+        if isinstance(op, ops.DropTableOp):
+            kind = "dictionary" if op.table_kw.get("clickhousedb_table_type") == "dictionary" else "table"
+            removed.add((op.schema, op.table_name, kind))
+        elif isinstance(op, DropClickHouseMaterializedViewOp):
+            removed.add((op.schema, op.name, "materialized_view"))
+            if op.schema in names and op.existing_sql is not None and _view_head(op.existing_sql).engine is not None:
+                owned_views.add((op.schema, op.name))
+        elif isinstance(op, DropClickHouseViewOp):
+            removed.add((op.schema, op.name, "view"))
+        elif isinstance(op, DropClickHouseDictionaryOp):
+            removed.add((op.schema, op.name, "dictionary"))
+        elif isinstance(op, ops.CreateTableOp) and op.schema in names:
+            created.add((op.schema, op.table_name))
+        elif (
+            isinstance(op, (CreateClickHouseViewOp, CreateClickHouseMaterializedViewOp, CreateClickHouseDictionaryOp))
+            and op.schema in names
+        ):
+            created.add((op.schema, op.name))
+
+    statement = text(
+        "SELECT database, name, engine, toString(uuid) AS uuid FROM system.tables WHERE database IN :databases" + _CATALOG_LIMIT
+    ).bindparams(bindparam("databases", type_=String(), expanding=True))
+    try:
+        rows = list(connection.execute(with_internal_query_formats(statement), {"databases": sorted(names)}))
+    except SQLAlchemyError as ex:
+        raise EntityComparisonError("database", None, None, None, None, f"cannot read database contents: {ex}") from ex
+
+    # Dropping an inner-engine materialized view also drops its storage table.
+    removed.update(
+        (row.database, f".inner_id.{row.uuid}" if row.uuid != "00000000-0000-0000-0000-000000000000" else f".inner.{row.name}", "table")
+        for row in rows
+        if row.engine == "MaterializedView" and (row.database, row.name) in owned_views
+    )
+    leftovers = created | {
+        (row.database, row.name)
+        for row in rows
+        if (row.database, row.name, VIEW_ENGINE_KINDS.get(row.engine, "dictionary" if row.engine == "Dictionary" else "table"))
+        not in removed
+    }
+    if leftovers:
+        remaining = ", ".join(_view_identifier(name, schema) for schema, name in sorted(leftovers))
+        raise EntityComparisonError(
+            "database",
+            None,
+            None,
+            None,
+            None,
+            f"objects remain in this revision: {remaining}",
+            advice=_DATABASE_DROP_ADVICE,
+        )
+
+
+def _compare_databases(
+    context: AutogenContext,
+    connection: Connection,
+    database: str,
+    declarations: list[ClickHouseDatabase],
+    upgrade_ops: ops.UpgradeOps,
+    drop_undeclared: bool,
+) -> None:
+    excluded = _SYSTEM_DATABASES | {database}
+    declared: dict[str, ClickHouseDatabase] = {}
+    for entity in declarations:
+        if entity.name in excluded:
+            continue
+        previous = declared.setdefault(entity.name, entity)
+        if not _entities_match(previous, entity):
+            raise EntityComparisonError("database", entity.name, None, entity, None, "conflicting declarations for the same entity")
+
+    statement = text("SELECT name, engine, engine_full, comment FROM system.databases" + _CATALOG_LIMIT)
+    try:
+        catalog = {row.name: row for row in connection.execute(with_internal_query_formats(statement)) if row.name not in excluded}
+    except SQLAlchemyError as ex:
+        raise EntityComparisonError("database", None, None, None, None, f"cannot read database catalog: {ex}") from ex
+    creates: list[CreateClickHouseDatabaseOp] = []
+    changes: list[ModifyClickHouseDatabaseCommentOp] = []
+    drops: list[DropClickHouseDatabaseOp] = []
+    for name in sorted(declared.keys() | ((catalog.keys() - {"default"}) if drop_undeclared else set())):
+        if not context.run_name_filters(name, "schema", {}):
+            continue
+        new = declared.get(name)
+        row = catalog.get(name)
+        engine_full = row.engine_full if row is not None else ""
+        engine_hidden = "[HIDDEN]" in engine_full
+        old = ClickHouseDatabase(name, engine_full or row.engine, row.comment) if row is not None else None
+        filtered = new if new is not None else old
+        assert filtered is not None
+        if not context.run_object_filters(filtered, name, "database", new is None, old if new is not None else None):  # type: ignore[arg-type]
+            continue
+        if row is None:
+            assert new is not None
+            creates.append(CreateClickHouseDatabaseOp(name, engine=new.engine, comment=new.comment))
+        elif new is None:
+            if engine_hidden:
+                raise EntityComparisonError(
+                    "database", name, None, None, old, "the catalog masks engine secrets", advice=_DATABASE_DROP_ADVICE
+                )
+            if not engine_full and row.engine not in ("Atomic", "Shared", "Memory", "Ordinary"):
+                raise EntityComparisonError("database", name, None, None, old, "the catalog has no full engine definition for downgrade")
+            engine = engine_full or row.engine
+            if row.engine in ("Atomic", "Shared") and engine == row.engine:
+                engine = None
+            drops.append(DropClickHouseDatabaseOp(name, existing_engine=engine, existing_comment=row.comment))
+        else:
+            assert old is not None
+            if new.engine is not None:
+                try:
+                    declared_tokens = tuple(new.engine[start:end] for _, start, end in _tokens(new.engine))
+                    if declared_tokens[1:] == ("(", ")"):
+                        declared_tokens = declared_tokens[:1]
+                    if engine_hidden and len(declared_tokens) != 1:
+                        raise EntityComparisonError(
+                            "database",
+                            name,
+                            None,
+                            new,
+                            old,
+                            "the catalog hides engine arguments. Omit engine for the existing database",
+                            advice=_DATABASE_DROP_ADVICE,
+                        )
+                    stored_engine = row.engine if len(declared_tokens) == 1 else engine_full
+                    matches = bool(stored_engine) and declared_tokens == tuple(
+                        stored_engine[start:end] for _, start, end in _tokens(stored_engine)
+                    )
+                except ValueError as ex:
+                    raise EntityComparisonError("database", name, None, new, old, str(ex)) from ex
+                if not matches:
+                    engine_name = new.engine.strip()
+                    declared_engine = "declared engine"
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", engine_name):
+                        declared_engine += f" {engine_name!r}"
+                    raise EntityComparisonError(
+                        "database", name, None, new, old, f"{declared_engine} differs from stored engine {row.engine!r}"
+                    )
+            if (new.comment or "") != row.comment:
+                changes.append(ModifyClickHouseDatabaseCommentOp(name, new.comment, existing_comment=row.comment))
+    if drops:
+        _check_database_drops(connection, upgrade_ops.ops, drops)
+    upgrade_ops.ops[:0] = [*creates, *changes]
+    upgrade_ops.ops.extend(drops)
+
+
 @comparators.dispatch_for("schema", qualifier="clickhousedb", priority=DispatchPriority.LAST)
 def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.UpgradeOps, schemas: set[str | None]) -> None:
     if context.opts.get(COMPARE_ENTITIES_OPT) is False:
         return
-    registries: list[dict[_EntityKey, ClickHouseEntity]] = [
+    registries: list[dict[_EntityKey, ClickHouseEntity | ClickHouseDatabase]] = [
         metadata.info[_ENTITY_INFO_KEY] for metadata in util.to_list(context.metadata, []) if _ENTITY_INFO_KEY in metadata.info
     ]
     if not registries:
         return
+    database_drop = context.opts.get(DROP_UNDECLARED_DATABASES_OPT) is True
+    declared_databases = [entity for registry in registries for entity in registry.values() if isinstance(entity, ClickHouseDatabase)]
+    manage_databases = bool(declared_databases) or database_drop
     declared_views = [entity for registry in registries for entity in registry.values() if isinstance(entity, ClickHouseView)]
     declared_mvs = [entity for registry in registries for entity in registry.values() if isinstance(entity, ClickHouseMaterializedView)]
     declared_functions = [entity for registry in registries for entity in registry.values() if isinstance(entity, ClickHouseFunction)]
@@ -768,18 +936,18 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
     manage_views = bool(declared_views) or view_drop is True
     manage_mvs = bool(declared_mvs) or mv_drop is True
     manage_functions = bool(declared_functions) or function_drop is True
-    if not manage_views and not manage_mvs and not manage_functions:
+    if not (manage_views or manage_mvs or manage_functions or manage_databases):
         return
     connection = context.connection
     assert connection is not None
     state = _comparison_state(context)
     database = ""
-    if manage_views or manage_mvs:
+    if manage_views or manage_mvs or manage_databases:
         if state.database is None:
             try:
                 state.database = _database_name(connection, None)
             except SQLAlchemyError as ex:
-                kind = "view" if manage_views else "materialized_view"
+                kind = "view" if manage_views else "materialized_view" if manage_mvs else "database"
                 raise EntityComparisonError(kind, None, None, None, None, f"cannot read current database: {ex}") from ex
         assert state.database is not None
         database = state.database
@@ -1045,5 +1213,7 @@ def _compare_clickhouse_entities(context: AutogenContext, upgrade_ops: ops.Upgra
         *deferred_drops,
         *function_drops,
     ]
+    if manage_databases:
+        _compare_databases(context, connection, database, declared_databases, upgrade_ops, database_drop)
     if any(_catalog_replay_uses_database(op, database, context.dialect) for op in upgrade_ops.ops):
         upgrade_ops.ops.append(_ReplayDatabaseCheck(database))

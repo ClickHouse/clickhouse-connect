@@ -37,6 +37,10 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 - With `compress="lz4"`, server error messages were cut short on the sync and async clients, so the exception `name` could be `None` and the end of the message was lost. Async `raw_query` and `command` with `transport_settings={"Accept-Encoding": "lz4"}` also returned a truncated body with no error. Both now return the full body. Closes [#1251](https://github.com/ClickHouse/clickhouse-connect/issues/1251).
 - Client-side and server-side query parameters now bind `pathlib` paths as escaped strings. Previously, client-side binding inserted the path text directly into SQL. Server-side binding sent the path text unescaped, so the server read backslash sequences such as `\t` and `\a` as tab and bell characters. If a query uses `'%s'` for a path, remove the quotes and use `%s`. Closes [#1185](https://github.com/ClickHouse/clickhouse-connect/issues/1185).
 
+### New Features
+
+- Alembic now generates database creates and comment changes for `ClickHouseDatabase` declarations. Set `clickhousedb_drop_undeclared_databases=True` to drop undeclared databases when the same revision drops all their objects. Explicit migrations can use `op.create_clickhouse_database`, `op.modify_clickhouse_database_comment`, and `op.drop_clickhouse_database`.
+
 ### Improvements
 
 - Native TCP uses larger socket reads, and the Rust codec decodes each TCP block in place with fewer copies.
