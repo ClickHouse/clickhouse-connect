@@ -318,9 +318,18 @@ _LIMIT_CLAUSE_BOUNDARIES = frozenset(
         "WHEN",
         "THEN",
         "ELSE",
+        "CASE",
         "INTERVAL",
+        "TO",
+        "STEP",
+        "STALENESS",
+        "ZONE",
+        "OVER",
+        "WINDOW",
     }
 )
+_limit_by_re = re.compile(r"\bby\b", re.IGNORECASE)
+_QUERY_LIMIT_MARKERS = ("settings", "offset", "format", "into", "fetch", "top", "limit", ";")
 
 
 def _can_end_limit_clause(tokens: list[tuple[int, str]], index: int) -> bool:
@@ -328,20 +337,61 @@ def _can_end_limit_clause(tokens: list[tuple[int, str]], index: int) -> bool:
         return False
     previous = tokens[index - 1][1]
     if previous == "*":
-        return index >= 2 and tokens[index - 2][1] in {"SELECT", "DISTINCT", "ALL", ".", ","}
+        return index >= 2 and tokens[index - 2][1] in {"SELECT", "DISTINCT", "ALL", "BY", ".", ","}
+    if previous == "ALL":
+        return index >= 2 and tokens[index - 2][1] == "BY"
     return previous not in _LIMIT_CLAUSE_BOUNDARIES and (previous[0].isalnum() or previous[0] in "_'\"`$\u2018\u201c{)]")
+
+
+def _is_select_top(tokens: list[tuple[int, str]], index: int) -> bool:
+    """Match SELECT [DISTINCT [ON (...)] | ALL] TOP <n>."""
+    following = tokens[index + 1][1]
+    if not (
+        following[0].isdigit() or following == "(" or (following == "+" and index + 2 < len(tokens) and tokens[index + 2][1][0].isdigit())
+    ):
+        return False
+    if index >= 1 and tokens[index - 1][1] == "SELECT":
+        return True
+    if index >= 2 and tokens[index - 1][1] in ("DISTINCT", "ALL") and tokens[index - 2][1] == "SELECT":
+        return True
+    return (
+        index >= 5
+        and tokens[index - 1][1] == ")"
+        and tokens[index - 2][1] == "("
+        and tokens[index - 3][1] == "ON"
+        and tokens[index - 4][1] == "DISTINCT"
+        and tokens[index - 5][1] == "SELECT"
+    )
 
 
 def _is_sample_offset(tokens: list[tuple[int, str]], index: int) -> bool:
     """Match SAMPLE with a numeric size or fraction before OFFSET."""
     start = index
-    while start and (tokens[start - 1][1][0].isdigit() or tokens[start - 1][1] in (".", "/", "+", "-")):
-        start -= 1
+    while start:
+        tok = tokens[start - 1][1]
+        if tok[0].isdigit() or tok in (".", "/", "+", "-"):
+            start -= 1
+        elif (
+            start >= 2
+            and tokens[start - 2][1] == "."
+            and tok[0] == "E"
+            and (tok[1:].isdigit() if len(tok) > 1 else start < index and tokens[start][1] in ("+", "-"))
+        ):
+            start -= 1
+        else:
+            break
     return 0 < start < index and tokens[start - 1][1] == "SAMPLE" and (tokens[start][1][0].isdigit() or tokens[start][1] == ".")
 
 
 def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
     """Add a result limit to a SELECT that does not have one."""
+    lower = query.lower()
+    if contains_limit:
+        if "by" not in lower or _limit_by_re.search(query) is None:
+            return query
+    elif not any(marker in lower for marker in _QUERY_LIMIT_MARKERS):
+        return f"{query}\n LIMIT {limit}"
+
     heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query)} if "$" in query else {}
     tokens: list[tuple[int, str]] = []
     depth = 0
@@ -361,12 +411,17 @@ def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
 
     offset = None
     limit_argument = None
+    has_fetch = False
+    has_top = False
     has_limit = False
     has_limit_by = False
     output = len(tokens)
     for index, (_, word) in enumerate(tokens[:-1]):
         following = tokens[index + 1][1]
         after_next = tokens[index + 2][1] if index + 2 < len(tokens) else ""
+        if word == "TOP" and _is_select_top(tokens, index):
+            has_top = True
+            continue
         if index == limit_argument or not _can_end_limit_clause(tokens, index):
             continue
         if (
@@ -374,10 +429,12 @@ def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
             or (word == "INTO" and following == "OUTFILE" and after_next.startswith(("'", "$")))
             or (word == "FORMAT" and (not after_next or after_next == "SETTINGS"))
         ):
-            output = index
-            break
+            if output == len(tokens):
+                output = index
+            continue
         if word == "FETCH" and following in ("FIRST", "NEXT"):
-            return query
+            has_fetch = True
+            continue
         if word == "BY" and has_limit:
             has_limit_by = True
             has_limit = False
@@ -389,15 +446,22 @@ def _apply_query_limit(query: str, limit: int, *, contains_limit: bool) -> str:
                 offset = index
         elif word in ("UNION", "INTERSECT", "EXCEPT"):
             if word == "EXCEPT" and following not in ("SELECT", "WITH", "ALL", "DISTINCT"):
-                if tokens[index - 1][1] == "*" or (
-                    index >= 3 and tokens[index - 1][1] == ")" and tokens[index - 3][1] in ("COLUMNS", "APPLY", "REPLACE", "EXCEPT")
+                if (
+                    tokens[index - 1][1] == "*"
+                    or (index >= 3 and tokens[index - 1][1] == ")" and tokens[index - 3][1] in ("COLUMNS", "APPLY", "REPLACE", "EXCEPT"))
+                    or (index >= 2 and tokens[index - 2][1] in ("APPLY", "EXCEPT") and tokens[index - 1][1][0] not in ",;()[]")
                 ):
                     continue
             if contains_limit or has_limit:
                 return query
             offset = None
+            output = len(tokens)
+            has_fetch = False
+            has_top = False
+            has_limit = False
+            has_limit_by = False
 
-    if has_limit or (contains_limit and not has_limit_by):
+    if has_fetch or has_top or has_limit or (contains_limit and not has_limit_by):
         return query
 
     clause = f"\n LIMIT {limit}"

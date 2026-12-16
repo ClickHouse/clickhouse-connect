@@ -715,6 +715,8 @@ def test_query_limit_with_sample_offset(client_factory, call):
         call(client.command, f"INSERT INTO {table} SELECT number * 32 FROM numbers(8)")
         sql = f"SELECT v FROM {table} SAMPLE 1/2 OFFSET 1/2 WHERE v > 128 ORDER BY v"
         assert call(client.query, sql).result_rows == [(160,), (192,)]
+        exp_sql = f"SELECT v FROM {table} SAMPLE 5.e-1 OFFSET 1/2 ORDER BY v"
+        assert call(client.query, exp_sql).result_rows == [(128,), (160,)]
     finally:
         call(client.command, f"DROP TABLE IF EXISTS {table}")
 
@@ -727,11 +729,36 @@ def test_query_limit_with_sample_offset(client_factory, call):
             "SELECT * EXCEPT extra FROM (SELECT number, 1 AS extra FROM numbers(5)) ORDER BY number LIMIT 1 BY number",
             [0, 1],
         ),
+        ("SELECT number FROM numbers(6) ORDER BY number LIMIT 1 BY ALL LIMIT 3", [0, 1, 2]),
+        ("SELECT number FROM numbers(6) ORDER BY ALL OFFSET 1", [1, 2]),
+        ("SELECT TOP 3 number FROM numbers(6) ORDER BY number LIMIT 1 BY number", [0, 1, 2]),
+        (
+            "WITH number AS offset SELECT CASE offset WHEN 0 THEN 99 ELSE number END FROM numbers(5) ORDER BY number",
+            [99, 1],
+        ),
     ],
 )
 def test_query_limit_with_limit_by(client_factory, call, sql, expected):
     client = client_factory(query_limit=2)
     assert call(client.query, sql).result_rows == [(number,) for number in expected]
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        (
+            "SELECT number FROM numbers(5) ORDER BY number LIMIT 1 BY number SETTINGS max_threads=1 UNION ALL SELECT 9 LIMIT 1",
+            [0, 1, 2, 3, 4, 9],
+        ),
+        (
+            "SELECT number FROM numbers(5) ORDER BY number FETCH FIRST 1 ROW ONLY UNION ALL SELECT number + 10 FROM numbers(5) ORDER BY number",
+            [0, 10, 11],
+        ),
+    ],
+)
+def test_query_limit_with_union_branches(client_factory, call, sql, expected):
+    client = client_factory(query_limit=2)
+    assert sorted(call(client.query, sql).result_rows) == [(number,) for number in expected]
 
 
 @pytest.mark.parametrize(

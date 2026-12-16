@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pytest
 
+from clickhouse_connect.driver import binding, tzutil
 from clickhouse_connect.driver import query as query_module
-from clickhouse_connect.driver import tzutil
 from clickhouse_connect.driver._backend.httpcommon import is_columns_only_query
 from clickhouse_connect.driver.client import Client, _strip_utc_timezone_from_arrow
 from clickhouse_connect.driver.exceptions import ProgrammingError
@@ -539,9 +539,20 @@ def test_prep_query_does_not_classify_without_query_limit():
     "sql",
     [
         "SELECT number FROM numbers(5) LIMIT 1 BY intDiv(number, 2) UNION ALL SELECT number FROM numbers(5)",
+        "SELECT number FROM numbers(5) ORDER BY number LIMIT 1 BY number SETTINGS max_threads=1 UNION ALL SELECT 9 LIMIT 1",
         "SELECT number FROM numbers(9) ORDER BY replace(toString(number), 'x', 'y') EXCEPT SELECT number FROM numbers(5) LIMIT 1 BY number",
         "WITH 3 AS offset SELECT number FROM numbers(5) LIMIT 1 BY offset LIMIT 3",
         "WITH 3 AS offset SELECT number FROM numbers(5) ORDER BY number LIMIT 1 BY intDiv(number, 2) LIMIT offset",
+        "SELECT number FROM numbers(6) ORDER BY number LIMIT 1 BY ALL LIMIT 3",
+        "SELECT number FROM numbers(6) ORDER BY number LIMIT 1 BY * LIMIT 3",
+        "SELECT TOP 3 number FROM numbers(6) ORDER BY number LIMIT 1 BY number",
+        "SELECT TOP +3 number FROM numbers(6) ORDER BY number LIMIT 1 BY number",
+        "SELECT DISTINCT TOP 3 number FROM numbers(6) ORDER BY number LIMIT 1 BY number",
+        "SELECT ALL TOP 3 number FROM numbers(6) ORDER BY number LIMIT 1 BY number",
+        "SELECT DISTINCT ON (number) TOP 3 number FROM numbers(6) ORDER BY number LIMIT 1 BY number",
+        "SELECT TOP (3) number FROM numbers(6)",
+        "SELECT TOP 3 WITH TIES number FROM numbers(6) ORDER BY number",
+        "SELECT number FROM numbers(5) OFFSET 1 ROWS FETCH FIRST 3 ROWS ONLY",
     ],
 )
 def test_prep_query_preserves_existing_limit(sql):
@@ -552,17 +563,55 @@ def test_prep_query_preserves_existing_limit(sql):
     "prefix, suffix",
     [
         ("SELECT v FROM t SAMPLE 5e-1 OFFSET 1/2", ""),
+        ("SELECT v FROM t SAMPLE 5.e-1 OFFSET 1/2 ORDER BY v", ""),
+        ("SELECT v FROM t SAMPLE 5.e+1 OFFSET 1/2 ORDER BY v", ""),
+        ("SELECT v FROM t SAMPLE 5.e1 OFFSET 1/2 ORDER BY v", ""),
+        ("SELECT v FROM t SAMPLE 5.E-1 OFFSET 1/2 ORDER BY v", ""),
+        ("SELECT v FROM t SAMPLE .5e-1 OFFSET 1/2 ORDER BY v", ""),
         ("SELECT v FROM t SAMPLE 1/2 OFFSET 1/2 ORDER BY v", "OFFSET 2"),
         ("SELECT number AS sample FROM numbers(5) ORDER BY sample + 1", "OFFSET 1"),
+        ("SELECT number FROM numbers(6) ORDER BY ALL", "OFFSET 1"),
+        ("SELECT number FROM numbers(6) ORDER BY number LIMIT 1 BY ALL", ""),
         ("SELECT * REPLACE(v + 1 AS v) EXCEPT extra FROM t LIMIT 1 BY v", ""),
+        ("SELECT * APPLY toString EXCEPT extra FROM t LIMIT 1 BY number", ""),
+        ("SELECT * EXCEPT a EXCEPT b FROM t LIMIT 1 BY number", ""),
         ("WITH 3 AS offset SELECT offset", "SETTINGS max_threads = 1"),
         ("WITH 3 AS offset SELECT number FROM numbers(5)", "OFFSET offset SETTINGS max_threads = 1"),
+        ("SELECT number FROM numbers(5)", "FORMAT TabSeparated"),
+        ("SELECT number FROM numbers(5)", "FORMAT TabSeparated SETTINGS max_threads = 1"),
+        ("SELECT number FROM numbers(5)", "INTO OUTFILE 'out.csv' FORMAT CSV"),
+        ("WITH 5 AS offset SELECT number FROM numbers(3) ORDER BY number WITH FILL FROM 0 TO offset STEP 1", ""),
+        ("WITH 'UTC' AS offset SELECT toDateTime(0) AT TIME ZONE offset FROM numbers(5)", ""),
+        ("WITH number AS offset SELECT CASE offset WHEN 0 THEN 99 ELSE number END FROM numbers(5) ORDER BY number", ""),
+        (
+            "SELECT number FROM numbers(5) ORDER BY number FETCH FIRST 1 ROW ONLY UNION ALL SELECT number + 10 FROM numbers(5) ORDER BY number",
+            "",
+        ),
+        ("SELECT TOP 3 number FROM numbers(5) UNION ALL SELECT number + 10 FROM numbers(5) ORDER BY number", ""),
+        ("SELECT 1 SETTINGS max_threads = 1 UNION ALL SELECT number FROM numbers(5)", ""),
     ],
 )
 def test_prep_query_result_limit_position(prefix, suffix):
     sql = f"{prefix} {suffix}".rstrip()
     result = Client._prep_query(SimpleNamespace(query_limit=2), QueryContext(sql))
     assert result.split() == f"{prefix} LIMIT 2 {suffix}".split()
+
+
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        ("SELECT number FROM numbers(9) WHERE number > 1", "SELECT number FROM numbers(9) WHERE number > 1\n LIMIT 2"),
+        ("SELECT number FROM numbers(9) LIMIT 5", "SELECT number FROM numbers(9) LIMIT 5"),
+    ],
+)
+def test_prep_query_fast_path_skips_lexer(monkeypatch, sql, expected):
+    context = QueryContext(sql)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("SQL lexer should not run on fast path")
+
+    monkeypatch.setattr(binding, "_next_sql_token", fail)
+    assert Client._prep_query(SimpleNamespace(query_limit=2), context) == expected
 
 
 def test_active_tz_utc_defaults_to_naive():
