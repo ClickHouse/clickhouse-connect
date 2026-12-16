@@ -323,6 +323,31 @@ def test_dedicated_pool_reuses_owned_tls_path(pools, tls_options):
         client.close()
 
 
+@pytest.mark.parametrize(
+    "tls_options",
+    [
+        {"server_host_name": "localhost"},
+        {"ca_cert": "test-ca.pem"},
+        {"client_cert": "test-client.pem", "tls_mode": "proxy"},
+        {"verify": False},
+    ],
+)
+@pytest.mark.parametrize("env_https_proxy", [False, True])
+def test_https_tls_options_keep_http_proxy(pools, monkeypatch, tls_options, env_https_proxy):
+    monkeypatch.setattr(httpclient, "check_env_proxy", httputil.check_env_proxy)
+    for name in ("http_proxy", "https_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    if env_https_proxy:
+        monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.test:3128")
+    client = make_client(**{"server_host_name": None, "http_proxy": "proxy.test:8080", **tls_options})
+    try:
+        assert pools == [client.http]
+        assert client.http.proxy.url.rstrip("/") == "http://proxy.test:8080"
+    finally:
+        client.close()
+
+
 def test_dedicated_pool_conflicts_with_supplied_manager_before_allocation(pools, monkeypatch):
     manager = httputil.get_pool_manager()
     allocate = Mock(side_effect=AssertionError("must not allocate"))

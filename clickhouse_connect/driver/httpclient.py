@@ -133,7 +133,10 @@ class HttpClient(SyncBackendClient):
         try:
             if interface == "https":
                 verify, tls_mode = _normalize_tls_options(verify, tls_mode)
-                if not https_proxy:
+                if http_proxy:
+                    # The http_proxy option wins over https_proxy and HTTPS_PROXY, as in the async client
+                    https_proxy = None
+                elif not https_proxy:
                     https_proxy = check_env_proxy("https", host, port)
                 if client_cert and (tls_mode is None or tls_mode == "mutual"):
                     if not username:
@@ -150,7 +153,7 @@ class HttpClient(SyncBackendClient):
                         if options["verify"]:
                             options["assert_hostname"] = server_host_name
                         options["server_hostname"] = server_host_name
-                    pool = owned_pool = get_pool_manager(https_proxy=https_proxy, **options)
+                    pool = owned_pool = get_pool_manager(http_proxy=http_proxy, https_proxy=https_proxy, **options)
                     self._owns_pool_manager = True
             if not pool:
                 if not http_proxy:
