@@ -39,6 +39,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Improvements
 
+- Reduced peak memory when buffering encoded blocks for inserts.
 - Native TCP uses larger socket reads, and the Rust codec decodes each TCP block in place with fewer copies.
 - The Python codec inserts `IPv6Address` objects faster.
 - The generated HTTP User-Agent includes `protocol:http`.
