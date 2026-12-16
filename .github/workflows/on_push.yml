@@ -411,9 +411,10 @@ jobs:
     steps:
       - id: has_secrets
         env:
-          CLOUD_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST }}
-        if: "${{ env.CLOUD_HOST != '' }}"
-        run: echo "HAS_SECRETS=true" >> $GITHUB_OUTPUT
+          CLOUD_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT_PROD }}
+          CLOUD_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT_PROD }}
+        if: ${{ env.CLOUD_HOST != '' && env.CLOUD_PASSWORD != '' }}
+        run: echo "HAS_SECRETS=true" >> "$GITHUB_OUTPUT"
 
   cloud-tests:
     runs-on: ubuntu-26.04
