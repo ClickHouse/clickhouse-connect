@@ -164,8 +164,9 @@ def error_chain(ex: BaseException | None) -> list[str]:
 def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monkeypatch, record_property):
     """The default TLS settings complete a TLS 1.3 handshake with Cloud, with X25519MLKEM768.
 
-    OpenSSL older than 3.5 cannot offer X25519MLKEM768, so the test skips there. The Cloud job
-    checks the OpenSSL version before the tests, so that this skip cannot hide a classical handshake.
+    OpenSSL older than 3.5 cannot offer X25519MLKEM768, so there the test only requires X25519 and
+    then skips. The Cloud job checks the OpenSSL version before the tests, so that this skip cannot
+    hide a classical handshake.
     """
     # Not an argument of the test: pytest prints the arguments of a failed test, and they must not show the host.
     test_config = request.getfixturevalue("test_config")
@@ -207,6 +208,7 @@ def test_cloud_tls_key_exchange(request, client_mode, client_factory, call, monk
     assert result == 1
     assert handshakes, "No TLS handshake was recorded"
     assert {version for version, _ in handshakes.values()} == {"TLSv1.3"}
+    assert {group for _, group in handshakes.values()} <= {HYBRID_GROUP, "X25519"}
     if hybrid_support != "yes":
         pytest.skip(f"X25519MLKEM768 needs OpenSSL 3.5 or later, found {ssl.OPENSSL_VERSION}")
     assert {group for _, group in handshakes.values()} == {HYBRID_GROUP}
