@@ -52,7 +52,7 @@ cdef struct Scanner:
     PyObject* sql
     void* data
     int kind
-    Py_ssize_t size, index
+    Py_ssize_t size, index, last_placeholder_close
     HeredocEntry* heredocs
     Py_ssize_t capacity, used, seen, probes, probe_factor, probe_slack, searched
     int shift
@@ -66,6 +66,7 @@ cdef int scanner_init(Scanner* s, str sql, Py_ssize_t probe_factor, Py_ssize_t p
     s.kind = PyUnicode_KIND(sql)
     s.size = PyUnicode_GET_LENGTH(sql)
     s.index = 0
+    s.last_placeholder_close = s.size
     s.heredocs = NULL
     s.capacity = 0
     s.used = 0
@@ -287,10 +288,13 @@ cdef int next_region(Scanner* s, Py_ssize_t* start, Py_ssize_t* end) except -1:
             word_char(following) or following == 36 or
             (following > 127 and Py_UNICODE_ISALNUM(following))
         ):
-            match = external_bind_re.match(<object>s.sql, i)
-            if match is not None:
-                i = match.end()
-                continue
+            if s.last_placeholder_close == s.size:
+                s.last_placeholder_close = (<str>s.sql).rfind("}")
+            if i < s.last_placeholder_close:
+                match = external_bind_re.match(<object>s.sql, i)
+                if match is not None:
+                    i = match.end()
+                    continue
 
         if char == 36:
             close = tag_end(s, i, &hash)
