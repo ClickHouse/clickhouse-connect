@@ -48,6 +48,54 @@ It is the caller's responsibility to ensure that the `insert_block` is in the sp
 
 String and bytes payloads can be retried after a remote connection close. Generators and open files cannot be replayed. See [Insert retries and deduplication](/integrations/language-clients/python/advanced-inserting#insert-retries-and-deduplication).
 
+## Scanning SQL text {#scanning-sql-text}
+
+`clickhouse_connect.driver.sqltokens.scan_sql(sql: str) -> Iterator[SqlToken]` yields contiguous tokens in input order. Each `SqlToken` has a `kind` from `SqlTokenKind` and half-open `start` and `end` character offsets. Use `sql[token.start:token.end]` to get the original token text. Offsets work directly with Python string slices.
+
+| Kind | Text |
+|------|------|
+| `COMMENT` | Nested `/* ... */` comments and line comments beginning with `--`, `//`, `# `, or `#!`. Includes the terminating newline of a line comment when present. |
+| `WHITESPACE` | A run of ClickHouse whitespace characters. |
+| `STRING` | Single-quoted text, including curly single quotes. |
+| `QUOTED_IDENTIFIER` | Text in double quotes, backticks, or curly double quotes. |
+| `HEREDOC` | A dollar-delimited literal. An opening tag at a token boundary can contain ASCII letters, digits, and underscores, or be empty (`$$`). The first exact closing tag ends the literal. |
+| `WORD` | ASCII bare words and digit-led chunks. `$` can continue a bare word that starts with a letter, underscore, or dollar sign, but ends a digit-led chunk. An unmatched nonempty heredoc tag falls into this kind. |
+| `PLACEHOLDER` | Text matching the driver's `{name:Type}` parameter pattern. If the contents include a quote, a comment opener, a dollar sign, or another opening brace, the scanner treats the opening brace as punctuation and scans the contents as individual tokens. |
+| `PUNCTUATION` | Individual punctuation and other characters outside the previous kinds, including a standalone `$`. |
+| `INVALID` | An unterminated quoted token or block comment. This span extends to the end of the input. |
+
+The scanner uses ClickHouse's quote, comment, and heredoc rules in ordinary SQL text. It groups code into spans for text processing. It does not parse statements, check SQL validity, or provide a security boundary.
+
+This example masks literals, comments, and quoted identifiers. It preserves character offsets and line breaks. For a placeholder it masks only the parameter name, the text between `{` and the first `:`. The type text stays visible, because a placeholder with no quote, comment, `$`, or `{` inside is one `PLACEHOLDER` token even when its type text holds other SQL. The example keeps `INVALID` spans visible so incomplete SQL can be rejected.
+
+```python
+from clickhouse_connect.driver.sqltokens import SqlTokenKind, scan_sql
+
+sql = "SELECT 'sample' /* note */ AS label, {value:UInt32}"
+hidden = {
+    SqlTokenKind.COMMENT,
+    SqlTokenKind.STRING,
+    SqlTokenKind.QUOTED_IDENTIFIER,
+    SqlTokenKind.HEREDOC,
+}
+
+
+def blank(text):
+    return "".join(char if char in "\r\n" else " " for char in text)
+
+
+parts = []
+for token in scan_sql(sql):
+    text = sql[token.start:token.end]
+    if token.kind in hidden:
+        text = blank(text)
+    elif token.kind is SqlTokenKind.PLACEHOLDER:
+        name_end = text.index(":")
+        text = "{" + blank(text[1:name_end]) + text[name_end:]
+    parts.append(text)
+masked_sql = "".join(parts)
+```
+
 ## Saving query results as files {#saving-query-results-as-files}
 
 You can stream files directly from ClickHouse to the local file system using the `raw_stream` method. For example, if you'd like to save the results of a query to a CSV file, you could use the following code snippet:
