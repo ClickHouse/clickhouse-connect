@@ -436,6 +436,8 @@ jobs:
         run: python setup.py build_ext --inplace
       - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
         run: pip install -e . --no-deps
+      - name: Check OpenSSL version for X25519MLKEM768
+        run: python -c "import ssl; assert ssl.OPENSSL_VERSION_INFO >= (3, 5), ssl.OPENSSL_VERSION"
       - name: Run tests
         env:
           CLICKHOUSE_CONNECT_TEST_FUZZ: 10
