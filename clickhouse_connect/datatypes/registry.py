@@ -105,7 +105,7 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
         base = "Dynamic"
     elif base[:4].lower() == "json" and (len(base) == 4 or base[4] == "("):
         if len(base) > 4:
-            keys, values = parse_columns(base[4:], preserve_names=True)
+            keys, values = parse_columns(base[4:], preserve_names=True, json_args=True)
         base = "JSON"
     elif base == "GEOMETRY":
         base = "Geometry"

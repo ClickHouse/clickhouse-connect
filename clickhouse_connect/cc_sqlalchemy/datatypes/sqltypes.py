@@ -717,7 +717,7 @@ class JSON(ChSqlaType, UserDefinedType):  # type: ignore[misc]
             else:
                 values = [JSON._canonicalize_type_spelling(value) for value in raw_values]
         elif type_base == "json":
-            names, raw_values = parse_columns(type_name[opening:], preserve_names=True)
+            names, raw_values = parse_columns(type_name[opening:], preserve_names=True, json_args=True)
             if len(names) != len(raw_values):
                 return canonical_base + type_name[opening:]
             values = []
@@ -790,7 +790,7 @@ class JSON(ChSqlaType, UserDefinedType):  # type: ignore[misc]
             if opening == -1 or not args:
                 return
             assert type_args is not None
-            names, values = parse_columns(type_name[opening:], preserve_names=True)
+            names, values = parse_columns(type_name[opening:], preserve_names=True, json_args=True)
             if len(names) != len(values):
                 raise ArgumentError("JSON type arguments must be named")
             json_nested_types: list[str | int] = []

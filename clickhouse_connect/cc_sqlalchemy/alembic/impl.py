@@ -99,6 +99,8 @@ def _render_ch_type(type_obj):
         rendered = f"Tuple({elements})"
     elif isinstance(type_obj, ChSqlaJSON):
         ch_type = cast(ChJSON, type_obj.ch_type)
+        if ch_type.shared_paths:
+            return f"sqla_type_from_name({type_obj.name!r})"
         args = []
         typed_paths = ", ".join(f"{path!r}: {path_type.name!r}" for path, path_type in zip(ch_type.typed_paths, ch_type.typed_types))
         if typed_paths:

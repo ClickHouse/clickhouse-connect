@@ -534,6 +534,7 @@ def test_render_type_json_emits_valid_round_trip_python():
     context = MigrationContext.configure(dialect=ClickHouseDialect(), opts={"target_metadata": MetaData()})
     json_types = [
         types.JSON(),
+        sqla_type_from_name("JSON(SHARED a UInt64, b String)"),
         types.JSON(max_dynamic_paths=0, max_dynamic_types=254),
         types.JSON(
             typed_paths={
@@ -550,7 +551,7 @@ def test_render_type_json_emits_valid_round_trip_python():
             skip_regexps=["^private\\.", "quote'backslash\\", r"space value,\(test\)'\\end"],
         ),
     ]
-    namespace = {}
+    namespace = {"sqla_type_from_name": sqla_type_from_name}
     exec("from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import *", namespace)
 
     for json_type in json_types:
