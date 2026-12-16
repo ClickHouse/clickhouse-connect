@@ -14,6 +14,17 @@ _WRAPPER_TYPE_ARGS = {
     "LowCardinality": _TypeArgs(1, 1, nested=(0,)),
     "Nullable": _TypeArgs(1, 1, nested=(0,)),
 }
+_SQL_TYPE_ALIASES = {
+    "bigint": "Int64",
+    "bigint unsigned": "UInt64",
+    "binary large object": "String",
+    "bool": "Bool",
+    "boolean": "Bool",
+    "decimal": "Decimal",
+    "double precision": "Float64",
+    "text": "String",
+    "varchar": "String",
+}
 
 
 def _canonicalize_variant_name(type_name: str, ch_type: ClickHouseType) -> str:
@@ -113,7 +124,10 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
         values = ("Float64", "Float64")
     else:
         try:
-            base, values, _ = parse_callable(base)
+            base, values, remaining = parse_callable(base)
+            if base not in type_map:
+                alias_name = " ".join(f"{base} {remaining}".split()).casefold()
+                base = _SQL_TYPE_ALIASES.get(alias_name, base)
         except IndexError:
             raise InternalError(f"Can not parse ClickHouse data type: {name}") from None
     return base, name, TypeDef(tuple(wrappers), keys, values)
