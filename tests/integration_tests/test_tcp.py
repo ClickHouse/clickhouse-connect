@@ -196,9 +196,32 @@ def test_tcp_cloud_idle_connection(tcp_factory, test_config):
     assert tcp._backend._connection is connection
 
 
-def test_tcp_query_codecs(tcp, call, consume_stream):
+@pytest.mark.parametrize("native_codec", ["python", "rust"])
+def test_tcp_query_codecs(tcp_client_factory, call, consume_stream, monkeypatch, native_codec):
+    tcp = tcp_client_factory(native_codec=native_codec)
+    core = pytest.importorskip("_ch_core")
+    check_block_decoder = native_codec == "rust"
+    decoded_blocks = 0
+    if check_block_decoder:
+        original = core.TcpBlockDecoder
+
+        class ObservedDecoder:
+            def __init__(self, *args):
+                self.decoder = original(*args)
+
+            def decode(self, block):
+                nonlocal decoded_blocks
+                assert isinstance(block, core.TcpBlock)
+                decoded_blocks += 1
+                return self.decoder.decode(block)
+
+        monkeypatch.setattr(core, "TcpBlockDecoder", ObservedDecoder)
+
     sql = "SELECT toUInt32(number) AS n, toString(number) AS s FROM numbers(3)"
     assert call(tcp.query, sql).result_rows == [(0, "0"), (1, "1"), (2, "2")]
+    if check_block_decoder:
+        assert decoded_blocks > 0
+    assert call(tcp.query, sql, query_formats={"String": "bytes"}).result_rows == [(0, b"0"), (1, b"1"), (2, b"2")]
     assert call(tcp.query_np, "SELECT toUInt32(number) FROM numbers(3)").dtype.name == "uint32"
     assert call(tcp.query_df, sql).to_dict(orient="list") == {"n": [0, 1, 2], "s": ["0", "1", "2"]}
 
@@ -211,8 +234,11 @@ def test_tcp_query_codecs(tcp, call, consume_stream):
     consume_stream(call(tcp.query_row_block_stream, "SELECT toUInt32(number) AS n FROM numbers(0)"), blocks.append)
     assert blocks == []
     blocks = []
+    decoded_before_stream = decoded_blocks
     consume_stream(call(tcp.query_np_stream, "SELECT toUInt32(number) FROM numbers(3)"), blocks.append)
     assert_array_equal(blocks[0], [[0], [1], [2]])
+    if check_block_decoder:
+        assert decoded_blocks > decoded_before_stream
 
 
 @pytest.mark.parametrize("accessor", ["np_stream", "df_result", "pandas_context"])

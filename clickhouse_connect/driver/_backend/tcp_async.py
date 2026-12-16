@@ -26,6 +26,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     _Exchange,
     _output_clause,
     _sql_text,
+    _TcpBlock,
     _TransportError,
     _unsupported,
     _use_target,
@@ -73,7 +74,7 @@ if TYPE_CHECKING:
     from clickhouse_connect.driver.insert import InsertContext
 
 logger = logging.getLogger(__name__)
-_READ_SIZE = 64 * 1024
+_READ_SIZE = 256 * 1024
 _IDLE_PING_AFTER = 30
 _PING_TIMEOUT = 3.0
 _CLOSED = "The TCP connection was closed"
@@ -83,7 +84,7 @@ _LOOP_ERROR = (
 _STREAM_OPEN = "A TCP query result is still open. Consume or close it before starting another operation."
 _TERMINAL = frozenset({"EndOfStream", "Pong", "ServerHello"})
 
-_BlockQueue = AsyncSyncQueue[bytes]
+_BlockQueue = AsyncSyncQueue[bytes | _TcpBlock]
 _Event = tuple[str, Any]
 _T = TypeVar("_T")
 
@@ -162,15 +163,16 @@ class _Connection(ConnectionState):
 class TcpAsyncSource(Closable):
     """Feed native blocks to a decoder on a worker thread."""
 
-    def __init__(self, backend: TcpAsyncBackend, exchange: _AsyncExchange, blocks: _BlockQueue):
+    def __init__(self, backend: TcpAsyncBackend, exchange: _AsyncExchange, blocks: _BlockQueue, context: QueryContext):
         self._backend = backend
         self._exchange = exchange
         self._loop = asyncio.get_running_loop()
-        self.gen = self._blocks(blocks)
+        self.gen = self._blocks(blocks, context)
         self._finalizer: finalize | None = None
 
-    def _blocks(self, blocks: _BlockQueue) -> Iterator[bytes]:
+    def _blocks(self, blocks: _BlockQueue, context: QueryContext) -> Iterator[bytes | _TcpBlock]:
         exchange = self._exchange
+        decode_blocks = context._tcp_decode_blocks
         while True:
             block = blocks.sync_q.get()
             if exchange.closed:
@@ -185,7 +187,7 @@ class TcpAsyncSource(Closable):
                 if not exchange.ended:
                     raise OperationalError(_CLOSED)
                 return
-            yield block
+            yield block if decode_blocks else bytes(block)
 
     def _watch_owner(self, owner: object) -> None:
         self._finalizer = _watch_stream(owner, self)
@@ -459,7 +461,7 @@ class TcpAsyncBackend:
                         self._notify_waiters()
                     response.events.put_nowait(("Blocks", exchange.blocks))
                 await exchange.blocks.async_q.put(raw)
-            elif column_count and response.columns is None and exchange.blocks is None:
+            elif header is not None and response.columns is None and exchange.blocks is None:
                 response.columns = read_columns(header, column_count)
         else:
             if response.insert_data and kind == "InsertSchema":
@@ -658,7 +660,7 @@ class TcpAsyncBackend:
             if kind == "Data":
                 block = fold_event(kind, payload, exchange, insert_text=False)
                 if block is not None and block[3]:
-                    blocks.append(block[0])
+                    blocks.append(bytes(block[0]))
 
     async def _apply_client_settings(self, exchange: _AsyncExchange, conn: _Connection) -> None:
         if not conn.pending_settings:
@@ -772,11 +774,12 @@ class TcpAsyncBackend:
                 raise OperationalError(_CLOSED)  # noqa: TRY301
             context.block_info = True
             context.protocol_revision = conn.revision
+            context._tcp_decode_blocks = False
             context.show_clickhouse_errors = self.show_clickhouse_errors
             timezone = response_timezone(conn, settings)
             if kind != "Blocks":
                 return QueryExecution(columns=response.columns or [], summary=exchange.summary, response_tz_name=timezone)
-            source = TcpAsyncSource(self, exchange, payload)
+            source = TcpAsyncSource(self, exchange, payload, context)
             transferred = True
             return QueryExecution(source=source, summary=exchange.summary, response_tz_name=timezone)
         except (OperationalError, asyncio.CancelledError):

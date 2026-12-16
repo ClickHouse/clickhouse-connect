@@ -1078,7 +1078,7 @@ fn ipv4_value(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<u3
 
 fn ipv6_bytes(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<Vec<u8>> {
     if let Ok(s) = value.cast::<PyString>() {
-        return ip_string_to_ipv6(s.to_str()?, column, row);
+        return Ok(ip_string_to_ipv6(s.to_str()?, column, row)?.to_vec());
     }
     if let Ok(v) = value.extract::<u128>() {
         return Ok(v.to_be_bytes().to_vec());
@@ -1090,13 +1090,13 @@ fn ipv6_bytes(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<Ve
     packed_to_ipv6(bytes, false, column, row)
 }
 
-fn ip_string_to_ipv6(value: &str, column: &str, row: usize) -> PyResult<Vec<u8>> {
+pub(super) fn ip_string_to_ipv6(value: &str, column: &str, row: usize) -> PyResult<[u8; 16]> {
     match value.parse::<IpAddr>() {
-        Ok(IpAddr::V6(addr)) => Ok(addr.octets().to_vec()),
+        Ok(IpAddr::V6(addr)) => Ok(addr.octets()),
         Ok(IpAddr::V4(addr)) => {
-            let mut out = Vec::with_capacity(16);
-            out.extend_from_slice(&IPV4_V6_PREFIX);
-            out.extend_from_slice(&addr.octets());
+            let mut out = [0; 16];
+            out[..12].copy_from_slice(&IPV4_V6_PREFIX);
+            out[12..].copy_from_slice(&addr.octets());
             Ok(out)
         }
         Err(_) => Err(conversion_error(column, row, "IPv6")),
