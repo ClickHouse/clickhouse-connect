@@ -58,6 +58,21 @@ def _contains_variant_name(type_name: str) -> bool:
     return False
 
 
+def _parse_error(name: str) -> InternalError:
+    return InternalError(f"Can not parse ClickHouse data type: {name}")
+
+
+def _unwrap_wrapper(base: str, wrapper: str, name: str) -> str | None:
+    if base != wrapper and not base.startswith(f"{wrapper}("):
+        return None
+    parsed, args, rest = parse_callable(base)
+    if parsed != wrapper:
+        return None
+    if rest or len(args) != 1 or not isinstance(args[0], str) or not args[0]:
+        raise _parse_error(name)
+    return args[0]
+
+
 def parse_name(name: str) -> tuple[str, str, TypeDef]:
     """
     Converts a ClickHouse type name into the base class and the definition (TypeDef) needed for any
@@ -66,16 +81,29 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
     :return: The original base name (before arguments), the full name as passed in and the TypeDef object that
      captures any additional arguments
     """
+    if not isinstance(name, str):
+        raise _parse_error(name)
+    try:
+        return _parse_name(name)
+    except InternalError:
+        raise
+    except (IndexError, ValueError, TypeError):
+        raise _parse_error(name) from None
+
+
+def _parse_name(name: str) -> tuple[str, str, TypeDef]:
     base = name
     wrappers = []
     keys: tuple[Any, ...] = ()
     values: tuple[Any, ...] = ()
-    if base.startswith("LowCardinality"):
+    inner = _unwrap_wrapper(base, "LowCardinality", name)
+    if inner is not None:
         wrappers.append("LowCardinality")
-        base = base[15:-1]
-    if base.startswith("Nullable"):
+        base = inner
+    inner = _unwrap_wrapper(base, "Nullable", name)
+    if inner is not None:
         wrappers.append("Nullable")
-        base = base[9:-1]
+        base = inner
     if base.startswith("Enum"):
         keys, values = parse_enum(base)
         base = base[: base.find("(")]
@@ -87,18 +115,24 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
             else:
                 raise InternalError("Generic Enum values must fit in Enum16")
     elif base.startswith("Nested"):
-        keys, values = parse_columns(base[6:])
+        keys, values = parse_columns(base[6:], allow_equals=False)
         if not values:
             raise InternalError("Nested must contain at least one type")
+        if len(keys) != len(values):
+            raise _parse_error(name)
         base = "Nested"
     elif base.startswith("Tuple"):
         if base != "Tuple":
-            keys, values = parse_columns(base[5:])
+            keys, values = parse_columns(base[5:], allow_equals=False)
+            if keys and len(keys) != len(values):
+                raise _parse_error(name)
         base = "Tuple"
     elif base.startswith("Variant"):
-        keys, values = parse_columns(base[7:])
+        keys, values = parse_columns(base[7:], allow_equals=False)
         if not values:
             raise InternalError("Variant must contain at least one type")
+        if keys:
+            raise _parse_error(name)
         base = "Variant"
     elif base.startswith("Dynamic") and len(base) > 7 and base[7] == "(":
         keys, values = parse_columns(base[7:])
@@ -109,13 +143,10 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
         base = "JSON"
     elif base == "GEOMETRY":
         base = "Geometry"
-    elif base == "Point":
-        values = ("Float64", "Float64")
     else:
-        try:
-            base, values, _ = parse_callable(base)
-        except IndexError:
-            raise InternalError(f"Can not parse ClickHouse data type: {name}") from None
+        base, values, rest = parse_callable(base)
+        if rest:
+            raise _parse_error(name)
     return base, name, TypeDef(tuple(wrappers), keys, values)
 
 
@@ -147,11 +178,14 @@ def _get_client_type(name: str) -> ClickHouseType:
 def _build_type(name: str) -> ClickHouseType:
     base, name, type_def = parse_name(name)
     try:
-        return type_map[base].build(type_def)
+        type_cls = type_map[base]
     except KeyError:
         err_str = f"Unrecognized ClickHouse type base: {base} name: {name}"
         logger.error(err_str)
         raise InternalError(err_str) from None
+    if not type_cls._type_args.has_valid_arity(len(type_def.values)):
+        raise InternalError(f"Can not parse ClickHouse data type: {name}")
+    return type_cls.build(type_def)
 
 
 def _get_from_server_name(name: str) -> ClickHouseType:

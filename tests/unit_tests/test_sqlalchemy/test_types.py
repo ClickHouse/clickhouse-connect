@@ -110,6 +110,10 @@ def test_multi_point():
     assert sqla_type_from_name("MULTIPOINT").name == "MultiPoint"
 
 
+def test_fixed_string_default_constructor_does_not_raise():
+    FixedString()
+
+
 def test_nullable():
     nullable = Nullable(Int64)
     assert nullable.__class__ == Int64
