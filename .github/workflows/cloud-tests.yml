@@ -12,7 +12,8 @@ on:
       - 'examples/**'
       - '.github/workflows/publish.yml'
       - '.github/workflows/clickhouse_ci.yml'
-  # The ClickHouse Cloud instance is dedicated to clickhouse-connect.
+  # Repository-level secrets override the org defaults, pointing to a ClickHouse
+  # Cloud instance dedicated to clickhouse-connect.
   schedule:
     - cron: '0 8 * * *'
   workflow_dispatch:
@@ -31,10 +32,12 @@ concurrency:
     github.event.pull_request.head.repo.full_name == github.repository)) &&
     'cloud-tests' || format('cloud-tests-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   cloud-tests:
-    name: Cloud Tests Py=3.12
+    # Keep job names in sync with the notify-slack select filter below.
+    name: Cloud HTTP tests
     if: >-
       ${{ github.event_name == 'push' || github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
@@ -169,7 +172,7 @@ jobs:
 
           test_result() {
             gh api "$1?per_page=100" --jq '
-              [.jobs[] | select(.name == "Cloud Tests Py=3.12" or .name == "Cloud native TCP tests") | .conclusion]
+              [.jobs[] | select(.name == "Cloud HTTP tests" or .name == "Cloud native TCP tests") | .conclusion]
               | if length == 0 then "unknown"
                 elif any(. == "failure" or . == "timed_out") then "failure"
                 elif length == 2 and all(. == "success") then "success"
