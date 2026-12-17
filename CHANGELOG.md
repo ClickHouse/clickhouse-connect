@@ -39,6 +39,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Improvements
 
+- With `clickhouse-connect-core` 0.3.0 or later, the Rust codec reads JSON columns faster in `query` results and row and column streams when no value needs shared-data decoding in Python.
 - Added `clickhouse_connect.driver.sqltokens.scan_sql` to identify comments, literals, identifiers, and other lexical spans in SQL text.
 - Query preparation is no longer slow on SQL with many unclosed `{name:` placeholders.
 - Reduced peak memory when buffering encoded blocks for inserts.

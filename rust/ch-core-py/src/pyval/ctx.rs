@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use super::*;
@@ -77,6 +77,8 @@ thread_local! {
     /// SharedVariant children resolved deep inside a fill, sees it without
     /// threading it through each call.
     static DEFAULT_TIMEZONE: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    /// None disables tracking. Some(false) is unmarked and Some(true) is marked.
+    static JSON_SHARED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Installs a batch's default timezone for the current thread and restores the
@@ -105,6 +107,39 @@ pub(super) enum SharedJson {
     Column,
     Dynamic,
     Json,
+}
+
+/// Track columns that can contain bytes requiring the driver's JSON walk.
+/// Restore the outer state when Python reenters a materializer.
+#[must_use]
+pub(crate) struct JsonSharedScope {
+    previous: Option<bool>,
+    track: bool,
+}
+
+impl JsonSharedScope {
+    pub(crate) fn enter(track: bool) -> Self {
+        let previous = JSON_SHARED.with(|cell| cell.replace(track.then_some(false)));
+        Self { previous, track }
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.track && JSON_SHARED.with(|cell| cell.replace(Some(false)) == Some(true))
+    }
+
+    pub(super) fn mark() {
+        JSON_SHARED.with(|cell| {
+            if cell.get() == Some(false) {
+                cell.set(Some(true));
+            }
+        });
+    }
+}
+
+impl Drop for JsonSharedScope {
+    fn drop(&mut self) {
+        JSON_SHARED.with(|cell| cell.set(self.previous));
+    }
 }
 
 /// Per-column context for materializing a column's host values, resolved once
@@ -268,6 +303,13 @@ pub(super) fn prepare_column_ctx_with_policy<'py>(
         (SharedJson::Column, ChType::Json { .. }) => SharedJson::Json,
         _ => shared_json,
     };
+    // The driver's JSON walk can also interpret bytes from ordinary leaves.
+    if matches!(
+        resolved,
+        ChType::FixedString(_) | ChType::AggregateFunction { .. }
+    ) {
+        JsonSharedScope::mark();
+    }
     let prepare_child = |child: &ChType, raw_time_ticks| {
         prepare_column_ctx_with_policy(py, child, raw_time_ticks, materializer, shared_json)
     };
@@ -505,5 +547,22 @@ mod tests {
             );
         }
         assert_eq!(current_default_timezone(), None);
+    }
+
+    #[test]
+    fn json_shared_scope_restores_nested_and_outer_state() {
+        let outer = JsonSharedScope::enter(true);
+        JsonSharedScope::mark();
+        {
+            let inner = JsonSharedScope::enter(false);
+            JsonSharedScope::mark();
+            assert!(!inner.take());
+            JsonSharedScope::mark();
+            assert!(!inner.take());
+        }
+        assert!(outer.take());
+        assert!(!outer.take());
+        drop(outer);
+        assert_eq!(JSON_SHARED.with(Cell::get), None);
     }
 }
