@@ -9,6 +9,7 @@ on:
       - 'VERSION'
       - 'LICENSE'
       - '**.md'
+      - '**.mdx'
       - 'examples/**'
       - '.github/workflows/publish.yml'
       - '.github/workflows/clickhouse_ci.yml'
