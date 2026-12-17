@@ -371,24 +371,23 @@ class ChStatementCompiler(SQLCompiler):
         self._ch_active_limit_by = ch_limit_by
 
         try:
-            if ch_final or ch_sample:
-                mods = {}
-                for target in ch_final | set(ch_sample):
-                    parts = []
-                    if target in ch_final:
-                        parts.append("FINAL")
-                    if target in ch_sample:
-                        parts.append(f"SAMPLE {ch_sample[target]}")
-                    mods[target] = " ".join(parts)
+            # FINAL and SAMPLE belong to this select only: a nested select (subquery, CTE) that
+            # reads the same table must not inherit the modifiers of an enclosing select.
+            mods = {}
+            for target in ch_final | set(ch_sample):
+                parts = []
+                if target in ch_final:
+                    parts.append("FINAL")
+                if target in ch_sample:
+                    parts.append(f"SAMPLE {ch_sample[target]}")
+                mods[target] = " ".join(parts)
 
-                prev = getattr(self, "_ch_from_modifiers", None)
-                self._ch_from_modifiers = mods
-                try:
-                    result = super()._compose_select_body(text, select, compile_state, inner_columns, froms, byfrom, toplevel, kwargs)
-                finally:
-                    self._ch_from_modifiers = prev
-            else:
+            prev = getattr(self, "_ch_from_modifiers", None)
+            self._ch_from_modifiers = mods
+            try:
                 result = super()._compose_select_body(text, select, compile_state, inner_columns, froms, byfrom, toplevel, kwargs)
+            finally:
+                self._ch_from_modifiers = prev
         finally:
             self._ch_active_limit_by = prev_lb
 
