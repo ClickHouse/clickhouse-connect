@@ -7,6 +7,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- `get_from_name()` now raises `InternalError` for invalid ClickHouse type names that it previously parsed as a different type. Extra arguments, a second type name, trailing text after `)`, a malformed Enum member, and `Tuple(Int32 = String)` are rejected. An insert that passed such a name in `column_type_names` could store a converted value with no error, for example `Decimal(9, 2, 3)` storing 1.234 as 1.23. Closes [#1321](https://github.com/ClickHouse/clickhouse-connect/issues/1321).
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.
 - An `https://` DSN now selects HTTPS when no `interface` is set. Before, it used plain HTTP unless `secure` was enabled or the port was 443 or 8443. With no port specified, it now defaults to port 8443. If the server only serves plain HTTP, use an `http://` DSN or pass `interface="http"`.
 - HTTP clients now log a warning when TLS options are set on the `http` interface or when `interface="http"` is used with `secure=True` or an `https://` DSN. Boolean `verify` values and `server_host_name` do not trigger the TLS option warning.
