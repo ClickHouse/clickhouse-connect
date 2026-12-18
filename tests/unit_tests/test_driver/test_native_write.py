@@ -286,6 +286,19 @@ def test_fixed_string_rejects_unencodable_str(type_name, encoding, value):
         ch_type.write_column(["ok", value], bytearray(), ctx)
 
 
+@pytest.mark.parametrize("type_name", ["FixedString(2)", "Nullable(FixedString(2))"])
+@pytest.mark.parametrize("wrap", [lambda value: value, memoryview])
+def test_fixed_string_checks_buffer_byte_length(type_name, wrap):
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("table", ["value"], [ch_type])
+    with pytest.raises(DataError, match="does not match column size"):
+        ch_type.write_column([wrap(array.array("I", [65, 66]))], bytearray(), ctx)
+
+    dest = bytearray()
+    ch_type.write_column([wrap(array.array("B", [65, 66])), b"CD"], dest, ctx)
+    assert dest == (b"\0\0" if ch_type.nullable else b"") + b"ABCD"
+
+
 def test_low_card_map():
     data = [[{"key1": "1", "key2": "two"}], [{}]]
     names = ["MAP"]

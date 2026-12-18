@@ -125,19 +125,14 @@ class FixedString(ClickHouseType):
                         raise ctx.data_error(f"UTF-8 encoded FixedString value {b.hex(' ')} exceeds column size {sz}")
                     ext(b)
                     ext(empty[: sz - len(b)])
-        elif self.nullable:
-            for b in column:
-                if not b:
-                    ext(empty)
-                elif len(b) != sz:
-                    raise ctx.data_error(f"Fixed String binary value {b.hex(' ')} does not match column size {sz}")
-                else:
-                    ext(b)
         else:
             for b in column:
-                if len(b) == sz:
-                    ext(b)
-                elif not b:
+                if (self.nullable and b is None) or len(b) == 0:
                     ext(empty)
-                else:
+                    continue
+                # A typed buffer can have more bytes than elements.
+                if not isinstance(b, (bytes, bytearray)):
+                    b = bytes(b)
+                if len(b) != sz:
                     raise ctx.data_error(f"Fixed String binary value {b.hex(' ')} does not match column size {sz}")
+                ext(b)

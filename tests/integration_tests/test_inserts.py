@@ -597,6 +597,14 @@ def test_bad_strings(param_client: Client, call, table_context: Callable, test_c
         assert "match" in str(binary_error.value)
 
 
+def test_fixed_string_rejects_wide_buffers(param_client, call, table_context):
+    with table_context("test_fixed_string_wide", "v FixedString(2)"):
+        wide = memoryview(b"12345678").cast("I")
+        with pytest.raises(DataError):
+            call(param_client.insert, "test_fixed_string_wide", [[wide], [wide], [wide]])
+        assert call(param_client.command, "SELECT count() FROM test_fixed_string_wide") == 0
+
+
 def test_fixed_string_empty_bytes(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context(
         "test_fs_empty_bytes",
