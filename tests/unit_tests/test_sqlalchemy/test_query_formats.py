@@ -349,6 +349,7 @@ def test_get_columns_uses_internal_query_formats(mock_engine):
         if "system.tables" in op:
             return _NamedRowsResult([["MergeTree", "MergeTree ORDER BY k", ""]], ["engine", "engine_full", "comment"])
         if op.upper().startswith("DESCRIBE") or "DESCRIBE TABLE" in op.upper():
+            assert "SETTINGS" not in op.upper(), "ordinary metadata reads must work on readonly connections"
             return _NamedRowsResult(
                 [["k", "UInt32", "", "", "", "", ""], ["s", "String", "", "", "", "", ""]],
                 ["name", "type", "default_type", "default_expression", "comment", "codec_expression", "ttl_expression"],

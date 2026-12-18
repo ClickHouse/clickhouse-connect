@@ -285,7 +285,13 @@ def get_columns(connection, table_name: str, schema: str | None = None) -> list[
         return get_dictionary_columns(connection, table_name, schema)
     table_id = full_table(table_name, schema)
     try:
-        result_set = connection.execute(with_internal_query_formats(text(f"DESCRIBE TABLE {table_id}")))
+        describe = f"DESCRIBE TABLE {table_id}"
+        result_set = connection.execute(with_internal_query_formats(text(describe)))
+        if "default_type" not in result_set.keys():
+            # A compact result lacks the metadata for reflection. Leave ordinary reads alone for readonly profiles.
+            result_set.close()
+            statement = text(describe).execution_options(settings={"describe_compact_output": 0})
+            result_set = connection.execute(with_internal_query_formats(statement))
     except DBAPIError as ex:
         if (
             table_metadata.engine == "View"

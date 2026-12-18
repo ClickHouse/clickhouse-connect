@@ -341,7 +341,14 @@ def test_reflection_preserves_public_keys_and_copies_canonical_metadata(monkeypa
         )
         for name, clause, expression, _key in expressions
     ]
-    connection = SimpleNamespace(execute=lambda *_args, **_kwargs: rows)
+    class _Rows(list):
+        def keys(self):
+            return list(vars(self[0]))
+
+        def close(self):
+            pass
+
+    connection = SimpleNamespace(execute=lambda *_args, **_kwargs: _Rows(rows))
     table_metadata = SimpleNamespace(engine="Dictionary" if kind == "dictionary" else "Memory", engine_full="Memory", comment="")
     monkeypatch.setattr(inspector_module, "get_table_metadata", lambda *_args: table_metadata)
     monkeypatch.setattr(

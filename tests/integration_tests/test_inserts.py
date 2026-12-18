@@ -581,6 +581,15 @@ def test_bad_data_insert(param_client: Client, call, table_context: Callable, te
             call(param_client.insert, "test_bad_insert", data)
 
 
+def test_compact_describe_preserves_insert_columns(client_factory, call, table_context):
+    client = client_factory(settings={"describe_compact_output": 1})
+    table = "test_compact_insert_metadata"
+    with table_context(table, ["value UInt32", "computed UInt32 MATERIALIZED value + 1", "alias UInt32 ALIAS value + 2"]):
+        call(client.insert, table, [[7]])
+        assert call(client.query, f"SELECT value, computed, alias FROM {table}").result_rows == [(7, 8, 9)]
+        assert call(client.query, f"DESCRIBE TABLE {table}").column_names == ("name", "type")
+
+
 def test_bad_strings(param_client: Client, call, table_context: Callable, test_config: TestConfig, request):
     with table_context("test_bad_strings", "key Int32, fs FixedString(6), nsf Nullable(FixedString(4))"):
         with pytest.raises(DataError) as binary_error:
