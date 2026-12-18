@@ -3,6 +3,7 @@ from helpers import (
     _encode_plain_body,
     _encode_varint,
     _encode_varint_string,
+    array,
     build_native_block_from_bodies,
     decimal,
     dt,
@@ -43,7 +44,7 @@ def _json_v2_prefix():
 def _json_v2_rows(typed_vals, dyn_vals, shared_vals, typed_nullable=False):
     """JSON V2 row bodies matching _json_v2_prefix: the `a%2Eb` Int64 typed
     path, the nested.value String dynamic path (None = NULL), and a
-    shared%2Ekey.inner Int64 shared pair (None = no pair in that row)."""
+    shared%2Ekey.inner shared pair (None = no pair, bytes = encoded cell)."""
     rows = bytearray()
     if typed_nullable:
         rows.extend(bytes(1 if v is None else 0 for v in typed_vals))
@@ -64,7 +65,7 @@ def _json_v2_rows(typed_vals, dyn_vals, shared_vals, typed_nullable=False):
             rows.extend(_encode_varint_string("shared%2Ekey.inner"))
     for v in shared_vals:
         if v is not None:
-            cell = b"\x0a" + struct.pack("<q", v)
+            cell = v if isinstance(v, bytes) else b"\x0a" + struct.pack("<q", v)
             rows.extend(_encode_varint(len(cell)))
             rows.extend(cell)
     return bytes(rows)
@@ -82,8 +83,8 @@ def _structured_json_block(nullable=False):
     return build_native_block_from_bodies([("j", type_name, bytes(body))], 2)
 
 
-def _array_structured_json_block():
-    """Array(JSON) fixture: 2 rows over 3 structured elements with typed,
+def _array_structured_json_body(name="j", first_shared=5):
+    """Array(JSON) body: 2 rows over 3 structured elements with typed,
     dynamic, and shared paths. Element 1 has a NULL typed value."""
     type_name = "Array(JSON(`a%2Eb` Nullable(Int64)))"
     body = bytearray(_json_v2_prefix())
@@ -92,11 +93,15 @@ def _array_structured_json_block():
         _json_v2_rows(
             [13, None, 79],
             ["user_1", None, None],
-            [5, None, None],
+            [first_shared, None, None],
             typed_nullable=True,
         )
     )
-    return build_native_block_from_bodies([("j", type_name, bytes(body))], 2)
+    return name, type_name, bytes(body)
+
+
+def _array_structured_json_block():
+    return build_native_block_from_bodies([_array_structured_json_body()], 2)
 
 
 def _tuple_structured_json_block():
@@ -160,6 +165,66 @@ class TestJson:
         assert list(batch.column_data(0)) == expected
         assert [list(column) for column in batch.to_python_columns()] == [expected]
         assert list(batch.to_python_rows()) == [(expected[0],), (expected[1],)]
+
+    def test_columns_report_json_shared_fallback(self):
+        # Array(JSON) binary descriptor and a one-element array of empty objects.
+        raw = b"\x1e\x30\x00\x00\x00\x00\x00\x00\x01\x00"
+        fixed = b"\x1e\x01\x01\x0d"
+
+        def block(shared):
+            typed_fixed = struct.pack("<QB", 2, 0) + fixed * 2 + bytes(16)
+            return build_native_block_from_bodies(
+                [
+                    _array_structured_json_body(first_shared=shared),
+                    ("fixed", "FixedString(4)", fixed * 2),
+                    _array_structured_json_body(name="clean"),
+                    ("typed_fixed", "JSON(a FixedString(4))", typed_fixed),
+                    ("number", "UInt8", b"\x0d\x4f"),
+                ],
+                2,
+            )
+
+        batch = _ch_core.ColBatch.decode_native(block(5) + block(raw))
+        options = {"typed_numeric": True, "tuple_columns": [True, False, False, False, False]}
+        columns, flagged = batch.to_python_columns_with_json_shared(**options)
+        assert _ch_core.JSON_SHARED_COLUMNS_API_VERSION == 1
+        assert columns == batch.to_python_columns(**options)
+        assert isinstance(columns[0], tuple)
+        assert isinstance(columns[4], array.array)
+        assert columns[0][0][0]["shared.key"]["inner"] == 5
+        assert columns[0][2][0]["shared.key"]["inner"] == raw
+        assert columns[3][0]["a"] == fixed
+        assert flagged == [0, 3]
+        clean_batch = _ch_core.ColBatch.decode_native(block(5))
+        assert clean_batch.to_python_columns_with_json_shared()[1] == [3]
+
+    @pytest.mark.parametrize(
+        "cell",
+        [
+            pytest.param(
+                b"\x25\x00\x03sum\x00\x01\x04" + struct.pack("<Q", 79),
+                id="AggregateFunction",
+            ),
+            pytest.param(b"\x1e\x2a\x02\x15\x04\x01\x00\x01x", id="Array-Variant"),
+        ],
+    )
+    def test_columns_report_unsupported_json_shared_cell(self, cell):
+        native = build_native_block_from_bodies([_array_structured_json_body(first_shared=cell)], 2)
+        batch = _ch_core.ColBatch.decode_native(native)
+        columns, flagged = batch.to_python_columns_with_json_shared()
+        assert columns[0][0][0]["shared.key"]["inner"] == cell
+        assert flagged == [0]
+
+    def test_columns_report_variant_with_named_tuple_bytes(self):
+        from clickhouse_connect.datatypes.dynamic import typed_variant
+
+        alias = "SimpleAggregateFunction(any, Tuple(x FixedString(4)))"
+        raw = {"x": b"\x1e\x01\x01\x0d"}
+        value = typed_variant(raw, alias)
+        encoded = _ch_core.encode_native_block(["j"], [f"Variant(JSON, {alias})"], [[value]], 1)
+        batch = _ch_core.ColBatch.decode_native(encoded)
+        # The driver's Variant lookup can choose JSON for a named tuple dict.
+        assert batch.to_python_columns_with_json_shared() == ([[raw]], [0])
 
     def test_tuple_structured_json_all_object_exits(self):
         expected = [
