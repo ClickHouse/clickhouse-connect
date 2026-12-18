@@ -55,7 +55,7 @@ _INTERNAL_CODEC_TYPE_NAMES = frozenset({"shareddatastring", "sharedvariant"})
 
 
 def _has_valid_arity(type_args: _TypeArgs, arg_count: int) -> bool:
-    return arg_count >= type_args.min_args and (type_args.max_args is None or arg_count <= type_args.max_args)
+    return type_args.has_valid_arity(arg_count)
 
 
 def _integer_bounds(type_args: _TypeArgs, index: int | str) -> tuple[int | None, int | None]:
@@ -704,7 +704,7 @@ class JSON(ChSqlaType, UserDefinedType):  # type: ignore[misc]
         type_args = _TYPE_ARGS.get(type_base)
 
         if type_base in ("tuple", "nested"):
-            names, raw_values = parse_columns(type_name[opening:], preserve_names=True)
+            names, raw_values = parse_columns(type_name[opening:], preserve_names=True, allow_equals=False)
             if names and len(names) != len(raw_values):
                 if type_base == "nested":
                     raise ArgumentError("Nested requires named elements")
@@ -778,7 +778,7 @@ class JSON(ChSqlaType, UserDefinedType):  # type: ignore[misc]
             assert type_args is not None
             if opening == -1 or not _has_valid_arity(type_args, len(args)):
                 raise ArgumentError(f"{base} requires constructor arguments")
-            names, nested_types = parse_columns(type_name[opening:])
+            names, nested_types = parse_columns(type_name[opening:], allow_equals=False)
             if type_base == "tuple" and names and len(names) != len(nested_types):
                 raise ArgumentError("Tuple elements must be all named or all unnamed")
             if type_base == "nested" and len(names) != len(nested_types):

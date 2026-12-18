@@ -46,6 +46,9 @@ class _TypeArgs:
             return self.nested
         return self.nested + tuple(range(self.variadic_nested, arg_count))
 
+    def has_valid_arity(self, arg_count: int) -> bool:
+        return arg_count >= self.min_args and (self.max_args is None or arg_count <= self.max_args)
+
 
 class TypeDef(NamedTuple):
     """
