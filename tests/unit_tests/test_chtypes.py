@@ -68,7 +68,7 @@ def test_type_argument_metadata():
         ),
         "Map": _TypeArgs(2, 2, nested=(0, 1)),
         "Nested": _TypeArgs(1, None, variadic_nested=0),
-        "QBit": _TypeArgs(2, 2, nested=(0,), integer_bounds=((1, 1, None),)),
+        "QBit": _TypeArgs(2, 3, nested=(0,), integer_bounds=((1, 1, None),)),
         "SimpleAggregateFunction": _TypeArgs(2, 2, nested=(1,)),
         "Time64": _TypeArgs(1, 1, integer_bounds=((0, 0, 9),)),
         "Tuple": _TypeArgs(0, None, variadic_nested=0),
