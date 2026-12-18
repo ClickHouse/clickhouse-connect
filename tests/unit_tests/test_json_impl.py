@@ -74,3 +74,72 @@ def test_set_json_library(library):
         assert json_impl.any_to_json is json_impl._to_json[library]
     finally:
         json_impl.any_to_json = previous
+
+
+@pytest.mark.parametrize("library", ["python", "orjson", "ujson"])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (float("nan"), b"null"),
+        ({"x": float("nan")}, b'{"x":null}'),
+        ({"x": float("inf"), "y": float("-inf"), "z": 1.5}, b'{"x":null,"y":null,"z":1.5}'),
+        ([float("nan"), float("inf"), float("-inf"), 1.5], b"[null,null,null,1.5]"),
+        ((float("nan"), 1.5), b"[null,1.5]"),
+        ({"nested": [{"arr": (float("inf"), 1.5)}]}, b'{"nested":[{"arr":[null,1.5]}]}'),
+    ],
+)
+def test_json_non_finite_floats(library, value, expected):
+    if library != "python":
+        pytest.importorskip(library)
+    serialize = json_impl._to_json[library]
+    assert serialize(value) == expected
+
+
+@pytest.mark.parametrize("library", ["python", "orjson", "ujson"])
+def test_json_numpy_non_finite_floats(library):
+    np = pytest.importorskip("numpy")
+    if library != "python":
+        pytest.importorskip(library)
+    serialize = json_impl._to_json[library]
+    assert serialize({"x": np.float64("nan")}) == b'{"x":null}'
+    assert serialize({"x": np.float32("inf")}) == b'{"x":null}'
+    assert serialize({"x": np.longdouble("-inf")}) == b'{"x":null}'
+    assert serialize({"arr": np.array([1.5, np.nan, np.inf, -np.inf])}) == b'{"arr":[1.5,null,null,null]}'
+
+
+def test_stdlib_json_circular_reference():
+    circular = []
+    circular.append(circular)
+    with pytest.raises(ValueError, match="Circular reference"):
+        json_impl._pyjson_to_json(circular)
+
+
+def test_stdlib_json_circular_reference_with_non_finite():
+    circular_list = [float("nan")]
+    circular_list.append(circular_list)
+    with pytest.raises(ValueError, match="Circular reference"):
+        json_impl._pyjson_to_json(circular_list)
+
+    circular_dict = {"a": float("inf")}
+    circular_dict["self"] = circular_dict
+    with pytest.raises(ValueError, match="Circular reference"):
+        json_impl._pyjson_to_json(circular_dict)
+
+
+def test_stdlib_json_shared_reference_with_non_finite():
+    shared = [float("nan"), 1.5]
+    assert json_impl._pyjson_to_json([shared, shared]) == b"[[null,1.5],[null,1.5]]"
+
+
+def test_ujson_overflow_error_non_finite_and_int(monkeypatch):
+    if json_impl._ujson_to_json is None:
+        pytest.skip("ujson not installed")
+    assert json_impl._ujson_to_json({"a": float("nan"), "b": float("inf"), "c": float("-inf")}) == b'{"a":null,"b":null,"c":null}'
+
+    def raise_int_overflow(*args, **kwargs):
+        raise OverflowError("int too big to convert")
+
+    monkeypatch.setattr(json_impl, "_ujson_has_allow_nan", True)
+    monkeypatch.setattr(json_impl.ujson, "dumps", raise_int_overflow)
+    with pytest.raises(OverflowError, match="int too big to convert"):
+        json_impl._ujson_to_json(10**30)
