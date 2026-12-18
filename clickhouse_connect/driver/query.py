@@ -357,6 +357,7 @@ class QueryResult(Closable):
     ):
         self._result_rows: Matrix | None = result_set
         self._result_columns: Matrix | None = None
+        self._has_block_gen = block_gen is not None
         self._block_gen: Generator[Matrix, None, None] | None = block_gen or empty_gen()
         self._in_context = False
         self._query_id = query_id
@@ -375,9 +376,11 @@ class QueryResult(Closable):
     @property
     def result_columns(self) -> Matrix:
         if self._result_columns is None:
-            # If rows are already materialized and stream is closed, transpose from rows
-            # This happens when async client eagerly materializes result_rows
-            if self._result_rows is not None and self._block_gen is None:
+            # If rows are already materialized and no block stream is pending, transpose from rows.
+            # This happens when the caller supplies the rows, or when the async client eagerly
+            # materializes result_rows. A supplied block generator takes precedence until it is
+            # consumed and closed.
+            if self._result_rows is not None and (not self._has_block_gen or self._block_gen is None):
                 if self._result_rows:
                     self._result_columns = list(map(list, zip(*self._result_rows)))
                 else:
