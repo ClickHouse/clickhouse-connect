@@ -174,13 +174,14 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     return tuple(sorted_keys), tuple(sorted_values)
 
 
-def parse_columns(expr: str, preserve_names: bool = False):
+def parse_columns(expr: str, preserve_names: bool = False, *, json_args: bool = False):
     """
     Parse a ClickHouse column list of the form (col1 String, col2 Array(Tuple(String, Int32))).  This also handles
     unnamed columns (such as Tuple definitions).  Mixed named and unnamed columns are not currently supported.
     :param expr: ClickHouse enum expression/arguments
     :param preserve_names: Keep identifier quoting in returned names. JSON parsing
         uses this to distinguish quoted typed paths from unquoted directives.
+    :param json_args: Recognize SHARED modifiers on JSON typed paths.
     :return: Parallel tuples of column names and column types (strings)
     """
     names = []
@@ -207,6 +208,12 @@ def parse_columns(expr: str, preserve_names: bool = False):
         else:
             if level == 0:
                 if char.isspace() or char == "=":
+                    if json_args and not named and label.upper() == "SHARED" and char.isspace():
+                        # Keep the modifier with the path, before the type separator.
+                        label = "SHARED "
+                        while pos < len(expr) and expr[pos].isspace():
+                            pos += 1
+                        continue
                     if label and not named:
                         names.append(label if preserve_names else unescape_identifier(label))
                         label = ""
