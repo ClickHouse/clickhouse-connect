@@ -205,10 +205,8 @@ jobs:
           else
             pip install -r tests/test_requirements.txt
           fi
-      - name: Build cython extensions
-        run: python setup.py build_ext --inplace
-      - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
-        run: pip install -e . --no-deps
+      - name: Install clickhouse-connect and build the Cython extensions
+        run: pip install --no-build-isolation --no-deps -e .
       - name: Add ClickHouse TLS instance to /etc/hosts
         run: |
           sudo echo "127.0.0.1 server1.clickhouse.test" | sudo tee -a /etc/hosts
@@ -257,9 +255,8 @@ jobs:
       - name: Install test dependencies
         run: |
           pip install -r tests/test_requirements.txt maturin
-          pip install -e . --no-deps
-      - name: Build Cython extensions
-        run: python setup.py build_ext --inplace
+      - name: Install clickhouse-connect and build the Cython extensions
+        run: pip install --no-build-isolation --no-deps -e .
       - name: Build and install the clickhouse-connect-core wheel
         run: |
           maturin build --release --locked -m rust/ch-core-py/Cargo.toml -o core-wheelhouse
@@ -300,10 +297,8 @@ jobs:
         run: pip install -r tests/test_requirements.txt
       - name: Install pandas 3.x
         run: pip install "pandas>=3,<4" # Override pandas version
-      - name: Build cython extensions
-        run: python setup.py build_ext --inplace
-      - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
-        run: pip install -e . --no-deps
+      - name: Install clickhouse-connect and build the Cython extensions
+        run: pip install --no-build-isolation --no-deps -e .
       - name: Add ClickHouse TLS instance to /etc/hosts
         run: |
           sudo echo "127.0.0.1 server1.clickhouse.test" | sudo tee -a /etc/hosts
@@ -342,10 +337,8 @@ jobs:
           grep -v '^lz4' tests/test_requirements.txt > /tmp/test_requirements.txt
           pip install -r /tmp/test_requirements.txt
           python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('lz4') is not None)"
-      - name: Build cython extensions
-        run: python setup.py build_ext --inplace
-      - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
-        run: pip install -e . --no-deps
+      - name: Install clickhouse-connect and build the Cython extensions
+        run: pip install --no-build-isolation --no-deps -e .
       - name: Add ClickHouse TLS instance to /etc/hosts
         run: |
           sudo echo "127.0.0.1 server1.clickhouse.test" | sudo tee -a /etc/hosts
@@ -386,10 +379,8 @@ jobs:
           # Resolve both together because newer Alembic versions require SQLAlchemy 2.x.
           pip install "sqlalchemy>=1.4.40,<2.0" "alembic>=1.18"
           pip check
-      - name: Build cython extensions
-        run: python setup.py build_ext --inplace
-      - name: "Add distribution info"  #  This lets SQLAlchemy find entry points
-        run: pip install -e . --no-deps
+      - name: Install clickhouse-connect and build the Cython extensions
+        run: pip install --no-build-isolation --no-deps -e .
       - name: Add ClickHouse TLS instance to /etc/hosts
         run: |
           sudo echo "127.0.0.1 server1.clickhouse.test" | sudo tee -a /etc/hosts

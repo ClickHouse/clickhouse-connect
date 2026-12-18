@@ -66,7 +66,7 @@ jobs:
       # The program runs clickhouse-connect from this checkout, with the
       # Cython extensions that a normal install builds, built in place as in
       # on_push.yml. CLICKHOUSE_CONNECT_REQUIRE_C=1 makes a failed compile
-      # fail the step: without it, setup.py continues with pure Python. The
+      # fail the step: without it, the build continues with pure Python. The
       # program does not use pandas, numpy or Arrow, so it needs only the
       # dependencies of clickhouse-connect itself. jinja2 is a dependency of
       # tests/clickhouse-test. The `tzdata` extra gives Python zoneinfo all
@@ -76,8 +76,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install "cython==3.2.5" "setuptools>=77.0.3" jinja2 pytest pytest-xdist
-          CLICKHOUSE_CONNECT_SKIP_CYTHON=1 pip install -e ".[tzdata]"
-          CLICKHOUSE_CONNECT_REQUIRE_C=1 python setup.py build_ext --inplace
+          CLICKHOUSE_CONNECT_REQUIRE_C=1 pip install --no-build-isolation -e ".[tzdata]"
 
       # The server version and the upstream tests are pinned together in
       # tests/clickhouse-test-runner/clickhouse-version: the `.reference`
