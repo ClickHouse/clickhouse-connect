@@ -635,3 +635,24 @@ def test_remove_comments_separates_tokens(sql: str, expected: str):
 )
 def test_remove_comments_lexer_forms(sql: str, expected: str):
     assert remove_sql_comments(sql) == expected
+
+
+@pytest.mark.parametrize("ws", ["\t", "\n", "\r\n", "\f", "\v"])
+@pytest.mark.parametrize(
+    "type_name",
+    [
+        "Enum8({ws}'a' = 1,{ws}'b' = 2)",
+        "Array(Enum16({ws}'a' = 1))",
+        "DateTime({ws}'UTC'{ws})",
+        "DateTime64(3,{ws}'UTC'{ws})",
+        "Map(String,{ws}Nullable(UInt64))",
+        "Array({ws}LowCardinality(String))",
+    ],
+)
+def test_type_argument_whitespace(type_name, ws):
+    assert get_from_name(type_name.format(ws=ws)).name == get_from_name(type_name.format(ws=" ")).name
+
+
+def test_quoted_whitespace_is_data():
+    assert parse_callable("f(\t'a\tb\n'\r\n)") == ("f", ("'a\tb\n'",), "")
+    assert parse_enum("Enum8(\n'a\tb' = 1)") == (("a\tb",), (1,))

@@ -50,10 +50,10 @@ def parse_callable(expr) -> tuple[str, tuple[str | int, ...], str]:
                 quote = None
         else:
             if level == 0:
-                if char == " ":
+                if char.isspace():
                     space = pos
                     temp_char = expr[space]
-                    while temp_char == " ":
+                    while temp_char.isspace():
                         space += 1
                         temp_char = expr[space]
                     if not value or temp_char in "()',=><0":
@@ -151,7 +151,7 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
                 key.append(char)
         elif char == "=":
             assigned = True
-        elif char != " ":
+        elif not char.isspace():
             if char in (",", ")"):
                 values.append(int("".join(value)) if value or assigned else None)
                 value = []
