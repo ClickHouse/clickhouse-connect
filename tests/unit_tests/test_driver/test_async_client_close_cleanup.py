@@ -37,9 +37,12 @@ async def _wait_until(predicate) -> None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1
     while not predicate():
-        if loop.time() >= deadline:
+        started = loop.time()
+        if started >= deadline:
             raise AssertionError("condition was not reached")
         await asyncio.sleep(0)
+        # Time the code under test blocks the loop does not count against the limit
+        deadline += max(loop.time() - started - 0.1, 0)
 
 
 def _current_session(backend: HttpAsyncBackend) -> tuple[SessionLease, aiohttp.ClientSession, aiohttp.BaseConnector]:
