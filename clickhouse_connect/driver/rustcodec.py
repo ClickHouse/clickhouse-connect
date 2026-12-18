@@ -1,10 +1,11 @@
 import logging
+import re
 from collections.abc import Callable, Generator, Sequence
 from typing import Any, Literal
 
 from clickhouse_connect import common
 from clickhouse_connect.datatypes import registry
-from clickhouse_connect.datatypes.base import ClickHouseType, ch_read_formats, ch_write_formats
+from clickhouse_connect.datatypes.base import ClickHouseType, UnsupportedType, ch_read_formats, ch_write_formats
 from clickhouse_connect.datatypes.container import Tuple
 from clickhouse_connect.datatypes.network import IPv4
 from clickhouse_connect.datatypes.special import UUID, SimpleAggregateFunction
@@ -225,7 +226,41 @@ class _ExceptionTagScanner:
         return None
 
 
+_UNSUPPORTED_DECODE_TYPE = re.compile(r"Unsupported ClickHouse type '(.*)' for column '")
+_NO_CODEC_HINT = (
+    "The Python codec cannot read this type either. "
+    "For an AggregateFunction column, select finalizeAggregation(column) or the matching -Merge function instead"
+)
+
+
+def _contains_unsupported_type(ch_type: object) -> bool:
+    """Return whether a ClickHouse type contains a type that the Python codec cannot read or write."""
+    if not isinstance(ch_type, ClickHouseType):
+        return False
+    if isinstance(ch_type, UnsupportedType):
+        return True
+    for attr in ("element_type", "key_type", "value_type"):
+        child = getattr(ch_type, attr, None)
+        if child is not None and _contains_unsupported_type(child):
+            return True
+    return any(_contains_unsupported_type(child) for child in getattr(ch_type, "element_types", ()))
+
+
+def _decode_error_type_unsupported(ex: Exception) -> bool:
+    """Whether the type named in a rust decoder error is one the Python codec cannot read either."""
+    match = _UNSUPPORTED_DECODE_TYPE.search(str(ex))
+    if match is None:
+        return False
+    try:
+        ch_type = registry.get_from_name(match.group(1))
+    except Exception:  # pylint: disable=broad-exception-caught
+        return False
+    return _contains_unsupported_type(ch_type)
+
+
 def _unsupported_decode_error(ex: Exception) -> NotSupportedError:
+    if _decode_error_type_unsupported(ex):
+        return NotSupportedError(f"The rust native codec cannot decode this response: {ex}. {_NO_CODEC_HINT}")
     return NotSupportedError(
         f'The rust native codec cannot decode this response: {ex}. Use native_codec="python" to fall back to the Python codec'
     )
@@ -615,6 +650,11 @@ class _RustNativeTransform:
             core.encode_native_block(column_names, type_names, [[] for _ in column_names], 0, None, **type_options)
         except NotImplementedError as ex:
             if self.strict:
+                if any(_contains_unsupported_type(col_type) for col_type in context.column_types):
+                    raise NotSupportedError(
+                        f'native_codec="rust_strict" cannot insert unsupported column type: {ex}; '
+                        "no native codec can insert this column type"
+                    ) from ex
                 raise NotSupportedError(
                     f'native_codec="rust_strict" cannot insert unsupported column type: {ex}; use native_codec="python" or "rust"'
                 ) from ex

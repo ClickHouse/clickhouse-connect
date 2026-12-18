@@ -811,6 +811,45 @@ def test_decode_feed_error_disambiguation(monkeypatch, error, exception_tag, chu
 
 
 @pytest.mark.parametrize(
+    ("type_name", "python_reads"),
+    [
+        ("AggregateFunction(uniq, UInt64)", False),
+        ("Tuple(UInt8, AggregateFunction(uniq, UInt64))", False),
+        ("Array(AggregateFunction(uniq, UInt64))", False),
+        ("Map(String, AggregateFunction(uniq, UInt64))", False),
+        ("SimpleAggregateFunction(any, UInt64)", True),
+        ("NotAType(1)", True),
+    ],
+)
+def test_decode_unsupported_type_hint(monkeypatch, type_name, python_reads):
+    error = NotImplementedError(f"Unsupported ClickHouse type '{type_name}' for column 'u'")
+    monkeypatch.setitem(sys.modules, "_ch_core", _fake_decoder_core(feed_error=error))
+    with pytest.raises(NotSupportedError) as excinfo:
+        _RustNativeTransform(strict=True).parse_response(FakeSource([b"block"]), eligible_ctx())
+    message = str(excinfo.value)
+    assert type_name in message
+    assert ('native_codec="python"' in message) is python_reads
+    assert ("finalizeAggregation" in message) is not python_reads
+
+
+@pytest.mark.parametrize(
+    ("type_name", "python_writes"),
+    [("AggregateFunction(uniq, UInt64)", False), ("Array(AggregateFunction(uniq, UInt64))", False), ("UInt64", True)],
+)
+def test_build_insert_strict_unsupported_type_hint(monkeypatch, type_name, python_writes):
+    class FakeCore:
+        @staticmethod
+        def encode_native_block(*args):
+            raise NotImplementedError(f'unsupported ClickHouse type "{type_name}" for column "u"')
+
+    monkeypatch.setitem(sys.modules, "_ch_core", FakeCore)
+    context = InsertContext("t", ["u"], [get_from_name(type_name)], [(b"\x01",)])
+    with pytest.raises(NotSupportedError) as excinfo:
+        _RustNativeTransform(strict=True).build_insert(context)
+    assert ('use native_codec="python" or "rust"' in str(excinfo.value)) is python_writes
+
+
+@pytest.mark.parametrize(
     ("decoder_error", "mode"),
     [
         pytest.param(ValueError("Malformed payload"), False, id="decoder_value_error_false"),
