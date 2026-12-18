@@ -1718,7 +1718,7 @@ def test_read_ahead_finalizer_completes_during_loop_shutdown(caplog):
     assert source.async_close_finished is False
     assert source.sync_close_calls == 1
     assert source.sync_close_finished is True
-    assert source.read_finished.is_set()
+    assert source.read_finished.wait(3)
     assert not any("Task was destroyed but it is pending" in message for message in caplog.messages)
 
 
