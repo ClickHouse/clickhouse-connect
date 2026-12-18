@@ -181,7 +181,7 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
         else:
             if number_done or not assigned:
                 raise ValueError("Invalid Enum value")
-            if char == "-" and not value:
+            if char in "+-" and not value:
                 value.append(char)
             elif char in _ASCII_DIGITS:
                 value.append(char)

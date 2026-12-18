@@ -159,6 +159,7 @@ def test_enum_omitted_values_inside_tuple_and_map():
         "Enum8('a' = 1, 'b' = ３)",
         "Enum16('a' = 1, 'b' = 1 0 0 0)",
         "Enum8('a' = 1) Int64",
+        "Enum8('a' = ++1)",
     ],
 )
 def test_parse_enum_rejects_malformed_members(expr):
@@ -197,6 +198,8 @@ INVALID_TYPE_NAMES = (
     "Nested(a Int32 = String)",
     "JSON(max_dynamic_types = 55)x",
     "Dynamic(max_types=32) extra",
+    "QBit(Float32, 16, 8, 4)",
+    "Enum8('a' = ++1)",
 )
 
 
@@ -268,7 +271,9 @@ def test_get_from_name_rejects_invalid_tuple_elements(type_name):
         ("Dynamic(max_types=32)", "Dynamic(max_types=32)"),
         ("Point", "Point"),
         ("QBit(Float32, 8)", "QBit(Float32, 8)"),
+        ("QBit(Float32, 16, 8)", "QBit(Float32, 16)"),
         ("Enum8('a'=1,'b'=2)", "Enum8('a' = 1, 'b' = 2)"),
+        ("Enum8('a' = +1)", "Enum8('a' = 1)"),
         ("LowCardinality(Enum8('a' = 1, 'b' = 2))", "LowCardinality(Enum8('a' = 1, 'b' = 2))"),
     ],
 )
