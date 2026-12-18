@@ -152,6 +152,7 @@ def test_format_bind_value_map_null():
     [
         (b"AB", r"'\x41\x42'"),
         (bytearray(b"AB"), r"'\x41\x42'"),
+        (memoryview(b"AB"), r"'\x41\x42'"),
         (b"j!lUA\xf8\x93q;ky\x00", r"'\x6a\x21\x6c\x55\x41\xf8\x93\x71\x3b\x6b\x79\x00'"),
         ([b"AB", b"\x00"], r"['\x41\x42', '\x00']"),
         ((b"AB", 1), r"('\x41\x42', 1)"),
@@ -159,6 +160,12 @@ def test_format_bind_value_map_null():
 )
 def test_format_query_value_bytes(value, expected):
     assert format_query_value(value) == expected
+
+
+@pytest.mark.parametrize("value", [b"AB", bytearray(b"AB"), memoryview(b"AB")])
+def test_format_bind_value_buffer(value):
+    assert format_bind_value(value) == r"\x41\x42"
+    assert format_bind_value([value]) == r"['\x41\x42']"
 
 
 def test_finalize_bytes():
