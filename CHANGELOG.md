@@ -7,6 +7,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- `insert_df` with a `datetime64[s]`, `[ms]` or `[us]` column (naive or tz-aware), and `insert` with a NumPy `datetime64` array of these units, raise `DataError` for a value outside the `DateTime64(9)` range (`1677-09-21 00:12:44` to `2262-04-11 23:47:16` UTC). Before, NumPy releases before 2.5 wrapped the value and a different time was stored with no error. Closes #1445.
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.
 - An `https://` DSN now selects HTTPS when no `interface` is set. Before, it used plain HTTP unless `secure` was enabled or the port was 443 or 8443. With no port specified, it now defaults to port 8443. If the server only serves plain HTTP, use an `http://` DSN or pass `interface="http"`.
 - HTTP clients now log a warning when TLS options are set on the `http` interface or when `interface="http"` is used with `secure=True` or an `https://` DSN. Boolean `verify` values and `server_host_name` do not trigger the TLS option warning.
