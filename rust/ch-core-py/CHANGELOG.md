@@ -9,6 +9,7 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Improvements
 
+- `ColBatch.to_python_columns_with_json_shared` returns Python columns and the indexes of JSON-containing columns with raw shared cells. It always reports JSON-containing columns with a `FixedString` or `AggregateFunction` leaf. Drivers can detect this method through `JSON_SHARED_COLUMNS_API_VERSION = 1`.
 - `TCP_BLOCK_API_VERSION = 1` adds `TcpConnection(owned_blocks=True)` and `TcpBlockDecoder`. With this option, Data, Totals, and Extremes carry `TcpBlock` objects with read-only buffers. The decoder reads each block in place and checks the schema across blocks.
 - IPv6 inserts of `IPv6Address` objects and strings are faster.
 - Added the optional `leaf_materializer` callback to `ColBatch.column_data`. It receives each flat typed leaf before containers and Variant or Dynamic rows are assembled. Temporal leaves retain raw ticks, and shared Dynamic and JSON values retain their encoded bytes. Non-nullable primitive leaves use copied native buffers except for Bool and BFloat16. This lets the driver apply NumPy and pandas value policies without losing type metadata or timestamp precision.

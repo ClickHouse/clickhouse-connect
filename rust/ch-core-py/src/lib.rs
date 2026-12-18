@@ -22,6 +22,8 @@ fn _ch_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // default_timezone to apply an ambient zone to timezone-less
     // DateTime/DateTime64 Python values.
     m.add("DEFAULT_TIMEZONE_API_VERSION", 1)?;
+    // Optional JSON shared-data column reporting during materialization.
+    m.add("JSON_SHARED_COLUMNS_API_VERSION", 1)?;
     // Native inserts accept per-column server type name origins.
     m.add("VARIANT_WIRE_ORDER_API_VERSION", 1)?;
     m.add("TCP_API_VERSION", 1)?;
