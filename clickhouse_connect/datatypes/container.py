@@ -4,7 +4,7 @@ from collections.abc import Collection, Sequence
 from typing import Any
 
 from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs
-from clickhouse_connect.datatypes.registry import _canonicalize_variant_name, get_from_name
+from clickhouse_connect.datatypes.registry import _canonicalize_multiword_alias, _canonicalize_variant_name, get_from_name
 from clickhouse_connect.driver.binding import _format_identifier
 from clickhouse_connect.driver.common import first_value, must_swap
 from clickhouse_connect.driver.ctypes import data_conv
@@ -376,7 +376,8 @@ class Nested(ClickHouseType):
 
     def __init__(self, type_def):
         self.element_names = type_def.keys
-        self.tuple_array = get_from_name(f"Array(Tuple({','.join(type_def.values)}))")
+        tuple_types = ",".join(_canonicalize_multiword_alias(name) for name in type_def.values)
+        self.tuple_array = get_from_name(f"Array(Tuple({tuple_types}))")
         self.element_types = self.tuple_array.element_type.element_types
         self._has_dynamic = _contains_dynamic(self.tuple_array)
         element_values = tuple(
