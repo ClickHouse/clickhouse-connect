@@ -776,8 +776,8 @@ def _binding_keeps_query_structure(query: str, parameters: Sequence | dict[str, 
     if not isinstance(parameters, dict):
         return False
     binary_names = _binary_bind_values(parameters).keys()
-    has_server_bind = bool(_server_bind_matches(query, binary_names))
-    return has_server_bind or len(binary_names) == len(parameters) or "%" not in query
+    # The placeholder scan lexes the query, so the two cheap checks go first. bind_query scans again.
+    return len(binary_names) == len(parameters) or "%" not in query or bool(_server_bind_matches(query, binary_names))
 
 
 def _binding_has_binary_values(parameters: Sequence | dict[str, Any] | None) -> bool:
