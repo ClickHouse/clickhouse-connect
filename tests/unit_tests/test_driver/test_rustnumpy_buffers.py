@@ -382,6 +382,211 @@ def test_nested_nullable_integer_alias_dataframe(core, leaf, extended, chunks, d
     pd.testing.assert_frame_equal(frame, pd.DataFrame({"c0": pd.Series(values, dtype=dtype)}), check_exact=True)
 
 
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("use_none", [False, True])
+@pytest.mark.parametrize("values", [[None, None], [13, None], [13, 79]])
+@pytest.mark.parametrize(
+    "declared",
+    [
+        "Nullable(SimpleAggregateFunction(anyLast, Int32))",
+        "Nullable(SimpleAggregateFunction(anyLast, Int16))",
+        "Nullable(SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Int32)))",
+        "Nullable(SimpleAggregateFunction(anyLast, IntervalSecond))",
+        "Nullable(SimpleAggregateFunction(anyLast, IntervalYear))",
+        "Nullable(SimpleAggregateFunction(anyLast, Float64))",
+        "SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, Float64)))",
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, Int32))))",
+    ],
+)
+def test_nullable_alias_all_null_dataframe(core, declared, extended, values, use_none):
+    pd = pytest.importorskip("pandas")
+    if declared == "Nullable(SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Int32)))":
+        try:
+            _batch(core, [declared], [[13]])
+        except ValueError as ex:
+            version = tuple(int(part) for part in core.__version__.split(".")[:2])
+            if version >= (0, 3) or "mismatched column variant" not in str(ex):
+                raise
+            pytest.skip("This nested alias requires clickhouse-connect-core 0.3.0 or later")
+    ch_type = get_from_name(declared)
+    converter = rustnumpy._build_converter(
+        ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended, use_none=use_none)
+    )
+    batch = _batch(core, [declared], [values])
+    block = rustnumpy._convert_block(batch, [converter])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    dtype = (
+        "object"
+        if all(value is None for value in values)
+        else "float64"
+        if None in values or "Float64" in declared
+        else "int64"
+        if "Interval" in declared
+        else "int16"
+        if "Int16" in declared
+        else "int32"
+    )
+    pd.testing.assert_series_equal(frame["c0"], pd.Series(values, name="c0", dtype=dtype))
+
+
+def test_nullable_alias_all_null_block_preserves_large_integer(core):
+    pd = pytest.importorskip("pandas")
+    declared = "Nullable(SimpleAggregateFunction(anyLast, Int64))"
+    ch_type = get_from_name(declared)
+    converter = rustnumpy._build_converter(ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
+    chunks = [[2**53 + 1], [None]]
+    blocks = (rustnumpy._convert_block(_batch(core, [declared], [chunk]), [converter]) for chunk in chunks)
+    frame = NumpyResult(blocks, ("c0",), (ch_type,)).df_result
+    pd.testing.assert_series_equal(frame["c0"], pd.Series([2**53 + 1, None], name="c0", dtype="object"))
+
+
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("values", [[None, None], [13, None], [13, 79]])
+@pytest.mark.parametrize(
+    "declared",
+    [
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))",
+        "LowCardinality(Nullable(SimpleAggregateFunction(anyLast, Int32)))",
+    ],
+)
+def test_nested_nullable_dictionary_dataframe(core, values, extended, declared):
+    pd = pytest.importorskip("pandas")
+    ch_type = get_from_name(declared)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended)
+    batch = _batch(core, [declared], [values])
+    block = rustnumpy._convert_block(batch, [rustnumpy._build_converter(ch_type, context)])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    if declared.startswith("LowCardinality("):
+        assert [None if pd.isna(value) else value for value in frame["c0"]] == values
+        return
+    if extended:
+        dtype = "Int32"
+    elif all(value is None for value in values):
+        dtype = "object"
+    elif any(value is None for value in values):
+        dtype = "float64"
+    else:
+        dtype = "int32"
+    pd.testing.assert_series_equal(frame["c0"], pd.Series(values, name="c0", dtype=dtype))
+
+
+def test_nested_nullable_dictionary_uses_dictionary_converter(core, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
+    original = rustnumpy._make_numeric_dictionary_convert
+    calls = []
+
+    def make_converter(ch_type, context=None):
+        calls.append(ch_type)
+        return original(ch_type, context)
+
+    monkeypatch.setattr(rustnumpy, "_make_numeric_dictionary_convert", make_converter)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
+    converter = rustnumpy._build_converter(get_from_name(declared), context)
+    assert len(calls) == 1
+    result = rustnumpy._convert_block(_batch(core, [declared], [[13, None]]), [converter])[0]
+    pd.testing.assert_extension_array_equal(result, pd.array([13, None], dtype="Int32"))
+
+
+@pytest.mark.parametrize(
+    "values,plain_dtype,extended_dtype",
+    [
+        ([None, None], "object", "float64"),
+        ([13, None], "float64", "float64"),
+        ([13, 79], "float32", "float32"),
+        ([float("nan"), None], "float64", "float64"),
+    ],
+)
+@pytest.mark.parametrize("extended", [False, True])
+def test_nested_nullable_float_dictionary_dataframe(core, values, plain_dtype, extended_dtype, extended):
+    pd = pytest.importorskip("pandas")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Float32))))"
+    ch_type = get_from_name(declared)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended)
+    batch = _batch(core, [declared], [values])
+    block = rustnumpy._convert_block(batch, [rustnumpy._build_converter(ch_type, context)])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    pd.testing.assert_series_equal(frame["c0"], pd.Series(values, name="c0", dtype=extended_dtype if extended else plain_dtype))
+
+
+@pytest.mark.parametrize("chunks", [[[13], [79]], [[13], [None]], [[None], [13]], [[None], [None]]])
+@pytest.mark.parametrize("extended", [False, True])
+def test_nested_nullable_dictionary_chunks_dataframe(core, chunks, extended):
+    pd = pytest.importorskip("pandas")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
+    ch_type = get_from_name(declared)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended)
+    batch = core.ColBatch.from_batches([_batch(core, [declared], [chunk]) for chunk in chunks])
+    block = rustnumpy._convert_block(batch, [rustnumpy._build_converter(ch_type, context)])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    values = [value for chunk in chunks for value in chunk]
+    dtype = "Int32" if extended else "object" if all(value is None for value in values) else "float64" if None in values else "int32"
+    pd.testing.assert_series_equal(frame["c0"], pd.Series(values, name="c0", dtype=dtype))
+
+
+def test_nested_nullable_dictionary_use_none_false(core):
+    pd = pytest.importorskip("pandas")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Int32))))"
+    ch_type = get_from_name(declared)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=False, use_none=False)
+    block = rustnumpy._convert_block(_batch(core, [declared], [[13, None]]), [rustnumpy._build_converter(ch_type, context)])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    pd.testing.assert_series_equal(frame["c0"], pd.Series([13, 0], name="c0", dtype="int32"))
+
+
+@pytest.mark.parametrize("leaf,value", [("Int8", -128), ("Int32", -(2**31)), ("Int32", 0), ("UInt32", 2**32 - 1)])
+def test_nested_nullable_dictionary_mixed_integer_limits(core, leaf, value):
+    pd = pytest.importorskip("pandas")
+    declared = f"SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable({leaf}))))"
+    ch_type = get_from_name(declared)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=False)
+    block = rustnumpy._convert_block(_batch(core, [declared], [[value, None]]), [rustnumpy._build_converter(ch_type, context)])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    pd.testing.assert_series_equal(frame["c0"], pd.Series([value, None], name="c0", dtype="float64"))
+
+
+def test_nested_nullable_dictionary_extended_uint64_precision(core):
+    pd = pytest.importorskip("pandas")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(UInt64))))"
+    ch_type = get_from_name(declared)
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
+    block = rustnumpy._convert_block(_batch(core, [declared], [[2**64 - 1, None]]), [rustnumpy._build_converter(ch_type, context)])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    pd.testing.assert_series_equal(frame["c0"], pd.Series([2**64 - 1, None], name="c0", dtype="UInt64"))
+
+
+def test_nested_nullable_dictionary_plain_uint64_converter(core):
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(UInt64))))"
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=False)
+    converter = rustnumpy._build_converter(get_from_name(declared), context)
+    result = rustnumpy._convert_block(_batch(core, [declared], [[2**64 - 1, None]]), [converter])[0]
+    assert result[0] == 2**64 - 1
+    assert result[1] is None
+
+
+def test_nested_nullable_float_dictionary_preserves_negative_zero(core):
+    np = pytest.importorskip("numpy")
+    declared = "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, LowCardinality(Nullable(Float32))))"
+    batch = _batch(core, [declared], [[-0.0, 13.0]])
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
+    result = rustnumpy._convert_block(batch, [rustnumpy._build_converter(get_from_name(declared), context)])[0]
+    assert np.signbit(result[0])
+
+
+@pytest.mark.parametrize("values,dtype", [([None, None], "object"), ([13, None], "float64"), ([13, 79], "int64")])
+@pytest.mark.parametrize("extended", [False, True])
+def test_deep_nullable_interval_alias_dataframe(core, values, dtype, extended):
+    pd = pytest.importorskip("pandas")
+    declared = (
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, IntervalSecond))))"
+    )
+    ch_type = get_from_name(declared)
+    converter = rustnumpy._build_converter(ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended))
+    block = rustnumpy._convert_block(_batch(core, [declared], [values]), [converter])
+    frame = NumpyResult((item for item in [block]), ("c0",), (ch_type,)).df_result
+    pd.testing.assert_series_equal(frame["c0"], pd.Series(values, name="c0", dtype=dtype))
+
+
 @pytest.mark.parametrize("block_count", [1, 2])
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("extended", [False, True])
