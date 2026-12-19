@@ -120,6 +120,28 @@ def test_insert_data_base_exception_stores_nothing(client_factory, call, table_c
         assert call(client.command, f"SELECT count() FROM {table}") == 1
 
 
+@pytest.mark.local_only
+def test_insert_spaced_datetime_type(param_client, call, table_context, test_config):
+    if test_config.native_codec == "rust_strict":
+        pytest.skip("rust_strict does not support naive_datetime_insert=server")
+    previous = common.get_setting("naive_datetime_insert")
+    try:
+        common.set_setting("naive_datetime_insert", "server")
+        noon = datetime(2024, 1, 2, 12)
+        with table_context("spaced_datetime", ["tokyo DateTime('Asia/Tokyo')", "utc DateTime('UTC')"]):
+            call(
+                param_client.insert,
+                "spaced_datetime",
+                [[noon, noon]],
+                column_names=["tokyo", "utc"],
+                column_type_names=["DateTime ('Asia/Tokyo')", "DateTime ('UTC')"],
+            )
+            result = call(param_client.query, "SELECT toString(tokyo), toString(utc) FROM spaced_datetime")
+            assert result.result_rows == [("2024-01-02 12:00:00", "2024-01-02 12:00:00")]
+    finally:
+        common.set_setting("naive_datetime_insert", previous)
+
+
 @pytest.mark.skipif(not HAS_TZSET, reason="time.tzset is required")
 def test_naive_datetime_server_insert_matches_wall_bind(
     param_client: Client,

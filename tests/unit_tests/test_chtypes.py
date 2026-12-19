@@ -104,6 +104,25 @@ def test_names():
     assert array_type.name == ("Array(Enum8('ip_address' = -2, 'user_name' = 1, 'forwarded_ip_address' = 3, 'client_key' = 4))")
 
 
+@pytest.mark.parametrize(
+    "spaced, expected",
+    [
+        ("DateTime ('Asia/Tokyo')", "DateTime('Asia/Tokyo')"),
+        ("LowCardinality \t(Nullable (String))", "LowCardinality(Nullable(String))"),
+        ("Array (Tuple(Time64\n(6), Nullable (Int8)))", "Array(Tuple(Time64(6), Nullable(Int8)))"),
+        ("Map(String, Decimal\r\n(9, 2))", "Map(String, Decimal(9, 2))"),
+        ("Nested (id UInt64, data Array (String))", "Nested(id UInt64, data Array(String))"),
+        ("Variant (String, Array (Int8))", "Variant(Array(Int8), String)"),
+        ("Dynamic (max_types=2)", "Dynamic(max_types=2)"),
+        ("AggregateFunction (sum, UInt64)", "AggregateFunction(sum, UInt64)"),
+        ("json (`cost (usd)` Decimal (9, 2))", "JSON(`cost (usd)` Decimal(9, 2))"),
+        ("Enum8 ('user''s (local)' = 13)", r"Enum8('user\'s (local)' = 13)"),
+    ],
+)
+def test_whitespace_before_type_arguments(spaced, expected):
+    assert gfn(spaced).name == expected
+
+
 def test_nested_parse():
     nested_type = gfn("Nested(str1 String, int32 UInt32)")
     assert nested_type.name == "Nested(str1 String, int32 UInt32)"

@@ -1,15 +1,18 @@
 import logging
+import re
 from contextvars import ContextVar
 from functools import cache
 from typing import Any
 
 from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs, type_map
+from clickhouse_connect.driver.binding import _SQL_WS, _sql_opaque_regions
 from clickhouse_connect.driver.exceptions import InternalError
 from clickhouse_connect.driver.parser import parse_callable, parse_columns, parse_enum
 
 logger = logging.getLogger(__name__)
 type_cache: dict[str, ClickHouseType] = {}
 _building_server_type_name: ContextVar[str | None] = ContextVar("_building_server_type_name", default=None)
+_TYPE_ARG_SPACE = re.compile(rf"(?<=\w){_SQL_WS}+\(")
 _WRAPPER_TYPE_ARGS = {
     "LowCardinality": _TypeArgs(1, 1, nested=(0,)),
     "Nullable": _TypeArgs(1, 1, nested=(0,)),
@@ -58,6 +61,20 @@ def _contains_variant_name(type_name: str) -> bool:
     return False
 
 
+def _compact_type_arguments(name: str) -> str:
+    """Join type names to their opening parentheses without changing quoted labels or identifiers."""
+    if "(" not in name or not _TYPE_ARG_SPACE.search(name):
+        return name
+    parts = []
+    start = 0
+    for left, right in _sql_opaque_regions(name):
+        parts.append(_TYPE_ARG_SPACE.sub("(", name[start:left]))
+        parts.append(name[left:right])
+        start = right
+    parts.append(_TYPE_ARG_SPACE.sub("(", name[start:]))
+    return "".join(parts)
+
+
 def parse_name(name: str) -> tuple[str, str, TypeDef]:
     """
     Converts a ClickHouse type name into the base class and the definition (TypeDef) needed for any
@@ -66,7 +83,7 @@ def parse_name(name: str) -> tuple[str, str, TypeDef]:
     :return: The original base name (before arguments), the full name as passed in and the TypeDef object that
      captures any additional arguments
     """
-    base = name
+    base = _compact_type_arguments(name)
     wrappers = []
     keys: tuple[Any, ...] = ()
     values: tuple[Any, ...] = ()
