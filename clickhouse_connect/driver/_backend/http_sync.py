@@ -24,6 +24,7 @@ from urllib3.response import HTTPResponse
 
 from clickhouse_connect.driver._backend.httpcommon import (
     _classify_request_read_only,
+    _prepare_params,
     _read_request_retryable,
     _request_is_read_only,
     auth_failed_ex_code,
@@ -340,7 +341,7 @@ class HttpSyncBackend:
         if self.autogenerate_query_id and "query_id" not in final_params:
             final_params["query_id"] = str(uuid.uuid4())
 
-        url = f"{self._base_url}?{urlencode(final_params)}"
+        url = f"{self._base_url}?{urlencode(_prepare_params(final_params))}"
         kwargs: dict[str, Any] = {"headers": headers, "timeout": self.timeout, "retries": self.http_retries, "preload_content": not stream}
         if self.server_host_name:
             kwargs["assert_same_host"] = False
