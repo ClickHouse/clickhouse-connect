@@ -1064,7 +1064,7 @@ Custom exceptions, including the DB-API 2.0 exception hierarchy re-exported by `
 
 ### ClickHouse SQL utilities {#clickhouse-sql-utilities}
 
-The functions and the DT64Param class in the `clickhouse_connect.driver.binding` module can be used to properly build and escape ClickHouse SQL queries. Similarly, the functions in the `clickhouse_connect.driver.parser` module can be used to parse ClickHouse datatype names.
+The functions and the DT64Param class in the `clickhouse_connect.driver.binding` module can be used to properly build and escape ClickHouse SQL queries. Similarly, the functions in the `clickhouse_connect.driver.parser` module can be used to parse ClickHouse datatype names. The `clickhouse_connect.driver.sqltokens` module provides `scan_sql`, `SqlToken`, and `SqlTokenKind` to split SQL text into comments, literals, identifiers, and other lexical spans. See [Advanced Usage (Scanning SQL text)](/integrations/language-clients/python/advanced-usage#scanning-sql-text).
 
 ## Multithreaded, multiprocess, and async/event driven use cases {#multithreaded-multiprocess-and-asyncevent-driven-use-cases}
 

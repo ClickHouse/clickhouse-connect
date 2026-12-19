@@ -144,7 +144,9 @@ binding API 3, first packaged in core 0.2.1. Both remain required for Rust.
 The separate optional `LEAF_MATERIALIZER_API_VERSION = 1` capability enables
 NumPy/Pandas typed leaf conversion. Without it, the driver routes these queries
 to Python or rejects them in strict mode. Plain queries and inserts remain
-available. Non-nullable 8-64-bit integer, Float32/64, and Boolean converters
+available.
+
+Non-nullable 8-64-bit integer, Float32/64, and Boolean converters
 consume these buffers directly.
 Extended Pandas output uses the public `IntegerArray` values/mask constructor
 for nullable integers and float64 arrays with NaN for nullable Float32/64.
@@ -315,6 +317,14 @@ mid-fill drops a partially filled list instead of leaking it, and the
 validity branch is hoisted out of the per-cell loop so non-nullable columns
 run with no per-cell null check. Rows, columns, and single-column paths
 share one cell constructor, so value policy cannot drift between them.
+
+`JSON_SHARED_COLUMNS_API_VERSION = 1` identifies
+`ColBatch.to_python_columns_with_json_shared`. It accepts the same options as
+`to_python_columns` and returns the columns and the indexes of JSON-containing
+columns with raw shared cells. It always reports JSON-containing columns with a
+`FixedString` or `AggregateFunction` leaf. `JsonSharedScope` enables
+thread-local tracking for that call, resets the mark after each column, and
+restores the previous state when the call ends.
 
 ## Value policy
 

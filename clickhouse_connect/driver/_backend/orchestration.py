@@ -18,6 +18,7 @@ from clickhouse_connect.driver.constants import PROTOCOL_VERSION_WITH_LOW_CARD
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.models import ColumnDef, SettingDef, setting_status
+from clickhouse_connect.driver.query import QueryResult
 
 logger = logging.getLogger(__name__)
 
@@ -67,28 +68,31 @@ def _named_rows(result: object, description: str) -> Iterable[Mapping[str, Any]]
 
 
 def _setting_definitions(result: object, include_setting_types: bool) -> tuple[dict[str, SettingDef], frozenset[str]]:
-    definitions: dict[str, SettingDef] = {}
-    builtin_settings: set[str] = set()
-    for row in _named_rows(result, "server settings"):
-        if not isinstance(row, Mapping):
-            raise OperationalError(f"Unexpected row in server settings query: {row!r}")
-        try:
-            name = row["name"]
-            value = row["value"]
-            readonly = row["readonly"]
-        except KeyError as ex:
-            raise OperationalError(f"Unexpected row in server settings query: {row!r}") from ex
-        if not isinstance(name, str) or not isinstance(value, str) or not isinstance(readonly, int):
-            raise OperationalError(f"Unexpected row in server settings query: {row!r}")
-        setting = SettingDef(name=name, value=value, readonly=readonly)
-        definitions[setting.name] = setting
-        if include_setting_types:
-            setting_type = row.get("type")
-            if not isinstance(setting_type, str):
-                raise OperationalError(f"Unexpected row in server settings query: {row!r}")
-            if setting_type != "Custom":
-                builtin_settings.add(name)
-    return definitions, frozenset(builtin_settings)
+    if not isinstance(result, QueryResult):
+        raise OperationalError(f"Unexpected response to server settings query: {result!r}")
+    if not result.column_names:
+        return {}, frozenset()
+    columns = dict(zip(result.column_names, result.result_columns))
+    try:
+        names, values, readonly = columns["name"], columns["value"], columns["readonly"]
+        setting_types = columns["type"] if include_setting_types else None
+    except KeyError as ex:
+        raise OperationalError(f"Unexpected row in server settings query: missing column {ex}") from ex
+
+    # Native decoding uses the same type for all values in a settings column.
+    if names and not (
+        isinstance(names[0], str)
+        and isinstance(values[0], str)
+        and isinstance(readonly[0], int)
+        and (setting_types is None or isinstance(setting_types[0], str))
+    ):
+        raise OperationalError(f"Unexpected row in server settings query: {tuple(column[0] for column in columns.values())!r}")
+
+    definitions = {name: SettingDef(name, value, flag) for name, value, flag in zip(names, values, readonly)}
+    builtin_settings = (
+        frozenset(name for name, kind in zip(names, setting_types) if kind != "Custom") if setting_types is not None else frozenset()
+    )
+    return definitions, builtin_settings
 
 
 def init_sequence(config: ClientConfig) -> InitializationSequence:

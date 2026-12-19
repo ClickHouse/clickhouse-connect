@@ -12,7 +12,7 @@ import pytest
 
 from clickhouse_connect.datatypes.dynamic import typed_variant
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver import rustnumpy, tzutil
+from clickhouse_connect.driver import rustcodec, rustnumpy, tzutil
 from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
 from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.exceptions import (
@@ -540,6 +540,52 @@ def test_rust_codec_json_round_trip_parity(client_factory, call, consume_stream,
     finally:
         call(python_client.command, f"DROP TABLE IF EXISTS {rust_table}")
         call(python_client.command, f"DROP TABLE IF EXISTS {python_table}")
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streaming"])
+def test_rust_codec_json_shared_walk(client_factory, call, consume_stream, monkeypatch, streaming):
+    core = rustcodec._ch_core_module()
+    track_json = getattr(core, "JSON_SHARED_COLUMNS_API_VERSION", 0) >= rustcodec.JSON_SHARED_COLUMNS_API_VERSION
+    python_client = client_factory(native_codec="python")
+    type_available(python_client, "json")
+    if not python_client.min_version("25.3"):
+        pytest.skip("Nullable(JSON) requires ClickHouse 25.3+")
+    rust_client = client_factory(native_codec="rust_strict")
+
+    clean_document = '{"n":13,"profile":{"name":"user_1"},"scores":[13,79]}'
+    clean = {"n": 13, "profile": {"name": "user_1"}, "scores": [13, 79]}
+    document = '{"items":[{"value":13},{"value":79}]}'
+    expected = {"items": [{"value": 13}, {"value": 79}]}
+    query = (
+        f"SELECT CAST('{document}', 'JSON(max_dynamic_paths=0)') AS payload, [payload] AS items, tuple(payload) AS wrapped, "
+        "[wrapped] AS wrapped_items, if(number % 2 = 0, NULL, payload) AS nullable_payload, "
+        f"CAST('{clean_document}', 'json(n UInt8)') AS clean_payload FROM numbers(4)"
+    )
+    settings = {"max_block_size": 1, "max_threads": 1}
+    expected_rows = call(python_client.query, query, settings=settings).result_rows
+    assert expected_rows == [(expected, [expected], (expected,), [(expected,)], expected if i % 2 else None, clean) for i in range(4)]
+
+    normalize = rustcodec._normalize_json_shared_column
+    saw_shared_bytes = False
+    walked_clean = False
+
+    def check_walk(ch_type, column, context):
+        nonlocal saw_shared_bytes, walked_clean
+        walked_clean |= clean in column
+        if ch_type.base_type == "JSON":
+            saw_shared_bytes |= any(isinstance(value.get("items"), bytes) for value in column if value is not None)
+        return normalize(ch_type, column, context)
+
+    monkeypatch.setattr(rustcodec, "_normalize_json_shared_column", check_walk)
+    if streaming:
+        rows = []
+        consume_stream(call(rust_client.query_rows_stream, query, settings=settings), rows.append)
+    else:
+        rows = call(rust_client.query, query, settings=settings).result_rows
+
+    assert rows == expected_rows
+    assert saw_shared_bytes
+    assert walked_clean is not track_json
 
 
 def test_rust_codec_json_skip_regexp_round_trip(client_factory, call, client_mode):

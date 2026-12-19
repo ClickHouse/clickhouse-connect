@@ -300,14 +300,14 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
         }
     }
     let Ok((ch_type, consumed)) = read_binary_type_prefix(cell) else {
-        return bytes_owned_ptr(py, cell);
+        return shared_bytes_owned_ptr(py, cell);
     };
     if matches!(ch_type, ChType::AggregateFunction { .. }) {
-        return bytes_owned_ptr(py, cell);
+        return shared_bytes_owned_ptr(py, cell);
     }
     let has_json = contains_json(&ch_type);
     if has_json && shared_json != SharedJson::Dynamic {
-        return bytes_owned_ptr(py, cell);
+        return shared_bytes_owned_ptr(py, cell);
     }
     let payload = &cell[consumed..];
     if let Some(fast) = shared_scalar_owned_ptr(py, &ch_type, payload) {
@@ -327,13 +327,17 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
     // Decode first to skip context preparation for unsupported values.
     let column = match decode_binary_value(&ch_type, payload) {
         Ok(column) => column,
-        Err(BinaryValueError::Unsupported(_)) => return bytes_owned_ptr(py, cell),
-        Err(BinaryValueError::Invalid(_)) if fallback_on_error => return bytes_owned_ptr(py, cell),
+        Err(BinaryValueError::Unsupported(_)) => {
+            return shared_bytes_owned_ptr(py, cell);
+        }
+        Err(BinaryValueError::Invalid(_)) if fallback_on_error => {
+            return shared_bytes_owned_ptr(py, cell);
+        }
         Err(err) => return Err(shared_cell_err(&err)),
     };
     let ctx = match prepare_column_ctx_with_policy(py, &ch_type, false, None, shared_json) {
         Ok(ctx) => ctx,
-        Err(_) if fallback_on_error => return bytes_owned_ptr(py, cell),
+        Err(_) if fallback_on_error => return shared_bytes_owned_ptr(py, cell),
         Err(err) => return Err(err),
     };
     let result = column_value_to_owned_ptr(py, &column, &ctx, 0, None);
@@ -346,14 +350,24 @@ pub(super) unsafe fn shared_cell_owned_ptr<'py>(
         });
     }
     if fallback_on_error && result.is_err() {
-        bytes_owned_ptr(py, cell)
+        shared_bytes_owned_ptr(py, cell)
     } else {
         result
     }
 }
 
+/// Preserve a raw shared cell and flag its column.
+///
+/// # Safety
+///
+/// The caller must be attached to Python and take over the owned reference.
+unsafe fn shared_bytes_owned_ptr(py: Python<'_>, cell: &[u8]) -> PyResult<*mut ffi::PyObject> {
+    JsonSharedScope::mark();
+    bytes_owned_ptr(py, cell)
+}
+
 /// Whether a shared-cell type has JSON at any depth.
-fn contains_json(ch_type: &ChType) -> bool {
+pub(crate) fn contains_json(ch_type: &ChType) -> bool {
     match ch_type {
         ChType::Json { .. } => true,
         ChType::Nullable(inner) | ChType::LowCardinality(inner) | ChType::Array(inner) => {
@@ -402,15 +416,17 @@ unsafe fn shared_payload_owned_ptr<'py>(
     }
     let column = match decode_binary_value(&entry.ch_type, payload) {
         Ok(column) => column,
-        Err(BinaryValueError::Unsupported(_)) => return bytes_owned_ptr(py, cell),
+        Err(BinaryValueError::Unsupported(_)) => {
+            return shared_bytes_owned_ptr(py, cell);
+        }
         Err(BinaryValueError::Invalid(_)) if entry.fallback_on_error => {
-            return bytes_owned_ptr(py, cell);
+            return shared_bytes_owned_ptr(py, cell);
         }
         Err(err) => return Err(shared_cell_err(&err)),
     };
     let result = column_value_to_owned_ptr(py, &column, &entry.ctx, 0, None);
     if entry.fallback_on_error && result.is_err() {
-        bytes_owned_ptr(py, cell)
+        shared_bytes_owned_ptr(py, cell)
     } else {
         result
     }

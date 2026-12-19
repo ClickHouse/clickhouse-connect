@@ -713,11 +713,12 @@ def test_build_insert_success(monkeypatch):
 
 
 class _FakeBatch:
-    def __init__(self, names, type_names, columns=None, error=None):
+    def __init__(self, names, type_names, columns=None, error=None, json_shared_columns=()):
         self.column_names = names
         self.column_type_names = type_names
         self._columns = columns
         self._error = error
+        self._json_shared_columns = json_shared_columns
 
     def to_python_columns(self, typed_numeric=False, tuple_columns=None):
         del typed_numeric
@@ -729,6 +730,9 @@ class _FakeBatch:
 
     def to_python_rows(self):
         return list(zip(*self.to_python_columns()))
+
+    def to_python_columns_with_json_shared(self, typed_numeric=False, tuple_columns=None):
+        return self.to_python_columns(typed_numeric, tuple_columns), list(self._json_shared_columns)
 
 
 def _fake_decoder_core(feed_batches=(), finish_batches=(), feed_error=None):
@@ -958,6 +962,56 @@ def test_decode_buffered_result_columns_uses_direct_column_exit(monkeypatch):
     result = _RustNativeTransform(strict=True).parse_response(FakeSource([b"chunk"]), eligible_ctx())
 
     assert result.result_columns == [[13, 79], [1, 2]]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("api_version", "binary_type"),
+    [(0, bytes), (1, bytes), (1, bytearray), (1, memoryview)],
+)
+def test_decode_json_shared_columns(monkeypatch, streaming, api_version, binary_type):
+    clean = {"array": [{"name": "user_1"}]}
+    raw = binary_type(b"\x1e\x01\x02\x0d\x4f")
+    first_row = (typed_variant(["user_1"], "Array(String)"),)
+    prefix = (typed_variant(["user_2"], "Array(String)"),)
+    dirty = (typed_variant([{"shared": raw}], "Array(JSON)"),)
+    names = ["clean", "dirty", "label"]
+    types = ["JSON", "Tuple(Variant(Array(JSON), Array(String)))", "String"]
+    first = _FakeBatch(names, types, [[clean], [first_row], ["user_1"]])
+    second = _FakeBatch(names, types, [[clean, clean], [prefix, dirty], ["user_2", "user_3"]], json_shared_columns=[1])
+    core = _fake_decoder_core(feed_batches=[first, second])
+    if api_version:
+        core.JSON_SHARED_COLUMNS_API_VERSION = api_version
+    monkeypatch.setitem(sys.modules, "_ch_core", core)
+
+    normalize = rustcodec._normalize_json_shared_column
+    walked = []
+
+    def record_walk(ch_type, column, context):
+        walked.append((ch_type.name, list(column)))
+        return normalize(ch_type, column, context)
+
+    monkeypatch.setattr(rustcodec, "_normalize_json_shared_column", record_walk)
+    result = _RustNativeTransform(strict=True).parse_response(FakeSource([b"chunk"]), eligible_ctx(streaming=streaming))
+    if streaming:
+        with result.column_block_stream as stream:
+            blocks = list(stream)
+        assert all(isinstance(columns[1], tuple) and isinstance(columns[2], tuple) for columns in blocks)
+        rows = [row for columns in blocks for row in zip(*columns)]
+    else:
+        rows = result.result_rows
+
+    assert rows == [
+        (clean, first_row, "user_1"),
+        (clean, prefix, "user_2"),
+        (clean, (typed_variant([{"shared": [13, 79]}], "Array(JSON)"),), "user_3"),
+    ]
+    tuple_type = get_from_name(types[1]).name
+    if api_version:
+        assert walked == [(tuple_type, [prefix, dirty])]
+    else:
+        json_walks = [entry for entry in walked if entry[0] != "String"]
+        assert json_walks == [("JSON", [clean]), (tuple_type, [first_row]), ("JSON", [clean, clean]), (tuple_type, [prefix, dirty])]
 
 
 @pytest.mark.parametrize(
