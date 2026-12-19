@@ -1,7 +1,10 @@
 import json as py_json
 import logging
 from collections import OrderedDict
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 from clickhouse_connect.driver import options
 
@@ -20,6 +23,14 @@ def _numpy_json_default(obj: Any) -> Any:
     pd = options.pd
     if pd is not None and obj is pd.NA:
         return None
+    if pd is not None and obj is pd.NaT:
+        raise TypeError("Object of type NaTType is not JSON serializable")
+    if isinstance(obj, datetime):
+        return obj.isoformat(sep=" ")
+    if isinstance(obj, date):
+        return obj.isoformat()
+    if isinstance(obj, (Decimal, UUID)):
+        return str(obj)
     raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
 
 
