@@ -670,6 +670,39 @@ class TestRawExecuteFlags:
         assert kwargs == {"headers": {}, "files": None, "stream": True, "server_wait": False, "retries": 2, "retryable": True}
 
 
+class TestColumnsOnlyProbeHeaders:
+    """A LIMIT 0 query sends a columns-only probe, which must carry the caller's
+    transport_settings headers like the normal query request does."""
+
+    TRANSPORT_SETTINGS = {"X-ClickHouse-Database": "db2", "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
+    PROBE_RESPONSE = b'{"meta": [{"name": "id", "type": "UInt32"}], "data": []}'
+
+    def probe_context(self):
+        context = make_context(final_query="SELECT * FROM t LIMIT 0")
+        context.transport_settings = dict(self.TRANSPORT_SETTINGS)
+        return context
+
+    def test_sync_probe_sends_transport_settings(self):
+        backend = make_sync_backend()
+        backend.request = Mock(return_value=SimpleNamespace(data=self.PROBE_RESPONSE))
+        context = self.probe_context()
+        execution = backend.execute_query(context, RUNTIME, context.final_query)
+        assert execution.columns == [{"name": "id", "type": "UInt32"}]
+        args, _ = backend.request.call_args
+        assert self.TRANSPORT_SETTINGS.items() <= args[2].items()
+
+    @pytest.mark.asyncio
+    async def test_async_probe_sends_transport_settings(self):
+        backend = make_async_backend()
+        response = SimpleNamespace(read=AsyncMock(return_value=self.PROBE_RESPONSE), headers={})
+        backend.request = AsyncMock(return_value=response)
+        context = self.probe_context()
+        execution = await backend.execute_query(context, RUNTIME, context.final_query)
+        assert execution.columns == [{"name": "id", "type": "UInt32"}]
+        args, _ = backend.request.call_args
+        assert self.TRANSPORT_SETTINGS.items() <= args[2].items()
+
+
 class TestSyncFieldsMerge:
     def test_none_when_no_form_parts(self):
         assert _plan_fields(make_plan()) is None

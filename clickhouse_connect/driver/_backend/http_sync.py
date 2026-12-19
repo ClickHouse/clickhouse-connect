@@ -164,7 +164,7 @@ class HttpSyncBackend:
             response = self.request(
                 plan.body if plan.body is not None else b"",
                 plan.params,
-                plan.headers,
+                dict_copy(plan.headers, context.transport_settings),
                 retries=runtime.retries,
                 retryable=_read_request_retryable(runtime.retryable, plan.body, plan.params, self.params, fields),
                 fields=fields,
