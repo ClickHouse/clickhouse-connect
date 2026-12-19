@@ -21,7 +21,7 @@ from clickhouse_connect.driver._backend.httpcommon import _request_is_read_only,
 from clickhouse_connect.driver._backend.models import ClientConfig, QueryRuntime
 from clickhouse_connect.driver._backend.operations import CommandOp, Operation, QueryOp, RawQueryOp
 from clickhouse_connect.driver._backend.orchestration import init_sequence, insert_context_sequence, run_async
-from clickhouse_connect.driver.binding import _qualified_table, _query_is_read_only, bind_query
+from clickhouse_connect.driver.binding import _bind_query_for_execution, _qualified_table, _query_is_read_only, bind_query
 from clickhouse_connect.driver.client import _INTERNAL_QUERY_FORMATS, Client, _apply_arrow_tz_policy
 from clickhouse_connect.driver.common import StreamContext, _close_async
 from clickhouse_connect.driver.ctypes import RespBuffCls
@@ -506,7 +506,8 @@ class AsyncBackendClient(Client):
         """
         See BaseClient doc_string for this method
         """
-        bound_cmd, bind_params = bind_query(cmd, parameters, self.server_tz)
+        binder = bind_query if data is not None else _bind_query_for_execution
+        bound_cmd, bind_params = binder(cmd, parameters, self.server_tz)
         runtime = QueryRuntime(
             database=self.database if use_database else None,
             settings=self._validate_settings(settings or {}),

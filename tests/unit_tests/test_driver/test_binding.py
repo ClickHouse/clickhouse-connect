@@ -6,6 +6,7 @@ from clickhouse_connect.driver import binding
 from clickhouse_connect.driver.binding import (
     MAX_FORM_QUERY_BYTES,
     MAX_URL_BIND_PARAM_LENGTH,
+    _bind_query_for_execution,
     _binding_keeps_query_structure,
     _contains_insert_bareword,
     _qualified_table,
@@ -270,6 +271,24 @@ def test_binding_entry_points_strip_only_literal_trailing_semicolons():
 def test_bind_query_preserves_inline_insert_data():
     inline = "INSERT INTO tbl (s) FORMAT TabSeparated\nvalue_1;\n"
     assert bind_query(inline, None) == (inline, {})
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "db.table",
+        "db.function",
+        "TABLE /* target */ table",
+        'TABLE "function"',
+        "TABLE FUNCTION null('s String')",
+        "TABLE format",
+    ],
+)
+def test_bind_for_execution_preserves_inline_data_after_insert_target(target):
+    header = f"INSERT INTO {target} FORMAT TabSeparated"
+    inline = f"{header}\nvalue_1;"
+    assert _bind_query_for_execution(inline, None, None) == (inline, {})
+    assert _bind_query_for_execution(f"{header};", None, None) == (header, {})
 
 
 def test_bind_query_binary_only_does_not_format_percent_literal():

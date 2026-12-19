@@ -28,6 +28,7 @@ from clickhouse_connect.driver._backend.orchestration import (
     run_sync,
 )
 from clickhouse_connect.driver.binding import (
+    _bind_query_for_execution,
     _binding_has_binary_values,
     _binding_keeps_query_structure,
     _needs_trailing_semicolon_lexer,
@@ -577,7 +578,8 @@ class Client(ABC):
         if bind_with_suffix:
             query_to_bind += suffix
 
-        final_query, bind_params = bind_query(query_to_bind, parameters, self.server_tz)
+        binder = bind_query if fmt else _bind_query_for_execution
+        final_query, bind_params = binder(query_to_bind, parameters, self.server_tz)
         if fmt and not structure_preserving_bind and isinstance(final_query, str):
             # bind_query rstrips trailing semicolons, so a fmt ending in ";" shortens the suffix.
             appended = suffix if final_query.endswith(suffix) else suffix.rstrip(";")
