@@ -276,6 +276,52 @@ def test_decimal_write_clamped_context(type_name):
     assert int.from_bytes(dest[-ch_type.byte_size :], "little", signed=True) == 1379
 
 
+@pytest.mark.parametrize(
+    "type_name, value",
+    [
+        ("Decimal(9, 0)", "1000000000"),
+        ("Decimal(9, 0)", "-1000000000"),
+        ("Decimal(5, 2)", "12345.67"),
+        ("Decimal32(2)", "10000000"),
+        ("Decimal(18, 0)", "1" + "0" * 18),
+        ("Decimal(38, 0)", "1" + "0" * 38),
+        ("Decimal128(2)", "-1" + "0" * 36),
+        ("Decimal(76, 0)", "1" + "0" * 76),
+        ("Nullable(Decimal(9, 0))", "1000000000"),
+        ("Nullable(Decimal(38, 0))", "1" + "0" * 38),
+    ],
+)
+@pytest.mark.parametrize("input_type", [Decimal, str])
+def test_decimal_rejects_values_over_precision(type_name, value, input_type):
+    ch_type = get_from_name(type_name)
+    with pytest.raises(DataError, match=f"exceeds precision {ch_type.prec}"):
+        ch_type.write_column([input_type("1"), input_type(value)], bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+def test_decimal_array_rejects_values_over_precision():
+    ch_type = get_from_name("Array(Decimal(9, 0))")
+    with pytest.raises(DataError, match="exceeds precision 9"):
+        ch_type.write_column([[Decimal("1"), Decimal("1000000000")]], bytearray(), InsertContext("table", ["value"], [ch_type]))
+
+
+@pytest.mark.parametrize(
+    "type_name, values",
+    [
+        ("Decimal(9, 0)", ["999999999", "-999999999"]),
+        ("Decimal(5, 2)", ["999.99", "-999.99"]),
+        ("Decimal(38, 0)", ["9" * 38, "-" + "9" * 38]),
+        ("Decimal(76, 0)", ["9" * 76, "-" + "9" * 76]),
+    ],
+)
+def test_decimal_writes_values_at_precision_limit(type_name, values):
+    ch_type = get_from_name(type_name)
+    dest = bytearray()
+    ch_type.write_column([Decimal(v) for v in values], dest, InsertContext("table", ["value"], [ch_type]))
+    sz = ch_type.byte_size
+    written = [int.from_bytes(dest[i : i + sz], "little", signed=True) for i in range(0, len(dest), sz)]
+    assert written == [int(v.replace(".", "")) for v in values]
+
+
 @pytest.mark.parametrize("type_name", ["FixedString(4)", "Nullable(FixedString(4))"])
 @pytest.mark.parametrize("encoding, value", [("utf-8", "ab\ud800"), ("latin-1", "ab\u20ac")])
 def test_fixed_string_rejects_unencodable_str(type_name, encoding, value):
