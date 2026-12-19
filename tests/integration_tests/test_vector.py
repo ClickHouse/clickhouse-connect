@@ -23,6 +23,14 @@ def module_setup_and_checks(test_client: Client, test_config: TestConfig):
     test_client.command("SET allow_experimental_qbit_type = 1")
 
 
+def test_qbit_dynamic_shared_variant(param_client: Client, call):
+    sql = "SELECT CAST(CAST([1, 2, 3, 4] AS QBit(Float32, 4)) AS Dynamic(max_types=0)) AS d SETTINGS allow_experimental_qbit_type = 1"
+    expected = [1.0, 2.0, 3.0, 4.0]
+    assert call(param_client.query, sql).first_row[0] == expected
+    pytest.importorskip("pandas")
+    assert call(param_client.query_df, sql).iloc[0, 0] == expected
+
+
 def test_qbit_roundtrip_float64(param_client: Client, call, table_context: Callable):
     """Test QBit(Float64) round-trip accuracy with fruit_animal example data"""
 

@@ -93,9 +93,12 @@ DYNAMIC = 0x2B
 CUSTOM = 0x2C
 JSON = 0x30
 TIME64 = 0x34
+QBIT = 0x36
+QBIT_WITH_STRIDE = 0x37
 
 MAX_SUB_SECOND_SCALE = 9
 MAX_FIXED_STRING_SIZE = 0xFFFFFF
+MAX_QBIT_GROUPS = 1024
 # Values of a zero-width type (an empty Tuple) occupy no bytes, so their
 # element counts cannot be validated against the input length.  Bound them
 # separately so a desynced parse fails instead of building an arbitrarily
@@ -177,6 +180,15 @@ class _Node:
             self.zero_width = False
 
 
+class _QBitNode(_Node):
+    __slots__ = ("dimension", "element_type")
+
+    def __init__(self, element_type: ClickHouseType, dimension: int) -> None:
+        super().__init__("qbit")
+        self.element_type = element_type
+        self.dimension = dimension
+
+
 def _scalar(type_name: str) -> _Node:
     return _Node("scalar", ch_type=get_from_name(type_name))
 
@@ -233,6 +245,19 @@ def _read_encoded_type(source: ByteSource, limits: _Limits) -> _Node:
 
     if idx == TIME64:
         return _scaled_temporal("Time64", _read_scale(source))
+
+    if idx in (QBIT, QBIT_WITH_STRIDE):
+        element = SCALAR_TYPE_INDEXES.get(source.read_byte())
+        if element not in ("Int8", "BFloat16", "Float32", "Float64"):
+            raise UnsupportedBinaryTypeError("Invalid QBit element type")
+        dimension = source.read_leb128()
+        if not dimension:
+            raise UnsupportedBinaryTypeError("QBit dimension must be positive")
+        if idx == QBIT_WITH_STRIDE:
+            stride = source.read_leb128()
+            if not stride or dimension % stride or (stride != dimension and stride % 8) or dimension // stride > MAX_QBIT_GROUPS:
+                raise UnsupportedBinaryTypeError(f"Invalid QBit stride {stride} for dimension {dimension}")
+        return _QBitNode(get_from_name(element), dimension)
 
     if idx == ARRAY:
         return _Node("array", child=_read_encoded_type(source, limits))
@@ -373,6 +398,15 @@ def _read_binary_value(source: ByteSource, node: _Node, ctx: QueryContext, limit
         # only appears as SerializationDynamic's encoding of null, handled in
         # _read_self_describing.  Reaching here means the buffer is corrupt.
         raise UnsupportedBinaryTypeError("Nothing values are not serializable")
+
+    if isinstance(node, _QBitNode):
+        # SerializationQBit::serializeBinary writes contiguous elements, even
+        # for a strided vector. Only Native columns use transposed bit planes.
+        count = _read_element_count(source, False, limits, "QBit element")
+        if count != node.dimension:
+            raise UnsupportedBinaryTypeError(f"QBit element count {count} does not match dimension {node.dimension}")
+        values = node.element_type.read_column(source, count, ctx)
+        return values.tolist() if hasattr(values, "tolist") else list(values)
 
     if kind == "array":
         child = _child_of(node)
