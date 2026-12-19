@@ -183,8 +183,9 @@ def decimal_size(prec: int):
     :param prec: Precision of the Decimal in total number of base 10 digits
     :return: Required bit size
     """
-    if prec < 1 or prec > 79:
-        raise ArithmeticError(f"Invalid precision {prec} for ClickHouse Decimal type")
+    max_precision = decimal_prec[256]
+    if not 1 <= prec <= max_precision:
+        raise ArithmeticError(f"Unsupported precision {prec} for ClickHouse Decimal type. Expected 1 to {max_precision}")
     if prec < 10:
         return 32
     if prec < 19:
