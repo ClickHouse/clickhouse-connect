@@ -1,3 +1,5 @@
+import re
+
 from clickhouse_connect.driver.common import unescape_identifier
 
 
@@ -88,6 +90,19 @@ _ENUM_KEY_ESCAPES = str.maketrans(
 # Other escapes the server parser decodes in a quoted string (parseComplexEscapeSequence)
 _ENUM_KEY_PARSE_UNESCAPES = _ENUM_KEY_UNESCAPES | {"a": "\a", "v": "\v", "e": "\x1b", "N": ""}
 _HEX_DIGITS = {char: int(char, 16) for char in "0123456789abcdefABCDEF"}
+_ENUM_RADIX_LABEL = re.compile(r"(?:[xX]'([0-9a-fA-F]*)'|[bB]'([01]*)')")
+_ENUM_RADIX_ORDINAL = re.compile(r"([+-]?)\s*(0[xX][0-9a-fA-F]+(?:_[0-9a-fA-F]+)*|0b[01]+(?:_[01]+)*)")
+
+
+def _parse_enum_ordinal(text: str, original: str) -> int:
+    # A leading zero without a radix prefix still denotes a decimal number.
+    try:
+        return int(text)
+    except ValueError:
+        match = _ENUM_RADIX_ORDINAL.fullmatch(original.strip())
+        if match is None:
+            raise
+        return int(match[1] + match[2], 0)
 
 
 def escape_enum_key(key: str) -> str:
@@ -114,6 +129,7 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     pos = expr.find("(") + 1
     in_key = False
     assigned = False
+    ordinal_start = pos
     key: list[str] = []
     value: list[str] = []
     hex_escape = False
@@ -149,11 +165,28 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
                 pos += 1
             else:
                 key.append(char)
+        elif char in "xXbB" and expr[pos : pos + 1] == "'" and not assigned and not value:
+            literal = _ENUM_RADIX_LABEL.match(expr, pos - 1)
+            if literal is None:
+                raise ValueError("Invalid hexadecimal or binary Enum label")
+            hex_digits, bits = literal.groups()
+            if hex_digits is not None:
+                raw = bytes.fromhex("0" * (len(hex_digits) % 2) + hex_digits)
+            else:
+                # The server omits an all-zero leading partial byte when full bytes follow.
+                partial = len(bits) % 8
+                if len(bits) > 8 and partial and "1" not in bits[:partial]:
+                    bits = bits[partial:]
+                raw = int(bits or "0", 2).to_bytes((len(bits) + 7) // 8, "big")
+            keys.append(raw.decode("utf-8", "surrogateescape"))
+            pos = literal.end()
         elif char == "=":
+            if not assigned:
+                ordinal_start = pos
             assigned = True
         elif char != " ":
             if char in (",", ")"):
-                values.append(int("".join(value)) if value or assigned else None)
+                values.append(_parse_enum_ordinal("".join(value), expr[ordinal_start : pos - 1]) if value or assigned else None)
                 value = []
                 assigned = False
                 if char == ")":

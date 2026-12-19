@@ -35,6 +35,26 @@ def test_parse_enum():
 
 
 @pytest.mark.parametrize(
+    "members, expected",
+    [
+        ("x'61' = 0b101, B'01100010' = -0X10", (("b", "a"), (-16, 5))),
+        ("X'00c3a9' = 010, b'11111111' = +0xB", (("\0\u00e9", "\udcff"), (10, 11))),
+        ("x'', b'00000000'", (("", "\0"), (1, 2))),
+        ("x'abc', b'101010101'", (("\n\udcbc", "\x01U"), (1, 2))),
+        ("b'000000001' = 0x0_5, b'0' = 0b1_10", (("\x01", "\0"), (5, 6))),
+    ],
+)
+def test_enum_radix_literals(members, expected):
+    assert parse_enum(f"Enum16({members})") == expected
+
+
+@pytest.mark.parametrize("member", ["x'6g'", "b'102'", "'a'=0b2", "'a'=0xz", "'a'=0x_5", "'a'=0B101", "'a'=0x1 2", "'a'=0 b101"])
+def test_enum_rejects_invalid_radix_literals(member):
+    with pytest.raises(ValueError):
+        parse_enum(f"Enum8({member})")
+
+
+@pytest.mark.parametrize(
     "expr, expected",
     [
         ("Enum8('a''b' = 1)", (("a'b",), (1,))),
