@@ -137,6 +137,22 @@ def test_format_bind_value_enum(value, expected):
     assert bind_query("SELECT {v:String}", {"v": value})[1] == {"param_v": expected}
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ({"k": 13}, '{"k":13}'),
+        ({"k": 'a "b"'}, r'{"k":"a \\"b\\""}'),
+        ({"k": "a\\b"}, r'{"k":"a\\\\b"}'),
+        ({"k": "a\nb"}, r'{"k":"a\\nb"}'),
+        ({"k": "a'b"}, r"""{"k":"a\'b"}"""),
+    ],
+)
+def test_format_bind_value_json_dict(value, expected):
+    # Escaped like any other top-level string, so the server reads back the JSON text
+    assert format_bind_value(value) == expected
+    assert bind_query("SELECT {v:JSON}", {"v": value})[1] == {"param_v": expected}
+
+
 def test_format_bind_value_map_null():
     original = common.get_setting("dict_parameter_format")
     common.set_setting("dict_parameter_format", "map")
