@@ -123,6 +123,38 @@ def test_named_tuple():
     assert tuple_type.name == "Tuple(`key` Int64, `value` String)"
 
 
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("Decimal", "Decimal(10, 0)"),
+        ("Decimal(9)", "Decimal(9, 0)"),
+        ("Decimal(38)", "Decimal(38, 0)"),
+        ("Decimal(76)", "Decimal(76, 0)"),
+        ("Nullable(Decimal(9))", "Nullable(Decimal(9, 0))"),
+        ("Array(Decimal(18))", "Array(Decimal(18, 0))"),
+        ("DateTime64", "DateTime64(3)"),
+        ("Nullable(DateTime64)", "Nullable(DateTime64(3))"),
+        ("Time64", "Time64(3)"),
+        ("Array(Time64)", "Array(Time64(3))"),
+    ],
+)
+def test_short_type_names(name, expected):
+    """The server fills in the missing precision and scale of these short forms."""
+    assert gfn(name).name == expected
+
+
+def test_short_type_name_defaults():
+    dec_type = gfn("Decimal(9)")
+    assert (dec_type.prec, dec_type.scale, dec_type.byte_size) == (9, 0, 4)
+    dec_type = gfn("Decimal")
+    assert (dec_type.prec, dec_type.scale, dec_type.byte_size) == (10, 0, 8)
+    dt64_type = gfn("DateTime64")
+    assert (dt64_type.scale, dt64_type.tzinfo) == (3, None)
+    assert gfn("Time64").scale == 3
+    assert gfn("Map(String, Decimal)").value_type.name == "Decimal(10, 0)"
+    assert [t.name for t in gfn("Tuple(DateTime64, Int8)").element_types] == ["DateTime64(3)", "Int8"]
+
+
 def test_datetime_fixed_offset_timezone():
     """DateTime('Fixed/UTC+05:30:00') is emitted by ClickHouse servers without IANA tzdb."""
     dt_type = gfn("DateTime('Fixed/UTC+05:30:00')")

@@ -428,8 +428,10 @@ class Decimal(ClickHouseType):
     def build(cls: type["Decimal"], type_def: TypeDef):
         size = cls.dec_size
         if size == 0:
-            prec = type_def.values[0]
-            scale = type_def.values[1]
+            # The server reads Decimal(P) as Decimal(P, 0) and a bare Decimal as Decimal(10, 0)
+            values = type_def.values
+            prec = values[0] if values else 10
+            scale = values[1] if len(values) > 1 else 0
             size = decimal_size(prec)
         else:
             prec = decimal_prec[size]

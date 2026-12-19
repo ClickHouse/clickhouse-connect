@@ -7,6 +7,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- The short type names `Decimal(P)`, `Decimal`, `DateTime64` and `Time64` no longer raise `IndexError` in `column_type_names`, `create_insert_context` and `typed_variant`. They are read as the server reads them: `Decimal(P, 0)`, `Decimal(10, 0)`, `DateTime64(3)` and `Time64(3)`. Closes [#1327](https://github.com/ClickHouse/clickhouse-connect/issues/1327) and [#1331](https://github.com/ClickHouse/clickhouse-connect/issues/1331).
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.
 - An `https://` DSN now selects HTTPS when no `interface` is set. Before, it used plain HTTP unless `secure` was enabled or the port was 443 or 8443. With no port specified, it now defaults to port 8443. If the server only serves plain HTTP, use an `http://` DSN or pass `interface="http"`.
 - HTTP clients now log a warning when TLS options are set on the `http` interface or when `interface="http"` is used with `secure=True` or an `https://` DSN. Boolean `verify` values and `server_host_name` do not trigger the TLS option warning.
