@@ -257,6 +257,8 @@ def _python_codec_tuple_container(ch_type: ClickHouseType) -> bool:
     """
     if isinstance(ch_type, SimpleAggregateFunction):
         ch_type = ch_type.element_type
+        while isinstance(ch_type, SimpleAggregateFunction) and not ch_type.nullable:
+            ch_type = ch_type.element_type
     if ch_type.low_card:
         return False
     if isinstance(ch_type, String):

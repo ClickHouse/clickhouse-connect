@@ -1,7 +1,7 @@
 import logging
 import struct
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1041,6 +1041,60 @@ def test_decode_passes_ambient_timezone_to_decoder(monkeypatch, server_tz, expec
 @pytest.fixture(name="ch_core")
 def ch_core_fixture():
     return pytest.importorskip("_ch_core")
+
+
+@pytest.mark.parametrize(
+    "leaf,values",
+    [
+        ("String", ["user_1", "user_2"]),
+        ("Nullable(String)", ["user_1", None]),
+        ("FixedString(2)", [b"13", b"79"]),
+        ("Date", [date(2024, 1, 2), date(2024, 1, 3)]),
+        ("DateTime", [datetime(2024, 1, 2, 3, 4, 5), datetime(2024, 1, 2, 3, 4, 6)]),
+    ],
+)
+def test_decode_nested_simple_aggregate_column_blocks_keep_containers(ch_core, leaf, values):
+    # A -SimpleState aggregate over a SimpleAggregateFunction column nests the alias.
+    one = f"SimpleAggregateFunction(anyLast, {leaf})"
+    two = f"SimpleAggregateFunction(anyLast, {one})"
+    data = ch_core.encode_native_block(["one", "two"], [one, two], [values, values], len(values), None)
+    result = _RustNativeTransform(strict=True).parse_response(FakeSource([data]), eligible_ctx(streaming=True))
+    with result.column_block_stream as stream:
+        (block,) = list(stream)
+    assert isinstance(block[0], tuple)
+    assert type(block[1]) is type(block[0])
+    assert block[1] == block[0]
+
+
+@pytest.mark.parametrize(
+    "leaf,ticks",
+    [
+        ("Date", [0, 13]),
+        ("Date32", [-25567, 79]),
+        ("DateTime", [0, 13]),
+        ("DateTime64(9)", [1704164645000000001, 13]),
+        ("LowCardinality(Date)", [79, 13, 79]),
+        ("LowCardinality(DateTime)", [1704164645, 13, 1704164645]),
+        ("LowCardinality(Nullable(DateTime))", [1704164645, None, 13]),
+    ],
+)
+@pytest.mark.parametrize("as_pandas", [False, True])
+def test_decode_nested_simple_aggregate_temporal_numpy_matches_python(ch_core, leaf, ticks, as_pandas):
+    np = pytest.importorskip("numpy")
+    if as_pandas and leaf.startswith("LowCardinality"):
+        pytest.skip("pandas dtypes for LowCardinality temporal aliases already differ from the Python codec on main")
+    pd = pytest.importorskip("pandas") if as_pandas else None
+    declared = f"SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, {leaf}))"
+    data = ch_core.encode_native_block(["c0"], [declared], [ticks], len(ticks), None)
+    ctx = eligible_ctx(use_numpy=True, as_pandas=as_pandas)
+    rust = _RustNativeTransform(strict=True).parse_response(FakeSource([data]), ctx)
+    python = NativeTransform.parse_response(bytes_source(data), ctx)
+    if as_pandas:
+        pd.testing.assert_frame_equal(rust.df_result, python.df_result, check_exact=True)
+    else:
+        rust_col, python_col = (arr["c0"] if arr.dtype.names else arr[:, 0] for arr in (rust.np_result, python.np_result))
+        assert rust_col.dtype == python_col.dtype
+        np.testing.assert_array_equal(rust_col, python_col)
 
 
 def test_decode_basic(ch_core):

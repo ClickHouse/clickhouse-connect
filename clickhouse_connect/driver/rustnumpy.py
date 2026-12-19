@@ -802,6 +802,11 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     # rust core's physical_delegate expansion and the Python codec's delegated read.
     if isinstance(ch_type, SimpleAggregateFunction) and not ch_type.low_card:
         ch_type = ch_type.element_type
+    # A -SimpleState aggregate nests the alias. The temporal checks below look through the inner levels;
+    # a Nullable inner level stops the search and keeps the nullable alias handling.
+    leaf = ch_type
+    while isinstance(leaf, SimpleAggregateFunction) and not leaf.low_card and not leaf.nullable:
+        leaf = leaf.element_type
     if isinstance(ch_type, SimpleAggregateFunction) and ch_type.nullable and context.as_pandas:
         physical_type = _numeric_buffer_type(ch_type)
         if physical_type is not None and _np_kind(physical_type) in ("i", "u"):
@@ -815,7 +820,7 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
         if nullable:
             if not context.as_pandas:
                 return _Converter(False, _make_nullable_temporal_numpy_convert(temporal_type))
-            extended = context.use_extended_dtypes and isinstance(ch_type, (Date, DateTimeBase))
+            extended = context.use_extended_dtypes and isinstance(leaf, (Date, DateTimeBase))
             active_tz = context.active_tz(temporal_type.tzinfo) if isinstance(temporal_type, DateTimeBase) else None
             return _Converter(
                 False,
@@ -832,8 +837,8 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
         and ch_type.read_format(context) == "native"
     ):
         return _Converter(False, _make_numeric_dictionary_convert(ch_type, context))
-    if isinstance(ch_type, (Time, Time64)) and not ch_type.low_card:
-        return _Converter(False, _make_time_convert(ch_type, context.as_pandas, context.use_extended_dtypes))
+    if isinstance(leaf, (Time, Time64)) and not leaf.low_card:
+        return _Converter(False, _make_time_convert(leaf, context.as_pandas, context.use_extended_dtypes))
     if isinstance(ch_type, Time) and ch_type.low_card:
         return _Converter(False, _make_low_card_time_convert(ch_type, context.as_pandas))
     if isinstance(ch_type, Interval) and not ch_type.low_card:
@@ -858,10 +863,10 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
         if options.arrow is not None:
             return _Converter(True, _make_string_convert(ch_type, context, pd_dtype))
     if not ch_type.nullable and not ch_type.low_card:
-        if isinstance(ch_type, DateTimeBase):
+        if isinstance(leaf, DateTimeBase) and not leaf.low_card:
             # np_type raises ProgrammingError for DateTime64 precisions outside {0,3,6,9}, matching the Python codec
-            return _Converter(False, _make_datetime_convert(ch_type, context.as_pandas, context.active_tz(ch_type.tzinfo)))
-        if isinstance(ch_type, Date):  # Date32 subclasses Date
+            return _Converter(False, _make_datetime_convert(leaf, context.as_pandas, context.active_tz(leaf.tzinfo)))
+        if isinstance(leaf, Date) and not leaf.low_card:  # Date32 subclasses Date
             return _Converter(False, _make_date_convert(context.as_pandas))
         if not declared_nullable and (ch_type.base_type in _NUMERIC_BUFFER_TYPES or ch_type.base_type in ("Bool", "Boolean")):
             return _Converter(False, _make_numeric_buffer_convert(ch_type))

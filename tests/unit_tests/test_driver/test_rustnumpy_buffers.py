@@ -731,7 +731,14 @@ _NULLABLE_TEMPORAL_CASES = (
 
 
 @pytest.mark.parametrize("type_name,dtype,ticks", _NULLABLE_TEMPORAL_CASES)
-@pytest.mark.parametrize("wrapper", ["Nullable({})", "SimpleAggregateFunction(anyLast, Nullable({}))"])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "Nullable({})",
+        "SimpleAggregateFunction(anyLast, Nullable({}))",
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Nullable({})))",
+    ],
+)
 @pytest.mark.parametrize("as_pandas,extended", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("nulls", ["none", "some", "all"])
 def test_nullable_temporal_buffers(core, monkeypatch, type_name, dtype, ticks, wrapper, as_pandas, extended, nulls):
@@ -761,7 +768,10 @@ def test_nullable_temporal_buffers(core, monkeypatch, type_name, dtype, ticks, w
                 assert type(value) is np.datetime64 and value.dtype == np.dtype(dtype)
                 assert value.astype("int64") == tick
         return
-    timezone = getattr(ch_type.element_type if hasattr(ch_type, "element_type") else ch_type, "tzinfo", None)
+    leaf_type = ch_type
+    while hasattr(leaf_type, "element_type"):
+        leaf_type = leaf_type.element_type
+    timezone = getattr(leaf_type, "tzinfo", None)
     if extended and dtype == "datetime64[D]":
         expected = expected.astype("datetime64[s]")
     if timezone is not None:
@@ -778,7 +788,14 @@ def test_nullable_temporal_buffers(core, monkeypatch, type_name, dtype, ticks, w
 
 
 @pytest.mark.parametrize("type_name,dtype,ticks", _TEMPORAL_CASES)
-@pytest.mark.parametrize("wrapper", ["{}", "SimpleAggregateFunction(anyLast, {})"])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "{}",
+        "SimpleAggregateFunction(anyLast, {})",
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, {}))",
+    ],
+)
 @pytest.mark.parametrize("as_pandas,extended", [(False, False), (True, False), (True, True)])
 def test_temporal_buffers_without_arrow(core, monkeypatch, type_name, dtype, ticks, wrapper, as_pandas, extended):
     np = pytest.importorskip("numpy")
@@ -807,7 +824,14 @@ def test_temporal_buffers_without_arrow(core, monkeypatch, type_name, dtype, tic
 
 
 @pytest.mark.parametrize("type_name,dtype,ticks", _TEMPORAL_CASES[7:])
-@pytest.mark.parametrize("wrapper", ["Nullable({})", "SimpleAggregateFunction(anyLast, Nullable({}))"])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "Nullable({})",
+        "SimpleAggregateFunction(anyLast, Nullable({}))",
+        "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Nullable({})))",
+    ],
+)
 @pytest.mark.parametrize("as_pandas,extended", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("nulls", ["none", "some", "all"])
 def test_nullable_time_buffers(core, monkeypatch, type_name, dtype, ticks, wrapper, as_pandas, extended, nulls):
@@ -988,7 +1012,8 @@ def test_nullable_datetime64_nanosecond_pandas_buffers(core, monkeypatch, wrappe
     monkeypatch.setattr(rustnumpy.options, "arrow", None)
     (result,) = rustnumpy._convert_block(batch, [converter])
     frame = pd.DataFrame({"c0": result})
-    if nulls == "all" and (not extended or wrapper.count("SimpleAggregateFunction") > 1):
+    # A Nullable between alias levels keeps the nullable alias handling, which returns None for an all-NULL block.
+    if nulls == "all" and (not extended or "Nullable(SimpleAggregateFunction" in wrapper):
         assert frame.c0.dtype == np.dtype(object)
         assert frame.c0.tolist() == [None] * len(ticks)
     else:
