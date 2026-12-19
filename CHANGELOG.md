@@ -39,6 +39,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Improvements
 
+- Binding a list or tuple parameter is faster, most of all for long lists of numbers. `format_bind_value` and `format_query_value` ran every type check on each number before falling through to it.
 - With `clickhouse-connect-core` 0.3.0 or later, the Rust codec reads JSON columns faster in `query` results and row and column streams when no value needs shared-data decoding in Python.
 - Added `clickhouse_connect.driver.sqltokens.scan_sql` to identify comments, literals, identifiers, and other lexical spans in SQL text.
 - Query preparation is no longer slow on SQL with many unclosed `{name:` placeholders.

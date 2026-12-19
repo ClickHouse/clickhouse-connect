@@ -7,7 +7,7 @@ import zoneinfo
 from array import array
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from datetime import time as dt_time
-from enum import Enum
+from enum import Enum, IntEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import Mock
 
@@ -135,6 +135,27 @@ def test_format_bind_value_enum(value, expected):
     # A top-level Enum binds like its value, without the quotes of a nested literal
     assert format_bind_value(value) == expected
     assert bind_query("SELECT {v:String}", {"v": value})[1] == {"param_v": expected}
+
+
+class BindIntEnum(IntEnum):
+    CODE = 13
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ([13, -79, 2**70], "[13, -79, 1180591620717411303424]"),
+        ([1.5, 13, float("inf")], "[1.5, 13, inf]"),
+        ((13, 1.5), "(13, 1.5)"),
+        ([True, False], "[True, False]"),
+        ([BindIntEnum.CODE], "[13]"),
+        ([np.int64(13), np.float64(1.5)], "[13, 1.5]"),
+    ],
+)
+def test_format_value_numbers(value, expected):
+    # Subclasses of int and float keep the formatting they had before plain numbers got a shortcut
+    assert format_bind_value(value) == expected
+    assert format_query_value(value) == expected
 
 
 def test_format_bind_value_map_null():
