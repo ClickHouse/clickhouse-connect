@@ -113,8 +113,13 @@ def _parse_connection_params(
         query = parse_qs(parsed.query)
         if "secure" in query:
             raise TypeError("A secure DSN query parameter is unsupported. Use the secure keyword instead.")
+        # compress and compression name one option, so an explicit value for either outranks both DSN spellings
+        explicit_compress = any(kwargs.get(name) is not None for name in ("compress", "compression"))
         for k, v in query.items():
-            kwargs[k] = v[0]
+            if k in ("compress", "compression") and explicit_compress:
+                continue
+            if kwargs.get(k) is None:
+                kwargs[k] = v[0]
     use_tls = _parse_bool_option("secure", secure, default=False)
     if interface in ("tcp", "tcps") and generic_args and "secure" in generic_args:
         generic_secure = _parse_bool_option("secure", generic_args["secure"], default=False)
