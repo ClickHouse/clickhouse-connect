@@ -258,6 +258,20 @@ def test_executemany_preserves_operation_and_each_parameter_row(operation, rows)
     client.insert.assert_not_called()
 
 
+def test_executemany_gives_each_parameter_set_its_own_deduplication_token():
+    client = Mock()
+    client.query.return_value = create_mock_query_result([])
+    cursor = Cursor(client)
+    settings = {"insert_deduplication_token": "tok", "max_threads": 2}
+
+    cursor.executemany("INSERT INTO t (id) VALUES (%s)", [(1,), (2,), (3,)], settings=settings)
+
+    sent = [call.kwargs["settings"] for call in client.query.call_args_list]
+    assert [s["insert_deduplication_token"] for s in sent] == ["tok", "tok_1", "tok_2"]
+    assert all(s["max_threads"] == 2 for s in sent)
+    assert settings == {"insert_deduplication_token": "tok", "max_threads": 2}
+
+
 def test_executemany_native_projects_ordered_mapping_keys_and_settings():
     client, _ = _mock_insert_client(written_rows=2)
     cursor = Cursor(client)
