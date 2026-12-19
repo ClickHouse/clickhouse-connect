@@ -12,6 +12,12 @@ from clickhouse_connect.driver.exceptions import DatabaseError, DataError
 from tests.integration_tests.conftest import TestConfig, nullable_tuple_settings
 
 
+def test_multibyte_column_count(param_client: Client, call):
+    columns = ", ".join(f"{i} AS c{i}" for i in range(128))
+    result = call(param_client.query, f"SELECT {columns}")
+    assert result.result_rows == [tuple(range(128))]
+
+
 def test_tuple_keyword_field(param_client: Client, call):
     result = call(param_client.query, "SELECT CAST(tuple(13), 'Tuple(values UInt8)')")
     assert result.result_rows == [({"values": 13},)]

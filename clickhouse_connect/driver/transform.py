@@ -82,16 +82,24 @@ class NativeTransform:
         def get_block():
             nonlocal block_num, preserve_object_rows
             result_block = []
+            reading_header = True
             try:
                 try:
-                    if context.block_info:
-                        source.read_bytes(8)
-                    num_cols = source.read_leb128()
+                    # Only EOF before the first byte of a block is a normal end of the result.
+                    first_byte = source.read_byte()
                 except StreamCompleteException:
                     error_msg = extract_source_error(tagged_only=True)
                     if error_msg:
                         raise stream_failure(error_msg) from None
                     return None
+                if context.block_info:
+                    source.read_bytes(7)  # remaining BlockInfo bytes
+                    num_cols = source.read_leb128()
+                elif first_byte & 0x80:
+                    num_cols = (first_byte & 0x7F) | (source.read_leb128() << 7)
+                else:
+                    num_cols = first_byte
+                reading_header = False
                 num_rows = source.read_leb128()
                 for col_num in range(num_cols):
                     orig_name = source.read_leb128_str()
@@ -120,7 +128,7 @@ class NativeTransform:
                 if isinstance(ex, StreamCompleteException):
                     # We ran out of data before it was expected, this could be ClickHouse reporting an error
                     # in the response
-                    error_msg = extract_source_error()
+                    error_msg = extract_source_error(require_error_code=reading_header)
                     if error_msg:
                         raise stream_failure(error_msg) from None
                     raise StreamFailureError("Stream ended unexpectedly (connection closed by server)") from ex

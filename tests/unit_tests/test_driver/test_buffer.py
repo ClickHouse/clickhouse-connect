@@ -29,6 +29,25 @@ _SCRUBBED_STREAM_ERROR_MESSAGE = (
 )
 
 
+@pytest.mark.parametrize("cls", [PyResponseBuffer, CResponseBuffer])
+@pytest.mark.parametrize("block_info", [False, True])
+def test_native_block_header_eof(cls, block_info):
+    context = QueryContext()
+    context.block_info = block_info
+    prefix = bytes.fromhex("01 00 02 ff ff ff ff 00") if block_info else b""
+    # A complete block with a two-byte column count, one row, and 128 UInt8 columns.
+    header = prefix + b"\x80\x01"
+    block = header + b"\x01" + b"".join(b"\x01x\x05UInt8" + bytes([i]) for i in range(128))
+    source = bytes_source(block, cls=cls)
+    assert NativeTransform.parse_response(source, context).result_rows == [tuple(range(128))]
+
+    # The next block has a two-byte column count (128). Only EOF before its first byte is clean.
+    for cut in range(1, len(header)):
+        source = bytes_source(block + header[:cut], chunk_size=1, cls=cls)
+        with pytest.raises(StreamFailureError, match="Stream ended unexpectedly"):
+            _ = NativeTransform.parse_response(source, context).result_rows
+
+
 def test_gen_and_exception_tag_exposed():
     class Source:
         def __init__(self):
@@ -359,13 +378,10 @@ def test_incomplete_block_server_error_exposes_metadata():
     class IncompleteSource:
         last_message = _STREAM_ERROR_MESSAGE.encode()
 
-        def __init__(self):
-            self.calls = 0
+        def read_byte(self):
+            return 1
 
         def read_leb128(self):
-            self.calls += 1
-            if self.calls == 1:
-                return 1
             raise StreamCompleteException
 
         def close(self):
@@ -382,7 +398,7 @@ def test_transport_failure_server_error_exposes_metadata():
     class FailedSource:
         last_message = _STREAM_ERROR_MESSAGE.encode()
 
-        def read_leb128(self):
+        def read_byte(self):
             raise OperationalError("transport failed")
 
         def close(self):
@@ -399,7 +415,7 @@ def test_transport_failure_malformed_server_metadata_stays_none():
     class FailedSource:
         last_message = b"Code: invalid. DB::Exception: malformed metadata"
 
-        def read_leb128(self):
+        def read_byte(self):
             raise OperationalError("transport failed")
 
         def close(self):
@@ -416,7 +432,7 @@ def test_transport_failure_with_native_last_message_does_not_leak_binary_data():
     class FailedSource:
         last_message = b"\xff" * 80
 
-        def read_leb128(self):
+        def read_byte(self):
             raise OperationalError("transport failed")
 
         def close(self):
@@ -447,7 +463,7 @@ def test_transport_failure_after_result_data_uses_connection_drop_message(client
         # The buffered chunk holds Native result data received before the connection dropped.
         last_message = bytes(range(256)) * 4
 
-        def read_leb128(self):
+        def read_byte(self):
             raise transport_error
 
         def close(self):
@@ -474,7 +490,7 @@ def test_existing_stream_failure_preserves_identity_and_metadata():
         def __init__(self):
             self.closed = False
 
-        def read_leb128(self):
+        def read_byte(self):
             raise original
 
         def close(self):
@@ -495,7 +511,7 @@ def test_scrub_mode_ignores_code_marker_outside_error_window():
     class FailedSource:
         last_message = b"Code: 395. " + (b"x" * 1100) + b"private_row=user_1"
 
-        def read_leb128(self):
+        def read_byte(self):
             raise OperationalError("transport failed")
 
         def close(self):
@@ -514,13 +530,10 @@ def test_stream_complete_without_server_error_uses_connection_drop_message(mode)
     class ShortSource:
         last_message = b""
 
-        def __init__(self):
-            self.calls = 0
+        def read_byte(self):
+            return 1
 
         def read_leb128(self):
-            self.calls += 1
-            if self.calls == 1:
-                return 1
             raise StreamCompleteException
 
         def close(self):
@@ -540,7 +553,7 @@ def test_read_failure_without_server_error_uses_connection_drop_message(mode):
     class FailedSource:
         last_message = b""
 
-        def read_leb128(self):
+        def read_byte(self):
             raise OperationalError("transport failed with no server message")
 
         def close(self):
