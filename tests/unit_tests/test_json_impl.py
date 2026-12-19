@@ -1,4 +1,7 @@
 import json
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import UUID
 
 import pytest
 
@@ -74,3 +77,26 @@ def test_set_json_library(library):
         assert json_impl.any_to_json is json_impl._to_json[library]
     finally:
         json_impl.any_to_json = previous
+
+
+# The three encoders do not agree on every one of these types: orjson formats
+# datetime itself with the RFC 3339 "T" separator, and ujson writes Decimal as a
+# number. The default handler only decides the types an encoder hands to it, so
+# the expectations are per encoder rather than one shared set.
+@pytest.mark.parametrize(
+    "library, datetime_text, decimal_value",
+    [
+        ("python", "2020-01-02 03:04:05", "3.5"),
+        ("orjson", "2020-01-02T03:04:05", "3.5"),
+        ("ujson", "2020-01-02 03:04:05", 3.5),
+    ],
+)
+def test_json_datetime_date_decimal_uuid_values(library, datetime_text, decimal_value):
+    if library != "python":
+        pytest.importorskip(library)
+    serialize = json_impl._to_json[library]
+    assert json.loads(serialize({"d": datetime(2020, 1, 2, 3, 4, 5)})) == {"d": datetime_text}
+    assert json.loads(serialize({"d": datetime(2020, 1, 2, 3, 4, 5, 123456)})) == {"d": datetime_text + ".123456"}
+    assert json.loads(serialize({"d": date(2020, 1, 2)})) == {"d": "2020-01-02"}
+    assert json.loads(serialize({"d": Decimal("3.5")})) == {"d": decimal_value}
+    assert json.loads(serialize({"d": UUID(int=1)})) == {"d": "00000000-0000-0000-0000-000000000001"}
