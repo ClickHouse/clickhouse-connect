@@ -443,8 +443,9 @@ class CommandRequestPlan:
     """A shaped HTTP command request, ready for a transport to send.
 
     payload is the request body (the bound command itself, or user data with
-    the command moved to the query URL parameter); form_files holds
-    external-data file fields.
+    the command moved to the query URL parameter); form_values holds the
+    command and its bind parameters when they are form encoded; form_files
+    holds external-data file fields.
     """
 
     params: dict[str, str]
@@ -452,6 +453,7 @@ class CommandRequestPlan:
     method: str
     payload: str | bytes | None = None
     form_files: dict[str, Any] | None = None
+    form_values: dict[str, Any] | None = None
 
 
 def plan_command_request(
@@ -461,6 +463,7 @@ def plan_command_request(
     external_data: ExternalData | None,
     runtime: QueryRuntime,
     transport_settings: dict[str, str] | None,
+    form_encode_query_params: bool = False,
 ) -> CommandRequestPlan:
     """Shape an already-bound command into an HTTP request plan."""
     # Settings go in first so the structural request parameters below (bind params, external
@@ -469,8 +472,20 @@ def plan_command_request(
     if runtime.database:
         params["database"] = runtime.database
     params.update(runtime.settings)
-    params.update(bind_params)
     headers: dict[str, Any] = {}
+    # Command data is the request body, so the command and its bind parameters stay in the
+    # URL in that case. Otherwise follow the same form encoding rules as queries. A binary
+    # bound command stays the request body.
+    if isinstance(bound_cmd, str) and bound_cmd and not data and use_form_encoding(bound_cmd, bind_params, form_encode_query_params):
+        form_values: dict[str, Any] = {"query": bound_cmd}
+        form_values.update(bind_params)
+        form_files = None
+        if external_data:
+            params.update(external_data.query_params)
+            form_files = external_data.form_data
+        headers = dict_copy(headers, transport_settings)
+        return CommandRequestPlan(params, headers, "POST", form_files=form_files, form_values=form_values)
+    params.update(bind_params)
     payload: str | bytes | None = None
     form_files = None
     if external_data:

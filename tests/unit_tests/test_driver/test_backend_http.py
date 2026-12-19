@@ -414,6 +414,58 @@ class TestCommandPlan:
         result = command_plan(data="1\n", transport_settings={"X-Custom": "v"})
         assert result.headers == {"Content-Type": "text/plain; charset=utf-8", "X-Custom": "v"}
 
+    def test_form_encoded_when_requested(self):
+        result = command_plan("SELECT {x:UInt32}", bind_params={"param_x": "7"}, form_encode_query_params=True)
+        assert result.form_values == {"query": "SELECT {x:UInt32}", "param_x": "7"}
+        assert result.payload is None
+        assert result.form_files is None
+        assert result.params == {"database": "db1", "max_threads": "4"}
+        assert result.method == "POST"
+
+    def test_large_bind_params_form_encoded_by_default(self):
+        bind_params = {"param_ids": "[" + ",".join(str(i) for i in range(3000)) + "]"}
+        assert len(bind_params["param_ids"]) > MAX_URL_BIND_PARAM_LENGTH
+        result = command_plan("INSERT INTO t SELECT * FROM s WHERE id IN {ids:Array(UInt64)}", bind_params=bind_params)
+        assert result.form_values["param_ids"] == bind_params["param_ids"]
+        assert "param_ids" not in result.params
+        assert result.payload is None
+
+    def test_small_bind_params_stay_in_url_by_default(self):
+        result = command_plan("SELECT {x:UInt32}", bind_params={"param_x": "7"})
+        assert result.form_values is None
+        assert result.params["param_x"] == "7"
+        assert result.payload == "SELECT {x:UInt32}"
+
+    def test_data_keeps_bind_params_in_url(self):
+        result = command_plan("INSERT INTO t FORMAT CSV", bind_params={"param_x": "7"}, data="1\n", form_encode_query_params=True)
+        assert result.form_values is None
+        assert result.params["param_x"] == "7"
+        assert result.params["query"] == "INSERT INTO t FORMAT CSV"
+        assert result.payload == b"1\n"
+
+    def test_form_encoded_with_external_data(self):
+        external = make_external_data()
+        result = command_plan(
+            "SELECT count() FROM f1 WHERE id > {x:UInt32}",
+            bind_params={"param_x": "1"},
+            external_data=external,
+            form_encode_query_params=True,
+        )
+        assert result.form_values == {"query": "SELECT count() FROM f1 WHERE id > {x:UInt32}", "param_x": "1"}
+        assert result.form_files is external.form_data
+        assert result.params == {"database": "db1", "max_threads": "4", "_f1_format": "CSV", "_f1_structure": "id UInt32"}
+        assert result.payload is None
+
+    def test_binary_bound_command_is_not_form_encoded(self):
+        result = command_plan(b"SELECT \x00", form_encode_query_params=True)
+        assert result.form_values is None
+        assert result.payload == b"SELECT \x00"
+
+    def test_transport_settings_merge_into_form_headers(self):
+        result = command_plan("SELECT 1", form_encode_query_params=True, transport_settings={"X-Custom": "v"})
+        assert result.form_values == {"query": "SELECT 1"}
+        assert result.headers == {"X-Custom": "v"}
+
 
 class TestDataInsertPlan:
     def make_insert_context(self, compression=None, transport_settings=None):
@@ -668,6 +720,35 @@ class TestRawExecuteFlags:
         assert await backend.execute_raw_stream("SELECT 1", {}, None, RUNTIME, None) is response
         _, kwargs = backend.request.call_args
         assert kwargs == {"headers": {}, "files": None, "stream": True, "server_wait": False, "retries": 2, "retryable": True}
+
+
+class TestCommandFormEncoding:
+    """Both HTTP backends send a form-encoded command as multipart fields."""
+
+    def test_sync_execute_command(self):
+        backend = make_sync_backend()
+        backend.form_encode_query_params = True
+        backend.request = Mock(return_value=SimpleNamespace(data=b"7\n", headers={}))
+        result = backend.execute_command("SELECT {x:UInt32}", {"param_x": "7"}, None, None, RUNTIME, None)
+        assert result.body == b"7\n"
+        args, kwargs = backend.request.call_args
+        assert args == (None, {"database": "db1", "max_threads": "4"}, {}, "POST")
+        assert kwargs["fields"] == {"query": "SELECT {x:UInt32}", "param_x": "7"}
+        assert kwargs["retryable"] is True
+
+    @pytest.mark.asyncio
+    async def test_async_execute_command(self):
+        backend = make_async_backend()
+        backend.form_encode_query_params = True
+        response = SimpleNamespace(read=AsyncMock(return_value=b"7\n"), headers={})
+        backend.request = AsyncMock(return_value=response)
+        result = await backend.execute_command("SELECT {x:UInt32}", {"param_x": "7"}, None, None, RUNTIME, None)
+        assert result.body == b"7\n"
+        args, kwargs = backend.request.call_args
+        assert args == (None, {"database": "db1", "max_threads": "4"}, {})
+        assert kwargs["files"] == {"query": (None, "SELECT {x:UInt32}"), "param_x": (None, "7")}
+        assert kwargs["method"] == "POST"
+        assert kwargs["retryable"] is True
 
 
 class TestSyncFieldsMerge:

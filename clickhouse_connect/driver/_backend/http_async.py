@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from aiohttp.tracing import Trace
 
     from clickhouse_connect.driver._backend.contracts import AsyncBackend
-    from clickhouse_connect.driver._backend.httpcommon import QueryRequestPlan
+    from clickhouse_connect.driver._backend.httpcommon import CommandRequestPlan, QueryRequestPlan
     from clickhouse_connect.driver.external import ExternalData
     from clickhouse_connect.driver.insert import InsertContext
     from clickhouse_connect.driver.query import QueryContext
@@ -97,7 +97,7 @@ def _plan_files(plan: QueryRequestPlan) -> dict[str, Any] | None:
     return files
 
 
-def _plan_raw_files(plan: QueryRequestPlan) -> dict[str, Any] | None:
+def _plan_raw_files(plan: QueryRequestPlan | CommandRequestPlan) -> dict[str, Any] | None:
     """Merge a raw-query plan's form parts into aiohttp files. Unlike
     _plan_files, the wrapped text parts come first (a bytes query is decoded,
     not str()-coerced), followed by external file parts."""
@@ -618,15 +618,16 @@ class HttpAsyncBackend:
         transport_settings: dict[str, str] | None,
     ) -> CommandExecution:
         """Execute an already-bound command, returning its decompressed body and summary."""
-        plan = plan_command_request(bound_cmd, bind_params, data, external_data, runtime, transport_settings)
+        plan = plan_command_request(bound_cmd, bind_params, data, external_data, runtime, transport_settings, self.form_encode_query_params)
+        files = _plan_raw_files(plan)
         response = await self.request(
             plan.payload,
             plan.params,
             plan.headers,
-            files=plan.form_files,
+            files=files,
             method=plan.method,
             server_wait=False,
-            retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.client_settings, plan.form_files),
+            retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.client_settings, files),
         )
         try:
             body = await self._read_body(response)
