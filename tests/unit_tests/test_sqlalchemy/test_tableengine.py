@@ -192,3 +192,17 @@ def test_build_engine_clause_keyword_followed_by_paren():
     engine = engines.build_engine("MergeTree ORDER BY(a, b) SETTINGS index_granularity = 8192")
     assert engine is not None
     assert engine._orig_kwargs["order_by"] == "(a, b)"
+
+
+# str.upper() makes "ß" longer ("SS"), which must not move the clause offsets.
+@pytest.mark.parametrize(
+    "clause_sql, expected",
+    [
+        ("PARTITION BY concat('ßß', s) ORDER BY id", {"partition_by": "concat('ßß', s)", "order_by": "id"}),
+        ("ORDER BY (`straße`, id) TTL d + toIntervalDay(1)", {"order_by": "(`straße`, id)", "ttl": "d + toIntervalDay(1)"}),
+    ],
+)
+def test_build_engine_clauses_after_non_ascii_text(clause_sql, expected):
+    engine = engines.build_engine(f"MergeTree {clause_sql} SETTINGS index_granularity = 4096")
+    assert engine is not None
+    assert engine._orig_kwargs == {**expected, "settings": {"index_granularity": 4096}}

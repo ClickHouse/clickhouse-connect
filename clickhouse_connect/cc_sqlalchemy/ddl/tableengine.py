@@ -11,7 +11,7 @@ from sqlalchemy.sql.elements import ClauseElement, ColumnElement, TextClause
 from sqlalchemy.sql.schema import SchemaItem
 
 from clickhouse_connect.cc_sqlalchemy._schema import validate_setting_name
-from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import split_top_level, walk_sql
+from clickhouse_connect.cc_sqlalchemy.sql.sqlparse import _ASCII_UPPER, split_top_level, walk_sql
 from clickhouse_connect.driver.binding import _decode_ch_string_literal, _format_identifier, format_str, quote_identifier
 from clickhouse_connect.driver.common import unescape_identifier
 from clickhouse_connect.driver.parser import parse_callable
@@ -598,7 +598,7 @@ def _parse_positional_engine_args(full_engine: str, engine_cls: type["TableEngin
 
 def _find_clause_markers(sql: str) -> list[tuple[int, str]]:
     markers = []
-    upper_sql = sql.upper()
+    upper_sql = sql.translate(_ASCII_UPPER)
     for i, _char, depth in walk_sql(sql):
         if depth != 0 or (i > 0 and not sql[i - 1].isspace()):
             continue
