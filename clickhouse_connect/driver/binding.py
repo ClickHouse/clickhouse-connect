@@ -1373,6 +1373,10 @@ def format_query_value(value: Any, server_tz: tzinfo | None = timezone.utc):
         return "NULL"
     if isinstance(value, str):
         return format_str(value)
+    # Plain numbers match none of the checks below, and a long list would pay for all of them per element.
+    value_type = type(value)
+    if value_type is int or value_type is float:
+        return value
     if isinstance(value, (bytes, bytearray)):
         return f"'{escape_bytes(value)}'"
     if isinstance(value, DT64Param):
@@ -1418,10 +1422,6 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
     :param top_level: Flag for top level for nested structures
     :return: Literal string for python value
     """
-
-    def recurse(x):
-        return format_bind_value(x, server_tz, False)
-
     if value is None:
         # Top-level NULL bind parameters use the escaped-text sentinel. Nested
         # container elements are parsed as SQL literals and must use NULL.
@@ -1431,6 +1431,10 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
             # At the top levels, strings must not be surrounded by quotes
             return escape_str(value)
         return format_str(value)
+    # Plain numbers match none of the checks below, and a long list would pay for all of them per element.
+    value_type = type(value)
+    if value_type is int or value_type is float:
+        return str(value)
     if isinstance(value, (bytes, bytearray)):
         if top_level:
             return escape_bytes(value)
@@ -1454,13 +1458,13 @@ def format_bind_value(value: Any, server_tz: tzinfo | None = timezone.utc, top_l
             return val
         return f"'{val}'"
     if isinstance(value, list):
-        return f"[{', '.join(recurse(x) for x in value)}]"
+        return f"[{', '.join(format_bind_value(x, server_tz, False) for x in value)}]"
     if isinstance(value, tuple):
-        return f"({', '.join(recurse(x) for x in value)})"
+        return f"({', '.join(format_bind_value(x, server_tz, False) for x in value)})"
     if isinstance(value, dict):
         if common.get_setting("dict_parameter_format") == "json":
             return any_to_json(value).decode()
-        pairs = [recurse(k) + ":" + recurse(v) for k, v in value.items()]
+        pairs = [format_bind_value(k, server_tz, False) + ":" + format_bind_value(v, server_tz, False) for k, v in value.items()]
         return f"{{{', '.join(pairs)}}}"
     if isinstance(value, Enum):
         return format_bind_value(value.value, server_tz, top_level)
