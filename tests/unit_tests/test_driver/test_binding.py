@@ -296,6 +296,19 @@ def test_binding_structure_gate_matches_actual_bind_mode():
     )
 
 
+def test_binding_structure_gate_scans_only_queries_with_percent(monkeypatch):
+    scanner = Mock(wraps=binding._server_bind_matches)
+    monkeypatch.setattr(binding, "_server_bind_matches", scanner)
+
+    assert _binding_keeps_query_structure("SELECT 'a', {value:UInt8}", {"value": 13}) is True
+    assert _binding_keeps_query_structure("SELECT '{value:UInt8}'", {"value": 13}) is True
+    scanner.assert_not_called()
+
+    assert _binding_keeps_query_structure("SELECT '%', {value:UInt8}", {"value": 13}) is True
+    assert _binding_keeps_query_structure("SELECT '{value:UInt8}', %(value)s", {"value": 13}) is False
+    assert scanner.call_count == 2
+
+
 @pytest.mark.parametrize(
     "query, expected",
     [
