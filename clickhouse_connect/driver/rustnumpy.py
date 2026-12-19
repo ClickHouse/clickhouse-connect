@@ -454,6 +454,8 @@ def _make_time_convert(
         values, null_count = _temporal_buffer_values(col_batch, index, dtype)
         if not ch_type.nullable:
             return values
+        if as_pandas and not use_extended_dtypes and null_count == len(values):
+            return [None] * len(values)
         if as_pandas:
             return values.astype("timedelta64[ns]", copy=False) if nullable_pandas_ns else values
         # list() preserves NumPy scalars and nanoseconds in nullable object output.
@@ -535,7 +537,7 @@ def _make_array_time_convert(leaf: Time | Time64, depth: int, context: QueryCont
     return convert
 
 
-def _make_low_card_time_convert(ch_type: Time, as_pandas: bool) -> BlockConverter:
+def _make_low_card_time_convert(ch_type: Time, as_pandas: bool, use_extended_dtypes: bool = False) -> BlockConverter:
     dtype = options.np.dtype("timedelta64[s]")
     nat = options.np.timedelta64("NaT", "s")
 
@@ -558,6 +560,8 @@ def _make_low_card_time_convert(ch_type: Time, as_pandas: bool) -> BlockConverte
                 null_count += column.null_count
             chunks.append(dictionary[indices])
         values = _join_chunks(chunks, dtype)
+        if as_pandas and not use_extended_dtypes and ch_type.nullable and null_count == len(values):
+            return [None] * len(values)
         if as_pandas or not ch_type.nullable:
             return values
         if null_count * 3 > len(values):
@@ -835,7 +839,7 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     if isinstance(ch_type, (Time, Time64)) and not ch_type.low_card:
         return _Converter(False, _make_time_convert(ch_type, context.as_pandas, context.use_extended_dtypes))
     if isinstance(ch_type, Time) and ch_type.low_card:
-        return _Converter(False, _make_low_card_time_convert(ch_type, context.as_pandas))
+        return _Converter(False, _make_low_card_time_convert(ch_type, context.as_pandas, context.use_extended_dtypes))
     if isinstance(ch_type, Interval) and not ch_type.low_card:
         if not ch_type.nullable:
             # Nullable(SimpleAggregateFunction(anyLast, Interval)) unwraps to a plain Interval whose column carries nulls.
