@@ -73,6 +73,11 @@ def _classify_request_read_only(data: Any, params: Mapping[str, Any], fields: Ma
     return _query_is_read_only(query) if isinstance(query, (str, bytes)) and query else None
 
 
+def _has_query_case_variant(*mappings: Mapping[str, Any]) -> bool:
+    """The server reads the query URL parameter in any letter case, so QUERY or Query can also carry SQL."""
+    return any(key != "query" and key.lower() == "query" for mapping in mappings for key in mapping)
+
+
 def _read_request_retryable(
     retryable: bool,
     data: Any,
@@ -81,6 +86,8 @@ def _read_request_retryable(
     fields: Mapping[str, Any] | None = None,
 ) -> bool:
     """Recheck read eligibility when HTTP fields can replace or prefix the SQL."""
+    if retryable and _has_query_case_variant(params, client_params):
+        return False
     if retryable and (fields or params.get("query") or client_params.get("query")):
         return _request_is_read_only(data, {**client_params, **params}, fields)
     return retryable

@@ -126,7 +126,20 @@ def test_known_readonly_drop_action_drops(client_with_settings, caplog):
 
 @pytest.mark.parametrize(
     "reserved",
-    ["query", "user", "password", "default_format", "stacktrace", "close_session", "param_id", "param_"],
+    [
+        "query",
+        "user",
+        "password",
+        "default_format",
+        "stacktrace",
+        "close_session",
+        "param_id",
+        "param_",
+        "QUERY",
+        "Query",
+        "User",
+        "PARAM_id",
+    ],
 )
 def test_reserved_transport_name_raises(client_with_settings, reserved):
     """Reserved HTTP request parameters are never forwarded as settings, even when unknown.
