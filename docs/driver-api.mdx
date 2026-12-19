@@ -667,10 +667,10 @@ summary = client.command(
 )
 print(summary.query_id())
 
-# Show table definition
-result = client.command("SHOW CREATE TABLE test_command")
-print(result)
-# Output:
+# Use query() to preserve line breaks in the table definition.
+result = client.query("SHOW CREATE TABLE test_command")
+print(result.result_rows[0][0])
+# Example output (table settings omitted):
 # CREATE TABLE default.test_command
 # (
 #     `col_1` String,
