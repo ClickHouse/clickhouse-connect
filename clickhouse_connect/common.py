@@ -19,7 +19,7 @@ def version() -> str:
 
 
 def format_error(msg: str) -> str:
-    max_size = _common_settings["max_error_size"].value
+    max_size = get_setting("max_error_size")
     if max_size:
         return msg[:max_size]
     return msg
