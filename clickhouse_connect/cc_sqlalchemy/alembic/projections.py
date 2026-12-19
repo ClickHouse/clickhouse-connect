@@ -30,9 +30,10 @@ from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_CLOSE_PAREN,
     _SQL_TOKEN_INVALID,
     _SQL_TOKEN_OPEN_PAREN,
-    _SQL_TOKEN_TRIVIA,
     _SQL_TOKEN_WORD,
+    _SQL_TRIVIA,
     _next_sql_token,
+    _SqlScanState,
 )
 
 logger: logging.Logger = logging.getLogger("alembic.autogenerate.compare.clickhouse_projections")
@@ -159,11 +160,12 @@ def _normalize_function_names(query: str, names: tuple[dict[str, str], dict[str,
     index = 0
     previous: tuple[int, int, int] | None = None
     qualified = False
+    scan_state = _SqlScanState({})
     while index < len(query):
-        kind, end = _next_sql_token(query, index, {})
+        kind, end = _next_sql_token(query, index, scan_state)
         if kind == _SQL_TOKEN_INVALID:
             raise ValueError("Cannot tokenize the server's formatted projection definition")
-        if kind == _SQL_TOKEN_TRIVIA:
+        if kind in _SQL_TRIVIA:
             index = end
             continue
         if kind == _SQL_TOKEN_OPEN_PAREN and previous is not None and previous[0] == _SQL_TOKEN_WORD and not qualified:
@@ -187,8 +189,9 @@ def _projection_body(formatted: str) -> tuple[list[str], str]:
     depth = 0
     start = stop = None
     index = 0
+    scan_state = _SqlScanState({})
     while index < len(formatted):
-        kind, end = _next_sql_token(formatted, index, {})
+        kind, end = _next_sql_token(formatted, index, scan_state)
         if kind == _SQL_TOKEN_INVALID:
             raise ValueError("Cannot tokenize the server's formatted projection definition")
         if kind == _SQL_TOKEN_OPEN_PAREN:

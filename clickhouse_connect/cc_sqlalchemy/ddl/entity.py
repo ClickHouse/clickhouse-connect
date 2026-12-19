@@ -1,4 +1,4 @@
-"""Metadata declarations for ClickHouse views, materialized views, and SQL functions."""
+"""Metadata declarations for ClickHouse databases, views, materialized views, and SQL functions."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import TableEngine
 
 _ENTITY_INFO_KEY = "clickhousedb_entities"
-_EntityKey: TypeAlias = tuple[Literal["view", "materialized_view", "function"], str | None, str]
+_EntityKey: TypeAlias = tuple[Literal["view", "materialized_view", "function", "database"], str | None, str]
 
 
 def _view_columns(columns: Sequence[Column[Any]] | None) -> tuple[Column[Any], ...] | None:
@@ -59,6 +59,21 @@ def _validate_mv_storage(
         raise ValueError("refresh must be a ClickHouseRefresh")
     if engine is not None and not (isinstance(engine, TableEngine) or isinstance(engine, str) and engine.strip()):
         raise ValueError("engine must be a TableEngine or a non-empty string")
+
+
+@dataclass(frozen=True)
+class ClickHouseDatabase:
+    """A database with an optional SQL engine expression and comment."""
+
+    name: str
+    engine: str | None = None
+    comment: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("database name must be a non-empty string")
+        if self.engine is not None and (not isinstance(self.engine, str) or not self.engine.strip()):
+            raise ValueError("database engine must be a non-empty string or None")
 
 
 @dataclass(frozen=True)
@@ -130,11 +145,13 @@ def _dependencies(entities: Sequence[ClickHouseEntity]) -> tuple[ClickHouseEntit
     return result
 
 
-def _entity_key(entity: ClickHouseEntity) -> _EntityKey:
+def _entity_key(entity: ClickHouseEntity | ClickHouseDatabase) -> _EntityKey:
     if isinstance(entity, ClickHouseView):
         return "view", entity.schema, entity.name
     if isinstance(entity, ClickHouseMaterializedView):
         return "materialized_view", entity.schema, entity.name
+    if isinstance(entity, ClickHouseDatabase):
+        return "database", None, entity.name
     return "function", None, entity.name
 
 
@@ -143,10 +160,12 @@ def _mv_options(entity: ClickHouseMaterializedView) -> tuple[object, ...]:
     return entity.to_table, entity.to_schema, engine, entity.refresh, entity.empty, entity.comment
 
 
-def _entities_match(left: ClickHouseEntity | None, right: ClickHouseEntity) -> bool:
+def _entities_match(left: ClickHouseEntity | ClickHouseDatabase | None, right: ClickHouseEntity | ClickHouseDatabase) -> bool:
     if left is right or left == right:
         return True
     if left is None or _entity_key(left) != _entity_key(right):
+        return False
+    if isinstance(left, ClickHouseDatabase) or isinstance(right, ClickHouseDatabase):
         return False
     if len(left.depends_on) != len(right.depends_on) or not all(
         _entities_match(old, new) for old, new in zip(left.depends_on, right.depends_on)
@@ -173,11 +192,11 @@ def _entities_match(left: ClickHouseEntity | None, right: ClickHouseEntity) -> b
     ]
 
 
-def register_entities(metadata: MetaData, entities: Iterable[ClickHouseEntity]) -> None:
+def register_entities(metadata: MetaData, entities: Iterable[ClickHouseEntity | ClickHouseDatabase]) -> None:
     """Register entities for Alembic autogenerate. MetaData.create_all does not create them."""
-    registry: dict[_EntityKey, ClickHouseEntity] = dict(metadata.info.get(_ENTITY_INFO_KEY, {}))
+    registry: dict[_EntityKey, ClickHouseEntity | ClickHouseDatabase] = dict(metadata.info.get(_ENTITY_INFO_KEY, {}))
     for entity in entities:
-        if not isinstance(entity, ClickHouseEntity):
+        if not isinstance(entity, ClickHouseEntity | ClickHouseDatabase):
             raise TypeError("entities must contain ClickHouse entity objects")
         key = _entity_key(entity)
         kind, schema, name = key
@@ -189,6 +208,8 @@ def register_entities(metadata: MetaData, entities: Iterable[ClickHouseEntity]) 
         if not _entities_match(previous, entity):
             raise ValueError(f"Conflicting ClickHouse entity {key!r}")
     for entity in registry.values():
+        if isinstance(entity, ClickHouseDatabase):
+            continue
         for dependency in entity.depends_on:
             if not _entities_match(registry.get(_entity_key(dependency)), dependency):
                 raise ValueError(f"Dependency {_entity_key(dependency)!r} of {_entity_key(entity)!r} is not registered")

@@ -18,6 +18,8 @@ from clickhouse_connect.driver.types import ByteSource, Closable
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+_INSERT_QUEUE_DEPTH = 2
+
 __all__ = [
     "StreamingResponseSource",
     "StreamingFileAdapter",
@@ -432,7 +434,7 @@ class StreamingFileAdapter:
 class StreamingInsertSource:
     """Streaming source for async inserts (reverse bridge)"""
 
-    def __init__(self, transform: Transform, context, loop: asyncio.AbstractEventLoop, maxsize: int = 10):
+    def __init__(self, transform: Transform, context, loop: asyncio.AbstractEventLoop, maxsize: int = _INSERT_QUEUE_DEPTH):
         self.transform = transform
         self.context = context
         self.loop = loop
@@ -827,7 +829,7 @@ class ReadAheadSource(Closable):
 class _SyncStreamingInsertSource:
     """Bounded producer/consumer source for sync inserts."""
 
-    def __init__(self, transform: Transform, context, maxsize: int = 10):
+    def __init__(self, transform: Transform, context, maxsize: int = _INSERT_QUEUE_DEPTH):
         self.transform = transform
         self.context = context
         self.queue: queue.Queue[bytes | BaseException | object] = queue.Queue(maxsize=maxsize)

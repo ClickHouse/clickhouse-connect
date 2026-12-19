@@ -53,6 +53,9 @@ def make_include_object(
         if not base_include_object(object_, name, type_, reflected, compare_to):
             return False
 
+        if type_ == "database" and include_schemas is not None:
+            return name in include_schemas
+
         if type_ in _VIEW_TYPES and include_schemas and object_.schema is not None and object_.schema not in include_schemas:
             return False
 
