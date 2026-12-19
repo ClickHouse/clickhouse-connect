@@ -30,12 +30,14 @@ from clickhouse_connect.driver._backend.orchestration import (
 from clickhouse_connect.driver.binding import (
     _binding_has_binary_values,
     _binding_keeps_query_structure,
+    _format_identifier,
     _needs_trailing_semicolon_lexer,
     _qualified_table,
     _query_is_insert,
     _query_is_read_only,
     _strip_trailing_semicolons,
     bind_query,
+    quote_identifier,
     str_query_value,
 )
 from clickhouse_connect.driver.common import (
@@ -122,6 +124,13 @@ def _strip_utc_timezone_from_arrow(table: pyarrow.Table) -> pyarrow.Table:
     if needs_cast:
         return table.cast(options.arrow.schema(new_fields))
     return table
+
+
+def _arrow_insert_names(names: Sequence[str]) -> list[str]:
+    """Arrow field names are exact column names. raw_insert sends a name that is already quoted
+    as written, so quote such a name here as one exact name. quote_identifier returns its input
+    only for such a name. Other names do not change, and raw_insert quotes them."""
+    return [_format_identifier(name) if quote_identifier(name) == name else name for name in names]
 
 
 def _apply_arrow_tz_policy(table: pyarrow.Table, tz_mode: str) -> pyarrow.Table:
@@ -1223,6 +1232,7 @@ class Client(ABC):
         full_table = _qualified_table(table, database)
         compression = self.write_compression if self.write_compression in ("zstd", "lz4") else None
         column_names, insert_block = arrow_buffer(arrow_table, compression)
+        column_names = _arrow_insert_names(column_names)
         return self.raw_insert(full_table, column_names, insert_block, settings, "Arrow", transport_settings=transport_settings)
 
     def insert_df_arrow(

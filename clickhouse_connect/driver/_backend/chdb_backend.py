@@ -36,7 +36,7 @@ import chdb
 
 from clickhouse_connect.driver._backend.httpcommon import columns_only_meta, is_columns_only_query
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
-from clickhouse_connect.driver.binding import quote_identifier
+from clickhouse_connect.driver.binding import _format_identifier, quote_identifier
 from clickhouse_connect.driver.common import ShowClickHouseErrors
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
@@ -664,7 +664,7 @@ class ChdbBackend:
     ) -> dict[str, Any]:
         if isinstance(context.compression, str):
             raise NotSupportedError("Insert compression is not supported by the chdb backend")
-        cols = ", ".join(quote_identifier(name) for name in context.column_names)
+        cols = ", ".join(_format_identifier(name) for name in context.column_names)
         # build_insert prepends this exact statement to its first chunk for
         # the HTTP request body; INFILE wants only the Native bytes
         body_prefix = f"INSERT INTO {context.table} ({cols}) FORMAT Native\n".encode()

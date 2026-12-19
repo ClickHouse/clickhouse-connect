@@ -5,7 +5,7 @@ from math import log
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from clickhouse_connect.driver import options
-from clickhouse_connect.driver.binding import quote_identifier
+from clickhouse_connect.driver.binding import _format_identifier
 from clickhouse_connect.driver.context import BaseQueryContext
 from clickhouse_connect.driver.ctypes import data_conv
 from clickhouse_connect.driver.exceptions import DataError, ProgrammingError
@@ -138,7 +138,9 @@ class InsertContext(BaseQueryContext):
             if row_count <= 0:
                 return
             if self.current_block == 0 and not self.protocol_revision:
-                cols = f" ({', '.join([quote_identifier(x) for x in self.column_names])})"
+                # The Native block carries the column names as given, so quote each name as one exact name.
+                # A name that looks quoted must not pass through, or the SQL list and the block disagree.
+                cols = f" ({', '.join([_format_identifier(x) for x in self.column_names])})"
                 prefix = f"INSERT INTO {self.table}{cols} FORMAT Native\n".encode()
             else:
                 prefix = b""
