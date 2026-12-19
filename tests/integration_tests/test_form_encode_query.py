@@ -187,3 +187,29 @@ def test_auto_form_encode_query_near_field_limit(client_factory, call):
     parameters = {f"p_{i}": "x" * 4000 for i in range(300)}
     result = call(default_client.query, query, parameters=parameters)
     assert result.first_row == (4000,)
+
+
+def test_form_encode_command(client_factory, call):
+    """command() sends its parameters as form data when form_encode_query_params is set"""
+    form_client = client_factory(form_encode_query_params=True)
+    assert call(form_client.command, "SELECT {a:Int32} + {b:Int32}", parameters={"a": 10, "b": 20}) == 30
+
+
+def test_auto_form_encode_command_large_params(client_factory, call):
+    """command() auto-promotes parameters too large for the URL to form data"""
+    default_client = client_factory()
+    parameters = {f"p{i}": "x" * (110 * 1024) for i in range(10)}
+    query = "SELECT " + " + ".join(f"length({{p{i}:String}})" for i in range(10))
+    assert call(default_client.command, query, parameters=parameters) == 10 * 110 * 1024
+
+
+def test_auto_form_encode_command_insert_select(client_factory, call, table_context: Callable):
+    """An INSERT ... SELECT command with a large array parameter stores its rows"""
+    default_client = client_factory()
+    with table_context("test_form_command_insert", ["id UInt64"]):
+        call(
+            default_client.command,
+            "INSERT INTO test_form_command_insert SELECT number FROM numbers(5000) WHERE number IN {ids:Array(UInt64)}",
+            parameters={"ids": list(range(3000))},
+        )
+        assert call(default_client.command, "SELECT count() FROM test_form_command_insert") == 3000

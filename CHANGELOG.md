@@ -7,6 +7,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- `command()` now sends server-side bind parameters as form fields under the same rules as `query()` and `raw_query()`: always with `form_encode_query_params=True`, and automatically when they are too long for the URL. Before, it always put them in the URL, so a command with a large parameter could fail with HTTP 400 or 414. A command with `data` still sends its parameters in the URL. Closes [#1502](https://github.com/ClickHouse/clickhouse-connect/issues/1502).
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.
 - An `https://` DSN now selects HTTPS when no `interface` is set. Before, it used plain HTTP unless `secure` was enabled or the port was 443 or 8443. With no port specified, it now defaults to port 8443. If the server only serves plain HTTP, use an `http://` DSN or pass `interface="http"`.
 - HTTP clients now log a warning when TLS options are set on the `http` interface or when `interface="http"` is used with `secure=True` or an `https://` DSN. Boolean `verify` values and `server_host_name` do not trigger the TLS option warning.

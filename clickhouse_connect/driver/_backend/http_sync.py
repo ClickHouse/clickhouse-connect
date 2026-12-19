@@ -47,7 +47,7 @@ from clickhouse_connect.driver.httputil import ResponseSource, _close_pool_manag
 
 if TYPE_CHECKING:
     from clickhouse_connect.driver._backend.contracts import SyncBackend
-    from clickhouse_connect.driver._backend.httpcommon import QueryRequestPlan
+    from clickhouse_connect.driver._backend.httpcommon import CommandRequestPlan, QueryRequestPlan
     from clickhouse_connect.driver.external import ExternalData
     from clickhouse_connect.driver.insert import InsertContext
     from clickhouse_connect.driver.query import QueryContext
@@ -61,7 +61,7 @@ class _IncompleteResponseError(HTTPError):
     """The connection closed before the response headers completed."""
 
 
-def _plan_fields(plan: QueryRequestPlan) -> dict[str, Any] | None:
+def _plan_fields(plan: QueryRequestPlan | CommandRequestPlan) -> dict[str, Any] | None:
     """Merge a plan's form parts into urllib3 fields: plain values first, then files."""
     if plan.form_values is None and plan.form_files is None:
         return None
@@ -287,15 +287,16 @@ class HttpSyncBackend:
         transport_settings: dict[str, str] | None,
     ) -> CommandExecution:
         """Execute an already-bound command, returning its body and summary."""
-        plan = plan_command_request(bound_cmd, bind_params, data, external_data, runtime, transport_settings)
+        plan = plan_command_request(bound_cmd, bind_params, data, external_data, runtime, transport_settings, self.form_encode_query_params)
+        fields = _plan_fields(plan)
         response = self.request(
             plan.payload,
             plan.params,
             plan.headers,
             plan.method,
-            fields=plan.form_files,
+            fields=fields,
             server_wait=False,
-            retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.params, plan.form_files),
+            retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.params, fields),
         )
         return CommandExecution(
             body=response.data or b"",
