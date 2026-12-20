@@ -48,7 +48,7 @@ class IntBase(ArrayType, registered=False):
                 elif isinstance(first, float) or (np is not None and isinstance(first, np.floating)):
                     column = [0 if x is None else int(x) for x in column]
                 else:
-                    column = [int(x) if x else 0 for x in column]
+                    column = [0 if x is None else int(x) for x in column]
             elif not isinstance(column[0], int):
                 column = [int(x) for x in column]
         except (ValueError, OverflowError):
@@ -159,7 +159,7 @@ class BigInt(ClickHouseType, registered=False):
         if isinstance(first, str) or self.write_format(ctx) == "string":
             if self.nullable:
                 for x in column:
-                    if x:
+                    if x is not None:
                         ext(int(x).to_bytes(sz, "little", signed=signed))
                     else:
                         ext(empty)
@@ -172,7 +172,7 @@ class BigInt(ClickHouseType, registered=False):
             try:
                 if self.nullable:
                     for x in column:
-                        if x:
+                        if x is not None:
                             ext(x.to_bytes(sz, "little", signed=signed))
                         else:
                             ext(empty)
@@ -184,7 +184,7 @@ class BigInt(ClickHouseType, registered=False):
                 del dest[start:]
         if self.nullable:
             for x in column:
-                if x:
+                if x is not None:
                     ext(index(x).to_bytes(sz, "little", signed=signed))
                 else:
                     ext(empty)
@@ -462,7 +462,7 @@ class Decimal(ClickHouseType):
             dec = decimal.Decimal
             mult = self._mult
             if self.nullable:
-                write_array(self._array_type, [int(dec(str(x)) * mult) if x else 0 for x in column], dest, ctx.column_name)
+                write_array(self._array_type, [0 if x is None else int(dec(str(x)) * mult) for x in column], dest, ctx.column_name)
             else:
                 write_array(self._array_type, [int(dec(str(x)) * mult) for x in column], dest, ctx.column_name)
 
@@ -505,7 +505,7 @@ class BigDecimal(Decimal, registered=False):
             if self.nullable:
                 v = self._zeros
                 for x in column:
-                    dest += v if not x else itb(int(decimal.Decimal(str(x)) * mult), sz, "little", signed=True)
+                    dest += v if x is None else itb(int(decimal.Decimal(str(x)) * mult), sz, "little", signed=True)
             else:
                 for x in column:
                     dest += itb(int(decimal.Decimal(str(x)) * mult), sz, "little", signed=True)
