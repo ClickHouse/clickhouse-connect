@@ -22,6 +22,7 @@ from clickhouse_connect.tools.datagen import fixed_len_ascii_str
         ("Nullable(DateTime)", [""], AttributeError),
         ("Nullable(DateTime64(3))", [""], ValueError),
         ("Nullable(DateTime64(3))", [0, ""], DataError),
+        ("Nullable(DateTime64(3))", [datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc), ""], AttributeError),
         ("Array(Nullable(Int32))", [["5", ""]], ValueError),
     ],
 )
