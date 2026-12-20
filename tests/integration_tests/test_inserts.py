@@ -68,6 +68,7 @@ def test_insert_described_named_tuples(param_client, call, table_context):
         assert call(param_client.query, f"SELECT * FROM {table}").result_rows == [row]
 
 
+@pytest.mark.local_only
 def test_nullable_datetime_rejects_empty_string(client_factory, call, table_context):
     client = client_factory(native_codec="python")
     table = f"test_nullable_datetime_{uuid4().hex}"
