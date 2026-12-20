@@ -1,5 +1,5 @@
 import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 import pytest
@@ -8,6 +8,38 @@ from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver.exceptions import DataError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.tools.datagen import fixed_len_ascii_str
+
+
+@pytest.mark.parametrize(
+    "type_name, values, error",
+    [
+        ("Nullable(Int32)", ["5", ""], ValueError),
+        ("Nullable(UInt128)", ["5", ""], ValueError),
+        ("Nullable(Int256)", [5, b""], TypeError),
+        ("Nullable(Decimal(9, 2))", [""], InvalidOperation),
+        ("Nullable(Decimal(38, 4))", [[]], InvalidOperation),
+        ("Nullable(DateTime)", [0, ""], DataError),
+        ("Nullable(DateTime)", [""], AttributeError),
+        ("Nullable(DateTime64(3))", [""], ValueError),
+        ("Nullable(DateTime64(3))", [0, ""], DataError),
+        ("Nullable(DateTime64(3))", [datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc), ""], AttributeError),
+        ("Array(Nullable(Int32))", [["5", ""]], ValueError),
+    ],
+)
+def test_nullable_insert_rejects_invalid_falsy_values(type_name, values, error):
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("test_table", ["value"], [ch_type])
+    with pytest.raises(error):
+        ch_type.write_column(values, bytearray(), ctx)
+
+
+@pytest.mark.parametrize("type_name", ["Int32", "UInt128", "Decimal(9, 2)", "Decimal(38, 4)", "DateTime", "DateTime64(3)"])
+def test_nullable_insert_distinguishes_zero_from_none(type_name):
+    ch_type = get_from_name(f"Nullable({type_name})")
+    ctx = InsertContext("test_table", ["value"], [ch_type])
+    dest = bytearray()
+    ch_type.write_column([None, 0], dest, ctx)
+    assert dest == b"\x01\x00" + bytes(2 * ch_type.byte_size)
 
 
 def test_block_size():

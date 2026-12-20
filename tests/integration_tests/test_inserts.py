@@ -69,6 +69,18 @@ def test_insert_described_named_tuples(param_client, call, table_context):
 
 
 @pytest.mark.local_only
+def test_nullable_datetime_rejects_empty_string(client_factory, call, table_context):
+    client = client_factory(native_codec="python")
+    table = f"test_nullable_datetime_{uuid4().hex}"
+    with table_context(table, ["id UInt32", "v Nullable(DateTime)"], order_by="id"):
+        call(client.insert, table, [[1, None], [2, 0]])
+        with pytest.raises(DataError):
+            call(client.insert, table, [[3, 0], [4, ""]])
+        result = call(client.query, f"SELECT id, toUnixTimestamp(v) FROM {table} ORDER BY id")
+        assert result.result_rows == [(1, None), (2, 0)]
+
+
+@pytest.mark.local_only
 @pytest.mark.parametrize("native_codec", ["python", "rust"])
 def test_insert_serialization_error_after_async_insert_ack(client_factory, call, table_context, native_codec):
     if native_codec == "rust":

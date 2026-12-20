@@ -312,7 +312,7 @@ class DateTime(DateTimeBase):
         first = first_value(column, self.nullable)
         if isinstance(first, int) or self.write_format(ctx) == "int":
             if self.nullable:
-                column = [x if x else 0 for x in column]
+                column = [0 if x is None else x for x in column]
         elif options.np is not None and isinstance(first, options.np.datetime64):
             if self.nullable:
                 column = [0 if x is None else _numpy_datetime64_to_ticks(x, 1, ctx.column_name) for x in column]
@@ -321,12 +321,12 @@ class DateTime(DateTimeBase):
         elif common.get_setting("naive_datetime_insert") == "server":
             active_tz = self.tzinfo or ctx.server_tz
             if self.nullable:
-                column = [int(_localized_timestamp(x, active_tz)) if x else 0 for x in column]
+                column = [0 if x is None else int(_localized_timestamp(x, active_tz)) for x in column]
             else:
                 column = [int(_localized_timestamp(x, active_tz)) for x in column]
         else:
             if self.nullable:
-                column = [int(_local_timestamp(x)) if x else 0 for x in column]
+                column = [0 if x is None else int(_local_timestamp(x)) for x in column]
             else:
                 column = [int(_local_timestamp(x)) for x in column]
         write_array(self._array_type, column, dest, ctx.column_name)
@@ -407,7 +407,7 @@ class DateTime64(DateTimeBase):
         first = first_value(column, self.nullable)
         if isinstance(first, int) or self.write_format(ctx) == "int":
             if self.nullable:
-                column = [x if x else 0 for x in column]
+                column = [0 if x is None else x for x in column]
         elif options.np is not None and isinstance(first, options.np.datetime64):
             if self.nullable:
                 column = [0 if x is None else _numpy_datetime64_to_ticks(x, self.prec, ctx.column_name) for x in column]
@@ -421,7 +421,7 @@ class DateTime64(DateTimeBase):
                 column = []
 
                 for x in original_column:
-                    if not x and self.nullable:
+                    if x is None and self.nullable:
                         v = 0
                     else:
                         dt = datetime.fromisoformat(x)
@@ -429,7 +429,7 @@ class DateTime64(DateTimeBase):
 
                     column.append(v)
             elif self.nullable:
-                column = [self._datetime64_ticks(x, active_tz) if x else 0 for x in column]
+                column = [0 if x is None else self._datetime64_ticks(x, active_tz) for x in column]
             else:
                 column = [self._datetime64_ticks(x, active_tz) for x in column]
         write_array("q", column, dest, ctx.column_name)
