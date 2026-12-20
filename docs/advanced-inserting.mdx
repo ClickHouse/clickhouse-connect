@@ -52,6 +52,8 @@ It is normally unnecessary to override a write format, but the methods in `click
 
 Direct inserts into 8-64-bit integer columns reject float NaN and infinity with `DataError`, including nullable columns and nested values. Use `None` for SQL NULL in a nullable integer column. A non-nullable integer column rejects `None`. `insert_df` writes missing values as NULL in a nullable integer column and as 0 in a non-nullable one, with either codec.
 
+When importing CSV data into nullable integer, Decimal, DateTime, or DateTime64 columns, convert empty fields to Python `None` if they represent SQL NULL. The Python codec rejects an empty string for these types.
+
 #### Write format options {#write-format-options}
 
 | ClickHouse Type       | Native Python Type      | Write Formats     | Comments                                                                                                    |
