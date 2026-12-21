@@ -3,12 +3,12 @@ import ipaddress
 import re
 import uuid
 import zoneinfo
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from enum import Enum
 from functools import lru_cache
 from pathlib import PurePath
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlencode
 
 from clickhouse_connect import common
@@ -1084,26 +1084,32 @@ def _insert_values_start(query: str) -> int:
 def _format_client_params(query: str, parameters: Sequence | dict[str, Any], server_tz: tzinfo | None) -> str:
     """`query % parameters` with each value formatted. In the data of an INSERT ... VALUES a dict stays
     a Map literal, which the Values format types from its column; elsewhere it is a map() call."""
-    if not hasattr(parameters, "items"):
-        parameters = list(parameters)
-    values = parameters.values() if hasattr(parameters, "items") else parameters
-    holds_map = common.get_setting("dict_parameter_format") == "map" and any(_holds_dict(v) for v in values)
-    # Only a dict's form depends on where it lands, so other queries skip the SQL scan
-    start = _insert_values_start(query) if holds_map else -1
     if hasattr(parameters, "items"):
+        named = cast(Mapping[str, Any], parameters)
+        start = _map_data_start(query, named.values())
 
         def formatted(map_literal: bool) -> dict[str, Any]:
-            return {k: format_query_value(v, server_tz, map_literal) for k, v in parameters.items()}
+            return {k: format_query_value(v, server_tz, map_literal) for k, v in named.items()}
 
         if start < 0:
             return query % formatted(False)
         return query[:start] % formatted(False) + query[start:] % formatted(True)
+    positional = list(parameters)
+    start = _map_data_start(query, positional)
     if start < 0:
-        return query % tuple(format_query_value(v, server_tz) for v in parameters)
+        return query % tuple(format_query_value(v, server_tz) for v in positional)
     head, data = query[:start], query[start:]
     split = sum(1 for spec in _percent_spec_re.findall(head) if spec != "%%")
-    head_values = tuple(format_query_value(v, server_tz) for v in parameters[:split])
-    return head % head_values + data % tuple(format_query_value(v, server_tz, True) for v in parameters[split:])
+    head_values = tuple(format_query_value(v, server_tz) for v in positional[:split])
+    return head % head_values + data % tuple(format_query_value(v, server_tz, True) for v in positional[split:])
+
+
+def _map_data_start(query: str, values: Iterable[Any]) -> int:
+    """Where the INSERT ... VALUES data starts when a dict may be written there; -1 otherwise."""
+    # Only a dict's form depends on where it lands, so other queries skip the SQL scan
+    if common.get_setting("dict_parameter_format") != "map" or not any(_holds_dict(v) for v in values):
+        return -1
+    return _insert_values_start(query)
 
 
 def _holds_dict(value: Any) -> bool:
