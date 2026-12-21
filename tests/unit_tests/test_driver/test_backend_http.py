@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import io
 from email import policy
 from email.parser import BytesParser
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from urllib3 import PoolManager, Timeout
-from urllib3.exceptions import HTTPError
+from urllib3.exceptions import HTTPError, ProtocolError
 from urllib3.response import HTTPResponse
 from yarl import URL
 
@@ -30,7 +31,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
 )
 from clickhouse_connect.driver._backend.models import Capabilities, QueryRuntime
 from clickhouse_connect.driver.binding import MAX_FORM_QUERY_BYTES, MAX_URL_BIND_PARAM_LENGTH
-from clickhouse_connect.driver.exceptions import InternalError, OperationalError, ProgrammingError
+from clickhouse_connect.driver.exceptions import InternalError, OperationalError, ProgrammingError, StreamFailureError
 from tests.helpers import run_in_new_loop
 
 
@@ -643,9 +644,11 @@ class TestRawExecuteFlags:
 
     def test_sync_execute_raw_stream(self):
         backend = make_sync_backend()
-        response = SimpleNamespace()
+        response = SimpleNamespace(headers={"X-ClickHouse-Format": "TabSeparated"})
         backend.request = Mock(return_value=response)
-        assert backend.execute_raw_stream("SELECT 1", {}, None, RUNTIME, None) is response
+        stream = backend.execute_raw_stream("SELECT 1", {}, None, RUNTIME, None)
+        assert isinstance(stream, io.IOBase)
+        assert stream.headers is response.headers
         _, kwargs = backend.request.call_args
         assert kwargs == {"fields": None, "stream": True, "server_wait": False, "retries": 2, "retryable": True}
 
@@ -1388,3 +1391,173 @@ async def test_async_insert_cancelled_during_body_read_releases_connection(monke
         await asyncio.gather(insert, read_waiter, return_exceptions=True)
         await close_live_backend("async", backend)
         await runner.cleanup()
+
+
+EXCEPTION_TAG = "osgtueedaufafzsj"
+THROW_IF_ERROR = (
+    "Code: 395. DB::Exception: failure at row 10000: while executing 'FUNCTION throwIf(...)'. "
+    "(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.11.7.10 (official build))"
+)
+ROWS_BEFORE_FAILURE = [b"".join(b"%d\n" % n for n in range(start, start + 1000)) for start in range(0, 10000, 1000)]
+
+
+def tagged_exception_block(tag=EXCEPTION_TAG, message=THROW_IF_ERROR):
+    return f"__exception__\r\n{tag}\r\n{message}\n{len(message)} {tag}\r\n__exception__\r\n".encode()
+
+
+async def start_cut_off_server(chunks, exception_tag=EXCEPTION_TAG):
+    """Answer like ClickHouse when a query fails after the first rows: HTTP 200, the rows in
+    chunked encoding, then the connection closes without the last chunk."""
+
+    async def handle(reader, writer):
+        head = await reader.readuntil(b"\r\n\r\n")
+        lengths = [int(line.split(b":")[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")]
+        await reader.readexactly(lengths[0] if lengths else 0)
+        headers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-ClickHouse-Format: TabSeparated\r\n"
+        if exception_tag:
+            headers += f"X-ClickHouse-Exception-Tag: {exception_tag}\r\n".encode()
+        writer.write(headers + b"\r\n")
+        for chunk in chunks:
+            writer.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+
+async def run_command(transport, backend):
+    args = ("SELECT 13", {}, None, None, QueryRuntime(), None)
+    if transport == "async":
+        return await backend.execute_command(*args)
+    return await asyncio.to_thread(backend.execute_command, *args)
+
+
+def read_raw_stream(backend, method):
+    stream = backend.execute_raw_stream("SELECT 13", {}, None, QueryRuntime(), None)
+    received = []
+    try:
+        if method == "iterate":
+            for line in stream:
+                received.append(line)
+        elif method == "read":
+            received.append(stream.read())
+        elif method == "read_amt":
+            while chunk := stream.read(1000):
+                received.append(chunk)
+        elif method == "read_prefix_then_rest":
+            received.append(stream.read(13))
+            received.append(stream.read())
+        else:
+            for chunk in stream.stream(4096):
+                received.append(chunk)
+    finally:
+        stream.close()
+    return b"".join(received)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+async def test_command_reports_server_error_after_first_rows(transport):
+    server, url = await start_cut_off_server([*ROWS_BEFORE_FAILURE, tagged_exception_block()])
+    backend = make_live_backend(transport, url)
+    try:
+        with pytest.raises(StreamFailureError) as exc_info:
+            await run_command(transport, backend)
+    finally:
+        await close_live_backend(transport, backend)
+        server.close()
+        await server.wait_closed()
+    assert exc_info.value.code == 395
+    assert exc_info.value.name == "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
+    assert str(exc_info.value) == THROW_IF_ERROR
+    assert isinstance(exc_info.value.__cause__, ProtocolError if transport == "sync" else aiohttp.ClientPayloadError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+@pytest.mark.parametrize(
+    "chunks, exception_tag",
+    [
+        (ROWS_BEFORE_FAILURE, EXCEPTION_TAG),
+        ([*ROWS_BEFORE_FAILURE, tagged_exception_block(tag="anothertagvalue1")], EXCEPTION_TAG),
+        ([*ROWS_BEFORE_FAILURE, tagged_exception_block()], None),
+    ],
+    ids=["no_block", "other_tag", "no_tag_header"],
+)
+async def test_command_cut_off_without_server_error_stays_transport_error(transport, chunks, exception_tag):
+    server, url = await start_cut_off_server(chunks, exception_tag)
+    backend = make_live_backend(transport, url)
+    try:
+        with pytest.raises(OperationalError) as exc_info:
+            await run_command(transport, backend)
+    finally:
+        await close_live_backend(transport, backend)
+        server.close()
+        await server.wait_closed()
+    assert type(exc_info.value) is OperationalError
+    assert exc_info.value.code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["iterate", "read", "read_amt", "read_prefix_then_rest", "stream"])
+async def test_sync_raw_stream_reports_server_error_after_first_rows(method):
+    server, url = await start_cut_off_server([*ROWS_BEFORE_FAILURE, tagged_exception_block()])
+    backend = make_live_backend("sync", url)
+    try:
+        with pytest.raises(StreamFailureError) as exc_info:
+            await asyncio.to_thread(read_raw_stream, backend, method)
+    finally:
+        await close_live_backend("sync", backend)
+        server.close()
+        await server.wait_closed()
+    assert exc_info.value.code == 395
+    assert exc_info.value.name == "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
+    assert str(exc_info.value) == THROW_IF_ERROR
+    assert isinstance(exc_info.value.__cause__, ProtocolError)
+
+
+@pytest.mark.asyncio
+async def test_sync_raw_stream_cut_off_without_server_error_keeps_transport_error():
+    server, url = await start_cut_off_server(ROWS_BEFORE_FAILURE)
+    backend = make_live_backend("sync", url)
+    try:
+        with pytest.raises(ProtocolError):
+            await asyncio.to_thread(read_raw_stream, backend, "iterate")
+    finally:
+        await close_live_backend("sync", backend)
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_sync_raw_stream_reads_complete_body():
+    async def handler(_request):
+        return web.Response(body=b"".join(ROWS_BEFORE_FAILURE), headers={"X-ClickHouse-Exception-Tag": EXCEPTION_TAG})
+
+    runner, url = await start_local_server(handler)
+    backend = make_live_backend("sync", url)
+    try:
+        data = await asyncio.to_thread(read_raw_stream, backend, "iterate")
+    finally:
+        await close_live_backend("sync", backend)
+        await runner.cleanup()
+    assert data == b"".join(ROWS_BEFORE_FAILURE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+async def test_command_server_error_after_first_rows_follows_show_clickhouse_errors(transport):
+    server, url = await start_cut_off_server([*ROWS_BEFORE_FAILURE, tagged_exception_block()])
+    backend = make_live_backend(transport, url)
+    backend.show_clickhouse_errors = False
+    try:
+        with pytest.raises(StreamFailureError) as exc_info:
+            await run_command(transport, backend)
+    finally:
+        await close_live_backend(transport, backend)
+        server.close()
+        await server.wait_closed()
+    assert exc_info.value.code == 395
+    assert exc_info.value.name is None
+    assert "failure at row" not in str(exc_info.value)

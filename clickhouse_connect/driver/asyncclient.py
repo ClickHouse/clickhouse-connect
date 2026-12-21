@@ -59,7 +59,7 @@ from clickhouse_connect.driver.streaming import (
     start_streaming_response,
 )
 from clickhouse_connect.driver.summary import QuerySummary  # noqa: F401  (compatibility re-export)
-from clickhouse_connect.driver.transform import NativeTransform
+from clickhouse_connect.driver.transform import ExceptionTail, NativeTransform
 from clickhouse_connect.driver.types import Closable
 
 logger = logging.getLogger(__name__)
@@ -391,14 +391,21 @@ class AsyncClient(AsyncBackendClient):
     def _raw_stream_context(self, result: object) -> StreamContext:
         response = cast(aiohttp.ClientResponse, result)
         loop = asyncio.get_running_loop()
+        tail = ExceptionTail(response.headers.get(ex_tag_header), self.show_clickhouse_errors)
 
         async def byte_iterator():
             try:
                 async for chunk in response.content.iter_any():
+                    tail.add(chunk)
                     yield chunk
-            except Exception:
+            except Exception as ex:
                 for tail_chunk in _drain_buffered_chunks(response):
+                    tail.add(tail_chunk)
                     yield tail_chunk
+                # A server error after the first rows ends the body with the tagged block and a closed connection.
+                error = tail.error()
+                if error is not None:
+                    raise error from ex
                 raise
 
         class _RawStreamSource(Closable):

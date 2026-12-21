@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import aiohttp
 from aiohttp.helpers import ceil_timeout
@@ -47,7 +47,8 @@ from clickhouse_connect.driver._backend.httpcommon import (
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
 from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
-from clickhouse_connect.driver.streaming import start_streaming_response
+from clickhouse_connect.driver.streaming import _drain_buffered_chunks, start_streaming_response
+from clickhouse_connect.driver.transform import ExceptionTail
 
 if TYPE_CHECKING:
     from aiohttp.client_proto import ResponseHandler
@@ -430,10 +431,35 @@ class HttpAsyncBackend:
         try:
             return await response.read()
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            if self.show_clickhouse_errors is True:
-                raise OperationalError(f"Network Error: {str(e)}") from e
-            logger.warning("Unexpected aiohttp transport error", exc_info=True)
-            raise OperationalError("Network Error") from e
+            self._raise_network_error(e)
+
+    async def _read_command_body(self, response: aiohttp.ClientResponse) -> bytes:
+        """Read a command response body, raising the server's error if the body ends with the tagged exception block.
+
+        After HTTP 200 and some data, ClickHouse reports a failure by writing the tagged block and closing
+        the connection, which aiohttp reports as a payload error.
+        """
+        tail = ExceptionTail(response.headers.get(ex_tag_header), self.show_clickhouse_errors)
+        chunks: list[bytes] = []
+        try:
+            async for chunk in response.content.iter_any():
+                chunks.append(chunk)
+                tail.add(chunk)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            # aiohttp raises before returning data it already buffered, which holds the block.
+            for chunk in _drain_buffered_chunks(response):
+                tail.add(chunk)
+            error = tail.error()
+            if error is not None:
+                raise error from e
+            self._raise_network_error(e)
+        return b"".join(chunks)
+
+    def _raise_network_error(self, e: BaseException) -> NoReturn:
+        if self.show_clickhouse_errors is True:
+            raise OperationalError(f"Network Error: {str(e)}") from e
+        logger.warning("Unexpected aiohttp transport error", exc_info=True)
+        raise OperationalError("Network Error") from e
 
     async def execute_query(self, context: QueryContext, runtime: QueryRuntime, prepped_query: str | bytes) -> QueryExecution:
         """Execute a query context, returning either a started streaming byte
@@ -629,7 +655,7 @@ class HttpAsyncBackend:
             retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.client_settings, plan.form_files),
         )
         try:
-            body = await self._read_body(response)
+            body = await self._read_command_body(response)
             encoding = response.headers.get("Content-Encoding")
             summary = summary_from_headers(response.headers)
             result_format = response.headers.get("X-ClickHouse-Format")

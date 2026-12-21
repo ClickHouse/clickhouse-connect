@@ -7,6 +7,7 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ### Bug Fixes
 
+- When a query fails after the server has sent the first rows, `raw_stream` and `command` on the sync and async HTTP clients now raise `StreamFailureError` with the server's error code, name and message. Before, `raw_stream` raised `urllib3.exceptions.ProtocolError` or `aiohttp.ClientPayloadError`, and `command` raised `OperationalError` with no code, so the server error looked like a network failure. `StreamFailureError` is a subclass of `OperationalError`. The sync `raw_stream` now returns a wrapper around the urllib3 response; its other attributes, such as `headers` and `status`, are the response's. Closes [#1290](https://github.com/ClickHouse/clickhouse-connect/issues/1290).
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.
 - An `https://` DSN now selects HTTPS when no `interface` is set. Before, it used plain HTTP unless `secure` was enabled or the port was 443 or 8443. With no port specified, it now defaults to port 8443. If the server only serves plain HTTP, use an `http://` DSN or pass `interface="http"`.
 - HTTP clients now log a warning when TLS options are set on the `http` interface or when `interface="http"` is used with `secure=True` or an `https://` DSN. Boolean `verify` values and `server_host_name` do not trigger the TLS option warning.

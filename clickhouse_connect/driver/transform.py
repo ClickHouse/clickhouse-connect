@@ -58,12 +58,7 @@ class NativeTransform:
         custom_serialization_flag = context.protocol_revision >= 54454
 
         def stream_failure(error_msg: str) -> StreamFailureError:
-            name = error_name_from_body(error_msg) if show_clickhouse_errors else None
-            return StreamFailureError(
-                format_stream_error(error_msg, show_clickhouse_errors),
-                code=_error_code_from_message(error_msg),
-                name=name,
-            )
+            return stream_failure_error(error_msg, show_clickhouse_errors)
 
         def extract_source_error(tagged_only: bool = False, require_error_code: bool = False) -> str | None:
             if not source.last_message:
@@ -270,6 +265,66 @@ def extract_exception_with_tag(message: bytes, exception_tag: str) -> str | None
         return error_message.decode("utf-8", errors="replace").strip()
     except Exception:
         return error_message.decode("latin-1", errors="replace").strip()
+
+
+# The tagged exception block is a few hundred bytes. Keeping this much of the received tail
+# also covers a long server message without holding a large response in memory.
+TAGGED_EXCEPTION_TAIL_SIZE = 64 * 1024
+
+
+def stream_failure_error(error_msg: str, show_clickhouse_errors: ShowClickHouseErrors) -> StreamFailureError:
+    """Build the StreamFailureError for a server error that arrived after the response started."""
+    name = error_name_from_body(error_msg) if show_clickhouse_errors else None
+    return StreamFailureError(
+        format_stream_error(error_msg, show_clickhouse_errors),
+        code=_error_code_from_message(error_msg),
+        name=name,
+    )
+
+
+def tagged_stream_error(
+    received: bytes | bytearray,
+    exception_tag: str | None,
+    show_clickhouse_errors: ShowClickHouseErrors,
+) -> StreamFailureError | None:
+    """Return the server error if the received bytes end with the tagged exception block.
+
+    ClickHouse 25.11+ writes this block into a response that already has HTTP 200 and then closes the
+    connection, so the read fails with a transport error. Only the block that carries this response's
+    X-ClickHouse-Exception-Tag counts, so row data that happens to contain the marker text is ignored.
+    """
+    if not exception_tag or not received:
+        return None
+    start = bytes(received).rfind(b"__exception__\r\n" + exception_tag.encode())
+    if start == -1:
+        return None
+    error_msg = extract_exception_with_tag(bytes(received[start:]), exception_tag)
+    if not error_msg:
+        return None
+    return stream_failure_error(error_msg, show_clickhouse_errors)
+
+
+class ExceptionTail:
+    """The last bytes of a response body, kept to find the tagged exception block when a read fails.
+
+    Used by the raw stream and command reads, which hand bytes to the caller instead of parsing them.
+    """
+
+    def __init__(self, exception_tag: str | None, show_clickhouse_errors: ShowClickHouseErrors):
+        self.exception_tag = exception_tag if isinstance(exception_tag, str) else None
+        self.show_clickhouse_errors = show_clickhouse_errors
+        self._tail = bytearray()
+
+    def add(self, data: object) -> None:
+        if not self.exception_tag or not isinstance(data, (bytes, bytearray)) or not data:
+            return
+        self._tail += data
+        excess = len(self._tail) - TAGGED_EXCEPTION_TAIL_SIZE
+        if excess > 0:
+            del self._tail[:excess]
+
+    def error(self) -> StreamFailureError | None:
+        return tagged_stream_error(self._tail, self.exception_tag, self.show_clickhouse_errors)
 
 
 def format_stream_error(error_msg: str, show_clickhouse_errors: ShowClickHouseErrors) -> str:

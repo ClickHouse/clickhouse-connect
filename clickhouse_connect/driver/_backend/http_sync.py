@@ -8,13 +8,14 @@ them in place rather than rebinding.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from urllib.parse import urlencode
 
 from urllib3 import Timeout
@@ -44,6 +45,7 @@ from clickhouse_connect.driver._backend.models import Capabilities, CommandExecu
 from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.httputil import ResponseSource, _close_pool_manager, check_conn_expiration, get_response_data
+from clickhouse_connect.driver.transform import ExceptionTail
 
 if TYPE_CHECKING:
     from clickhouse_connect.driver._backend.contracts import SyncBackend
@@ -55,10 +57,131 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _REMOTE_CLOSE_ERRORS = (ConnectionResetError, BrokenPipeError)
+_COMMAND_READ_SIZE = 64 * 1024
 
 
 class _IncompleteResponseError(HTTPError):
     """The connection closed before the response headers completed."""
+
+
+def _is_remote_close(ex: HTTPError) -> bool:
+    return (
+        isinstance(ex, _IncompleteResponseError)
+        or isinstance(ex.__context__, _REMOTE_CLOSE_ERRORS)
+        or isinstance(ex.__cause__, _REMOTE_CLOSE_ERRORS)
+    )
+
+
+def _raise_server_error(tail: ExceptionTail, ex: HTTPError) -> None:
+    """Raise the server's error instead of the transport error when the body ended with the tagged block."""
+    # A read() or read(amt) that hits the closed connection drops the bytes it already got, but http.client
+    # keeps them on the IncompleteRead that urllib3 wraps in ProtocolError.
+    for cause in (ex.__cause__, *ex.args):
+        partial = getattr(cause, "partial", None)
+        if isinstance(partial, (bytes, bytearray)):
+            tail.add(partial)
+            break
+    error = tail.error()
+    if error is not None:
+        raise error from ex
+
+
+class _TaggedErrorStream(io.IOBase):
+    """The raw_stream response, reporting a server error written after the first rows as a ClickHouse error.
+
+    After HTTP 200 and some rows, ClickHouse reports a query failure by writing the tagged exception block
+    into the body and closing the connection, so urllib3 raises ProtocolError. The reads here keep the tail
+    of the body and raise StreamFailureError with the server's code and message when it ends with that
+    block. Other attributes (headers, status, release_conn, ...) are the urllib3 response's.
+    """
+
+    def __init__(self, response: HTTPResponse, show_clickhouse_errors: ShowClickHouseErrors):
+        self._response = response
+        self._tail = ExceptionTail(response.headers.get(ex_tag_header), show_clickhouse_errors)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_response":
+            raise AttributeError(name)
+        return getattr(self._response, name)
+
+    def _read(self, read: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            data = read(*args, **kwargs)
+        except HTTPError as ex:
+            _raise_server_error(self._tail, ex)
+            raise
+        self._tail.add(data)
+        return data
+
+    def _iterate(self, items: Iterator[bytes]) -> Iterator[bytes]:
+        while True:
+            try:
+                item = next(items)
+            except StopIteration:
+                return
+            except HTTPError as ex:
+                _raise_server_error(self._tail, ex)
+                raise
+            self._tail.add(item)
+            yield item
+
+    def read(self, amt: int | None = None, decode_content: bool | None = None, cache_content: bool = False) -> bytes:
+        return self._read(self._response.read, amt, decode_content=decode_content, cache_content=cache_content)
+
+    def read1(self, *args: Any, **kwargs: Any) -> bytes:
+        return self._read(self._response.read1, *args, **kwargs)
+
+    def readinto(self, b: Any) -> int:
+        data = self.read(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+    def readline(self, size: int | None = -1) -> bytes:
+        return self._read(self._response.readline, size)
+
+    def readlines(self, hint: int | None = -1) -> list[bytes]:
+        lines: list[bytes] = []
+        total = 0
+        for line in self:
+            lines.append(line)
+            total += len(line)
+            if hint is not None and 0 < hint <= total:
+                break
+        return lines
+
+    def stream(self, *args: Any, **kwargs: Any) -> Iterator[bytes]:
+        return self._iterate(self._response.stream(*args, **kwargs))
+
+    def __iter__(self) -> Iterator[bytes]:
+        return self._iterate(iter(self._response))
+
+    def __next__(self) -> bytes:
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def readable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return self._response.fileno()
+
+    def flush(self) -> None:
+        self._response.flush()
+
+    def tell(self) -> int:
+        return self._response.tell()
+
+    @property
+    def closed(self) -> bool:
+        return self._response.closed
+
+    def close(self) -> None:
+        try:
+            self._response.close()
+        finally:
+            super().close()
 
 
 def _plan_fields(plan: QueryRequestPlan) -> dict[str, Any] | None:
@@ -262,11 +385,11 @@ class HttpSyncBackend:
         external_data: ExternalData | None,
         runtime: QueryRuntime,
         transport_settings: dict[str, str] | None,
-    ) -> HTTPResponse:
+    ) -> io.IOBase:
         """Execute an already-bound raw query, returning the streaming response."""
         plan = plan_raw_query_request(final_query, bind_params, external_data, runtime, self.form_encode_query_params, transport_settings)
         fields = _plan_fields(plan)
-        return self.request(
+        response = self.request(
             plan.body if plan.body is not None else b"",
             plan.params,
             plan.headers,
@@ -276,6 +399,7 @@ class HttpSyncBackend:
             retries=runtime.retries,
             retryable=_read_request_retryable(runtime.retryable, plan.body, plan.params, self.params, fields),
         )
+        return _TaggedErrorStream(response, self.show_clickhouse_errors)
 
     def execute_command(
         self,
@@ -288,20 +412,63 @@ class HttpSyncBackend:
     ) -> CommandExecution:
         """Execute an already-bound command, returning its body and summary."""
         plan = plan_command_request(bound_cmd, bind_params, data, external_data, runtime, transport_settings)
-        response = self.request(
-            plan.payload,
-            plan.params,
-            plan.headers,
-            plan.method,
-            fields=plan.form_files,
-            server_wait=False,
-            retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.params, plan.form_files),
-        )
-        return CommandExecution(
-            body=response.data or b"",
-            summary=summary_from_headers(response.headers),
-            result_format=response.headers.get("X-ClickHouse-Format"),
-        )
+        retryable = _read_request_retryable(runtime.retryable, plan.payload, plan.params, self.params, plan.form_files)
+        attempts = 0
+        while True:
+            attempts += 1
+            response = self.request(
+                plan.payload,
+                plan.params,
+                plan.headers,
+                plan.method,
+                fields=plan.form_files,
+                stream=True,
+                server_wait=False,
+                retryable=retryable,
+            )
+            try:
+                body = self._read_command_body(response)
+            except HTTPError as ex:
+                # Same replay rule as a remote close inside request(): read-only commands get one more attempt.
+                replayable = isinstance(plan.payload, (bytes, bytearray, str)) or plan.payload is None
+                if retryable and replayable and _is_remote_close(ex) and attempts < 2:
+                    logger.debug("Retrying remotely closed connection (attempt %s/2)", attempts)
+                    time.sleep(0.1 * attempts)
+                    continue
+                self._raise_transport_error(ex, attempts)
+            return CommandExecution(
+                body=body,
+                summary=summary_from_headers(response.headers),
+                result_format=response.headers.get("X-ClickHouse-Format"),
+            )
+
+    def _read_command_body(self, response: HTTPResponse) -> bytes:
+        """Read a command response body, raising the server's error if the body ends with the tagged exception block.
+
+        The body is read in chunks, not preloaded by urllib3, so the bytes received before a failed read
+        are still available for the check.
+        """
+        tail = ExceptionTail(response.headers.get(ex_tag_header), self.show_clickhouse_errors)
+        chunks: list[bytes] = []
+        try:
+            for chunk in response.stream(_COMMAND_READ_SIZE):
+                chunks.append(chunk)
+                tail.add(chunk)
+        except HTTPError as ex:
+            response.close()
+            _raise_server_error(tail, ex)
+            raise
+        finally:
+            response.release_conn()
+        return b"".join(chunks)
+
+    def _raise_transport_error(self, ex: HTTPError, attempts: int) -> NoReturn:
+        logger.debug("Non-retryable HTTP transport error type=%s", type(ex).__name__)
+        if self.show_clickhouse_errors is True:
+            logger.warning("Unexpected Http Driver Exception")
+            raise OperationalError(f"Error {ex} executing HTTP request attempt {attempts} ({self.url})") from ex
+        logger.warning("Unexpected Http Driver Exception", exc_info=True)
+        raise OperationalError("Error executing HTTP request") from ex
 
     def request(
         self,
@@ -379,12 +546,7 @@ class HttpSyncBackend:
             except HTTPError as ex:
                 # A remote close can occur after execution. Only replay eligible operations.
                 max_attempts = max(2, retries + 1)
-                remote_close = (
-                    isinstance(ex, _IncompleteResponseError)
-                    or isinstance(ex.__context__, _REMOTE_CLOSE_ERRORS)
-                    or isinstance(ex.__cause__, _REMOTE_CLOSE_ERRORS)
-                )
-                if retryable and remote_close and attempts < max_attempts:
+                if retryable and _is_remote_close(ex) and attempts < max_attempts:
                     body = kwargs.get("body")
                     if retry_body is not None:
                         kwargs["body"] = retry_body()
@@ -395,12 +557,7 @@ class HttpSyncBackend:
                         logger.debug("Retrying remotely closed connection (attempt %s/%s)", attempts, max_attempts)
                         time.sleep(0.1 * attempts)
                         continue
-                logger.debug("Non-retryable HTTP transport error type=%s", type(ex).__name__)
-                if self.show_clickhouse_errors is True:
-                    logger.warning("Unexpected Http Driver Exception")
-                    raise OperationalError(f"Error {ex} executing HTTP request attempt {attempts} ({self.url})") from ex
-                logger.warning("Unexpected Http Driver Exception", exc_info=True)
-                raise OperationalError("Error executing HTTP request") from ex
+                self._raise_transport_error(ex, attempts)
             finally:
                 if query_session:
                     self._active_session = None  # Make sure we always clear this

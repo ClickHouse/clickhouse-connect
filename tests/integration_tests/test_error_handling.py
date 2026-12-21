@@ -643,7 +643,8 @@ def _install_truncated_body_mock(client, client_mode, mocker):
 
         async def truncated_request(*args, **kwargs):
             response = await real_request(*args, **kwargs)
-            response.read = mocker.AsyncMock(side_effect=aiohttp.ClientPayloadError("Response payload is not completed"))
+            # Fail the body stream itself, so both response.read() and chunked reads of the body see it.
+            response.content.set_exception(aiohttp.ClientPayloadError("Response payload is not completed"))
             return response
 
         mocker.patch.object(client._session, "request", side_effect=truncated_request)
