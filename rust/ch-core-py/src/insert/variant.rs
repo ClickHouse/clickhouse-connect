@@ -487,7 +487,7 @@ impl<'a, 'py> VariantBuilder<'a, 'py> {
             self.alternatives.iter().zip(&self.values).enumerate()
         {
             children.push(
-                build_element_column(self.py, self.name, alternative, &values.ptrs).map_err(
+                build_element_column(self.py, self.name, alternative, &values.ptrs, None).map_err(
                     |err| {
                         remap_variant_child_err(
                             self.py,
@@ -558,14 +558,9 @@ pub(super) fn default_pyobject(py: Python<'_>, ch_type: &ChType) -> PyResult<Py<
             .unbind(),
         ChType::Array(_) => PyList::empty(py).into_any().unbind(),
         ChType::Map(..) => PyDict::new(py).into_any().unbind(),
-        ChType::Json { .. } => PyDict::new(py).into_any().unbind(),
-        ChType::Tuple(elements) => {
-            let defaults = elements
-                .iter()
-                .map(|(_, element_type)| default_pyobject(py, element_type))
-                .collect::<PyResult<Vec<_>>>()?;
-            PyTuple::new(py, defaults)?.into_any().unbind()
-        }
+        // These builders use the parent null map to write their own defaults.
+        // A synthetic dict or tuple would influence how they read visible rows.
+        ChType::Json { .. } | ChType::Tuple(_) => py.None(),
         ChType::AggregateFunction { .. } => {
             return Err(PyNotImplementedError::new_err(
                 "null Nullable(Tuple(...)) rows containing AggregateFunction are unsupported until the core provides a canonical placeholder state",

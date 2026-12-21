@@ -588,6 +588,24 @@ def test_rust_codec_json_shared_walk(client_factory, call, consume_stream, monke
     assert walked_clean is not track_json
 
 
+@pytest.mark.local_only
+@pytest.mark.parametrize("null_first", [False, True])
+def test_rust_codec_nullable_tuple_json_text(client_factory, call, client_mode, table_context, null_first):
+    python_client = client_factory(native_codec="python")
+    type_available(python_client, "json")
+    settings = nullable_tuple_settings(python_client)
+    rust_client = client_factory(native_codec="rust_strict")
+    table = f"rc_tuple_json_{client_mode}"
+    value = ('{"a":13}', 1)
+    rows = [None, value] if null_first else [value, None]
+    expected = {"x": {"a": 13}, "y": 1}
+    with table_context(table, ["id UInt8", "c Nullable(Tuple(x JSON, y Int32))"], settings=settings):
+        # The server parses the hidden JSON field even when the tuple is null.
+        call(rust_client.insert, table, list(enumerate(rows)), column_names=["id", "c"], settings={"input_format_null_as_default": 0})
+        result = call(python_client.query, f"SELECT c FROM {table} ORDER BY id")
+        assert result.result_rows == [(None if row is None else expected,) for row in rows]
+
+
 def test_rust_codec_json_skip_regexp_round_trip(client_factory, call, client_mode):
     probe = client_factory(native_codec="python")
     type_available(probe, "json")

@@ -264,6 +264,47 @@ class TestJson:
         encoded = _ch_core.encode_native_block(["j"], [type_name], [rows], len(rows))
         assert list(_ch_core.ColBatch.decode_native(encoded).column_data(0)) == rows
 
+    @pytest.mark.parametrize(
+        ("type_name", "rows", "expected"),
+        [
+            (
+                "Nullable(Tuple(JSON))",
+                [('{"a":13}',), None],
+                [({"a": 13},), None],
+            ),
+            (
+                "Nullable(Tuple(Tuple(x JSON(a Int64))))",
+                [None, ({"x": '{"a":13}'},), None],
+                [None, ({"x": {"a": 13}},), None],
+            ),
+            (
+                "Nullable(Tuple(Nullable(Tuple(x JSON))))",
+                [None, (None,), ({"x": '{"a":13}'},)],
+                [None, (None,), ({"x": {"a": 13}},)],
+            ),
+            (
+                "Array(Nullable(Tuple(JSON)))",
+                [[None, ('{"a":13}',)], []],
+                [[None, ({"a": 13},)], []],
+            ),
+            (
+                "Map(String, Nullable(Tuple(JSON)))",
+                [{"first": None, "second": ('{"a":13}',)}],
+                [{"first": None, "second": ({"a": 13},)}],
+            ),
+        ],
+    )
+    def test_nullable_tuple_json_text(self, type_name, rows, expected):
+        encoded = _ch_core.encode_native_block(["j"], [type_name], [rows], len(rows))
+        assert list(_ch_core.ColBatch.decode_native(encoded).column_data(0)) == expected
+
+    def test_nullable_tuple_json_validates_visible_rows(self):
+        rows = [None, ('{"a":13}',), None, ({},)]
+        with pytest.raises(ValueError, match="row 3 element 0 is dict, expected str"):
+            _ch_core.encode_native_block(
+                ["j"], ["Nullable(Tuple(JSON))"], [rows], len(rows)
+            )
+
     def test_text_insert_variant(self):
         from clickhouse_connect.datatypes.dynamic import typed_variant
 
