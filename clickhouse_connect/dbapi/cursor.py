@@ -523,10 +523,17 @@ class Cursor:
         expects_rows = keyword == "SELECT" or (keyword == "WITH" and not _query_is_insert(operation))
         has_result_columns = False
         operation_without_pyformat_escapes = operation.replace("%%", "%") if pyformat_encoded else operation
+        # Index even the first INSERT so a caller token like "tok_1" cannot
+        # collide with a later parameter set from a call that used "tok".
+        dedup_token = settings.get("insert_deduplication_token") if settings else None
+        split_token = dedup_token not in (None, "") and (keyword == "INSERT" or (keyword == "WITH" and not expects_rows))
         try:
-            for param_row in parameters:
+            for index, param_row in enumerate(parameters):
                 row_operation = operation_without_pyformat_escapes if not param_row else operation
-                query_result = self.client.query(row_operation, param_row, settings=settings, query_formats=query_formats)
+                row_settings = settings
+                if split_token:
+                    row_settings = {**(settings or {}), "insert_deduplication_token": f"executemany:{dedup_token}:{index}"}
+                query_result = self.client.query(row_operation, param_row, settings=row_settings, query_formats=query_formats)
                 self.data.extend(query_result.result_set)
                 has_result_columns = has_result_columns or bool(query_result.column_names)
                 if has_reliable_written_rows:
