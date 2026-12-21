@@ -1049,16 +1049,25 @@ def _insert_target_end(query: str, index: int, state: _SqlScanState) -> int:
     return end
 
 
+# Words after which an expression needs an operand, so the next word is a name even if it is SELECT, WITH or VALUES
+_SQL_OPERAND_KEYWORDS = frozenset("BY AND OR IN IS FROM LIKE ILIKE REGEXP TO BETWEEN DIV MOD ZONE AS WHEN THEN ELSE".split())
+
+
 def _insert_values_start(query: str) -> int:
     """Where the data of a leading INSERT ... VALUES or FORMAT Values starts; -1 for any other statement."""
     if not _query_is_insert(query):
         return -1
     state = _SqlScanState()
-    index, depth, into, previous = 0, 0, False, ""
+    index, depth, into, previous, operand = 0, 0, False, "", False
     while index < len(query):
         token, token_end = _next_sql_token(query, index, state)
         if token == _SQL_TOKEN_INVALID:
             return -1
+        # The dot in 1. belongs to the number, and the one in t.1.x starts a name
+        if token == _SQL_TOKEN_NON_KEYWORD_WORD and query[token_end : token_end + 1] == "." and query[index - 1] != ".":
+            token_end += query[index:token_end].isdigit()
+        if token != _SQL_TOKEN_WORD and token not in _SQL_TRIVIA:
+            operand = token == _SQL_TOKEN_PUNCTUATION and query[index] not in "]}"
         if token == _SQL_TOKEN_OPEN_PAREN:
             depth += 1
         elif token == _SQL_TOKEN_CLOSE_PAREN:
@@ -1072,10 +1081,15 @@ def _insert_values_start(query: str) -> int:
                     token_end = _insert_target_end(query, into_end, state)
                     if token_end < 0:
                         return -1
+            elif operand and word != "NOT":
+                word = ""
             elif word == "VALUES":
                 return token_end
             elif word in ("SELECT", "WITH") or previous == "FORMAT":
                 return -1
+            # NOT is a prefix where an operand is due, and otherwise the start of NOT IN, NOT LIKE or NOT BETWEEN
+            if word != "NOT":
+                operand = word in _SQL_OPERAND_KEYWORDS
             previous = word
         index = token_end
     return -1

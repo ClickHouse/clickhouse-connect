@@ -1588,6 +1588,45 @@ def test_finalize_query_reads_the_insert_target_as_a_name(query, expected):
 
 
 @pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "key",
+    [
+        "select",
+        "with",
+        "values",
+        "format",
+        "or",
+        "`select`",
+        "(select, values)",
+        "a + select",
+        "values.with",
+        "-values",
+        "a NOT IN values",
+        "a IS NOT NULL AND select",
+        "a IS NOT DISTINCT FROM values",
+        "CASE WHEN values THEN select ELSE with END",
+        "[a, values][1]",
+        "a::String AS values",
+        "%(k)s || values",
+        "/* key */ select",
+        "a > 1.",
+        "a.1.values",
+    ],
+)
+def test_finalize_query_reads_keywords_in_the_partition_key_as_names(key):
+    # PARTITION BY takes any expression, and only a word that follows a complete one can start the next clause
+    parameters = {"k": "x", "m": {"a": 1}}
+    insert = f"INSERT INTO FUNCTION file('f') PARTITION BY {key}"
+    bound = insert.replace("%(k)s", "'x'")
+    assert finalize_query(f"{insert} VALUES (%(m)s)", parameters) == f"{bound} VALUES ({{'a':1}})"
+    assert (
+        finalize_query(f"{insert} SETTINGS a = 1 FORMAT Values (%(m)s)", parameters) == f"{bound} SETTINGS a = 1 FORMAT Values ({{'a':1}})"
+    )
+    assert finalize_query(f"{insert} SELECT %(m)s", parameters) == f"{bound} SELECT map('a', 1)"
+    assert finalize_query(f"{insert} WITH %(m)s AS x SELECT x", parameters) == f"{bound} WITH map('a', 1) AS x SELECT x"
+
+
+@pytest.mark.usefixtures("map_format")
 def test_bind_query_with_a_binary_bind_keeps_the_values_map_literal():
     query, _ = bind_query("INSERT INTO t VALUES (%(m)s, $blob$)", {"m": {"a": 1}, "$blob$": b"13"})
     assert query == b"INSERT INTO t VALUES ({'a':1}, $blob$13$blob$)"
