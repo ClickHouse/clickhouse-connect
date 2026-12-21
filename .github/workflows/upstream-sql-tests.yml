@@ -113,7 +113,11 @@ jobs:
             -e CLICKHOUSE_SKIP_USER_SETUP=1 --ulimit nofile=262144:262144 \
             "clickhouse/clickhouse-server:${CLICKHOUSE_VERSION}"
           for _ in $(seq 1 60); do
-            if curl -fsS "localhost:8123/ping" > /dev/null 2>&1; then exit 0; fi
+            if curl -fsS "localhost:8123/ping" > /dev/null 2>&1; then
+              # Create system log tables before the first upstream test.
+              curl -fsS --max-time 30 --data-binary "SYSTEM FLUSH LOGS" "http://localhost:8123/" > /dev/null
+              exit 0
+            fi
             sleep 2
           done
           docker logs clickhouse-upstream-tests
