@@ -60,12 +60,20 @@ pub(super) fn build_json_text_column(
             },
             row_count,
             nullable,
+            None,
         );
     }
     if let Ok(tuple) = values.cast_exact::<PyTuple>() {
-        return json_text_column_from_rows(py, name, &TupleRows { py, tuple }, row_count, nullable);
+        return json_text_column_from_rows(
+            py,
+            name,
+            &TupleRows { py, tuple },
+            row_count,
+            nullable,
+            None,
+        );
     }
-    json_text_column_from_rows(py, name, &rows, row_count, nullable)
+    json_text_column_from_rows(py, name, &rows, row_count, nullable, None)
 }
 
 pub(super) fn json_text_column_from_rows<'py, R: RowAccess<'py>>(
@@ -74,21 +82,21 @@ pub(super) fn json_text_column_from_rows<'py, R: RowAccess<'py>>(
     rows: &R,
     row_count: usize,
     nullable: bool,
+    parent_nulls: Option<&[u8]>,
 ) -> PyResult<Column> {
-    // Match the Python codec's `first_value` sniff: nullable scans for the
-    // first non-null value, non-nullable inspects row 0 alone (None included).
-    // A str there marks the whole column as pre-serialized JSON text.
+    // Match the Python codec: infer the mode from the first visible row.
+    // Only Nullable(JSON) also skips a None supplied by the caller.
+    let hidden = |row: usize| parent_nulls.is_some_and(|nulls| nulls[row] != 0);
     let mut direct_text = false;
-    if nullable {
-        for row in 0..row_count {
-            let value = rows.value(row)?;
-            if !value.is_none() {
-                direct_text = value.cast::<PyString>().is_ok();
-                break;
-            }
+    for row in 0..row_count {
+        if hidden(row) {
+            continue;
         }
-    } else if row_count > 0 {
-        direct_text = rows.value(0)?.cast::<PyString>().is_ok();
+        let value = rows.value(row)?;
+        if !nullable || !value.is_none() {
+            direct_text = value.cast::<PyString>().is_ok();
+            break;
+        }
     }
 
     // Resolved lazily on the first row the native writer cannot serialize.
@@ -103,7 +111,8 @@ pub(super) fn json_text_column_from_rows<'py, R: RowAccess<'py>>(
             if let Some(null_map) = &mut null_map {
                 null_map.push(1);
             }
-            data.extend_from_slice(b"null");
+            // Even a null tuple needs a valid document in its JSON field.
+            data.extend_from_slice(if hidden(row) { b"{}" } else { b"null" });
         } else {
             if let Some(null_map) = &mut null_map {
                 null_map.push(0);

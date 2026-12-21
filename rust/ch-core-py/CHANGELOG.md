@@ -21,6 +21,7 @@ Driver integration changes and core version requirements belong in the [driver c
 
 ### Bug Fixes
 
+- Fixed inserts of JSON strings in `Nullable(Tuple(...))` columns when some tuples are null. [#1326](https://github.com/ClickHouse/clickhouse-connect/issues/1326)
 - Native decoding preserves the server's Variant member order. `TcpConnection` returns the original insert schema type names and raises `ValueError` when an insert block orders the same Variant members differently.
 - `encode_native_block` accepts `type_names_from_server` to preserve the member order in server type names. The binding advertises this capability as `VARIANT_WIRE_ORDER_API_VERSION = 1`.
 - When used with an older driver, the Native encoder raises `ValueError` if the driver's Variant dispatch order differs from the block type.

@@ -32,7 +32,7 @@ pub(super) fn build_array_column(
         flatten_array_row(py, name, inner, &value, row, &mut flat)?;
         offsets.push(flat.end_offset(name, "Array element")?);
     }
-    let element_column = build_element_column(py, name, inner, &flat.ptrs)
+    let element_column = build_element_column(py, name, inner, &flat.ptrs, None)
         .map_err(|err| remap_element_err(py, name, &offsets, err))?;
     Ok(Column::Array(ArrayColumn::new(offsets, element_column)))
 }
@@ -61,7 +61,7 @@ fn array_column_from_seq<S: FastSeq>(
         check_not_resized(seq, name, row_count)?;
         offsets.push(flat.end_offset(name, "Array element")?);
     }
-    let element_column = build_element_column(py, name, inner, &flat.ptrs)
+    let element_column = build_element_column(py, name, inner, &flat.ptrs, None)
         .map_err(|err| remap_element_err(py, name, &offsets, err))?;
     Ok(Column::Array(ArrayColumn::new(offsets, element_column)))
 }
@@ -285,14 +285,15 @@ impl Drop for FlatRefs {
     }
 }
 
-/// Build the flattened Array element column. Mirrors `build_column`'s wrapper
-/// dispatch with the flat run standing in for the Python container, feeding
-/// the same seq fast paths and generic scalar loops.
+/// Build a column from a flat run of nested values. A tuple field shares its
+/// parent's row positions. Array, Map, and Variant elements have their own
+/// positions, so their runs start without a parent null map.
 pub(super) fn build_element_column(
     py: Python<'_>,
     name: &str,
     ch_type: &ChType,
     ptrs: &[*mut ffi::PyObject],
+    parent_nulls: Option<&[u8]>,
 ) -> PyResult<Column> {
     let row_count = ptrs.len();
     let seq = PtrSeq(ptrs);
@@ -307,7 +308,7 @@ pub(super) fn build_element_column(
     // Expand SimpleAggregateFunction/geo/Nested aliases before dispatch so a
     // nested alias (e.g. Array(Point)) builds its physical element column.
     if let Some(delegate) = ch_type.physical_delegate() {
-        return build_element_column(py, name, &delegate, ptrs);
+        return build_element_column(py, name, &delegate, ptrs, parent_nulls);
     }
     match ch_type {
         ChType::Nothing => nothing_column_from_seq(&seq, row_count, false),
@@ -322,24 +323,35 @@ pub(super) fn build_element_column(
             build_qbit_column_from_seq(py, name, *element_type, *dimension, &seq, row_count, false)
         }
         ChType::Tuple(elements) => {
-            tuple_column_from_seq(py, name, elements, &seq, row_count, false)
+            tuple_column_from_seq(py, name, elements, &seq, row_count, false, parent_nulls)
         }
         ChType::Map(key, value) => map_column_from_seq(py, name, key, value, &seq, row_count),
         ChType::Variant(alternatives) => {
             variant_column_from_seq(py, name, alternatives, &seq, row_count)
         }
         ChType::Dynamic { .. } => dynamic_string_column(&PtrRows { py, ptrs }, row_count),
-        ChType::Json { .. } => {
-            json_text_column_from_rows(py, name, &PtrRows { py, ptrs }, row_count, false)
-        }
+        ChType::Json { .. } => json_text_column_from_rows(
+            py,
+            name,
+            &PtrRows { py, ptrs },
+            row_count,
+            false,
+            parent_nulls,
+        ),
         ChType::Nullable(inner) => {
             // Nullable(Point) -> Nullable(Tuple), Nullable(SAF(T)) -> Nullable(T);
             // the physical delegate governs the nullable element shape.
             if let Some(delegate) = inner.physical_delegate() {
-                return build_element_column(py, name, &ChType::Nullable(Box::new(delegate)), ptrs);
+                return build_element_column(
+                    py,
+                    name,
+                    &ChType::Nullable(Box::new(delegate)),
+                    ptrs,
+                    parent_nulls,
+                );
             }
             if let ChType::Tuple(elements) = inner.as_ref() {
-                return tuple_column_from_seq(py, name, elements, &seq, row_count, true);
+                return tuple_column_from_seq(py, name, elements, &seq, row_count, true, None);
             }
             if matches!(inner.as_ref(), ChType::Nothing) {
                 return nothing_column_from_seq(&seq, row_count, true);
@@ -351,6 +363,7 @@ pub(super) fn build_element_column(
                     &PtrRows { py, ptrs },
                     row_count,
                     true,
+                    None,
                 );
             }
             if let ChType::QBit {
@@ -441,12 +454,28 @@ pub(super) fn build_tuple_column(
     let column_values = ColumnValues::new(values, name)?;
     check_row_count(name, &column_values, row_count)?;
     if let Ok(list) = values.cast_exact::<PyList>() {
-        return tuple_column_from_seq(py, name, elements, &ListSeq(list), row_count, nullable);
+        return tuple_column_from_seq(
+            py,
+            name,
+            elements,
+            &ListSeq(list),
+            row_count,
+            nullable,
+            None,
+        );
     }
     if let Ok(tuple) = values.cast_exact::<PyTuple>() {
-        return tuple_column_from_seq(py, name, elements, &TupleSeq(tuple), row_count, nullable);
+        return tuple_column_from_seq(
+            py,
+            name,
+            elements,
+            &TupleSeq(tuple),
+            row_count,
+            nullable,
+            None,
+        );
     }
-    let mut builder = TupleBuilder::new(py, name, elements, row_count, nullable);
+    let mut builder = TupleBuilder::new(py, name, elements, row_count, nullable, None);
     for row in 0..row_count {
         let value = column_values.get_item(row)?;
         builder.push_row(&value, row)?;
@@ -462,8 +491,9 @@ fn tuple_column_from_seq<S: FastSeq>(
     seq: &S,
     row_count: usize,
     nullable: bool,
+    parent_nulls: Option<&[u8]>,
 ) -> PyResult<Column> {
-    let mut builder = TupleBuilder::new(py, name, elements, row_count, nullable);
+    let mut builder = TupleBuilder::new(py, name, elements, row_count, nullable, parent_nulls);
     for row in 0..row_count {
         // SAFETY: row < row_count, the container size the caller checked and
         // every fallback revalidates; the strong reference keeps the row
@@ -486,6 +516,7 @@ struct TupleBuilder<'a, 'py> {
     elements: &'a [(Option<String>, ChType)],
     flats: Vec<FlatRefs>,
     null_map: Option<Vec<u8>>,
+    parent_nulls: Option<&'a [u8]>,
     defaults: Option<Vec<Py<PyAny>>>,
     names: Option<Vec<Bound<'py, PyString>>>,
     dict_mode: Option<bool>,
@@ -499,6 +530,7 @@ impl<'a, 'py> TupleBuilder<'a, 'py> {
         elements: &'a [(Option<String>, ChType)],
         row_count: usize,
         nullable: bool,
+        parent_nulls: Option<&'a [u8]>,
     ) -> Self {
         let names: Option<Vec<Bound<'py, PyString>>> =
             (!elements.is_empty() && elements.iter().all(|(n, _)| n.is_some())).then(|| {
@@ -518,6 +550,7 @@ impl<'a, 'py> TupleBuilder<'a, 'py> {
                 })
                 .collect(),
             null_map: nullable.then(|| Vec::with_capacity(row_count)),
+            parent_nulls,
             defaults: None,
             names,
             dict_mode: None,
@@ -531,7 +564,7 @@ impl<'a, 'py> TupleBuilder<'a, 'py> {
 
     fn push_row(&mut self, value: &Bound<'_, PyAny>, row: usize) -> PyResult<()> {
         if value.is_none() {
-            if self.null_map.is_none() {
+            if self.null_map.is_none() && !self.parent_nulls.is_some_and(|nulls| nulls[row] != 0) {
                 return Err(PyValueError::new_err(format!(
                     "column {:?} row {row} is None but {} is not Nullable",
                     self.name,
@@ -681,6 +714,9 @@ impl<'a, 'py> TupleBuilder<'a, 'py> {
 
     fn finish(self) -> PyResult<Column> {
         let mut fields = Vec::with_capacity(self.elements.len());
+        // Tuple fields keep the parent's row positions. Only a nullable tuple
+        // writes its own null map, but nested fields must skip hidden rows too.
+        let hidden = self.null_map.as_deref().or(self.parent_nulls);
         for (index, ((element_name, element_type), flat)) in
             self.elements.iter().zip(&self.flats).enumerate()
         {
@@ -688,7 +724,7 @@ impl<'a, 'py> TupleBuilder<'a, 'py> {
                 Some(n) => format!("{n:?}"),
                 None => index.to_string(),
             };
-            let column = build_element_column(self.py, self.name, element_type, &flat.ptrs)
+            let column = build_element_column(self.py, self.name, element_type, &flat.ptrs, hidden)
                 .map_err(|err| remap_tuple_element_err(self.py, self.name, &label, err))?;
             fields.push(column);
         }
@@ -847,10 +883,11 @@ impl<'a, 'py> MapBuilder<'a, 'py> {
 
     fn finish(self) -> PyResult<Column> {
         let total = self.keys.ptrs.len();
-        let keys_column = build_element_column(self.py, self.name, self.key_type, &self.keys.ptrs)
-            .map_err(|err| remap_flat_err(self.py, self.name, &self.offsets, "key", err))?;
+        let keys_column =
+            build_element_column(self.py, self.name, self.key_type, &self.keys.ptrs, None)
+                .map_err(|err| remap_flat_err(self.py, self.name, &self.offsets, "key", err))?;
         let values_column =
-            build_element_column(self.py, self.name, self.value_type, &self.values.ptrs)
+            build_element_column(self.py, self.name, self.value_type, &self.values.ptrs, None)
                 .map_err(|err| remap_flat_err(self.py, self.name, &self.offsets, "value", err))?;
         let entries = Column::Tuple(TupleColumn::new(vec![keys_column, values_column], total));
         Ok(Column::Map(MapColumn::new(self.offsets, entries)))
