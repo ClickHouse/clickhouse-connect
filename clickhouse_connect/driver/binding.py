@@ -1050,7 +1050,7 @@ def _insert_target_end(query: str, index: int, state: _SqlScanState) -> int:
 
 
 # Words after which an expression needs an operand, so the next word is a name even if it is SELECT, WITH or VALUES
-_SQL_OPERAND_KEYWORDS = frozenset("BY AND OR IN IS FROM LIKE ILIKE REGEXP TO BETWEEN DIV MOD ZONE AS WHEN THEN ELSE".split())
+_SQL_OPERAND_KEYWORDS = frozenset("BY AND OR IN FROM LIKE ILIKE REGEXP TO BETWEEN DIV MOD ZONE AS WHEN THEN ELSE REPLACE".split())
 
 
 def _insert_values_start(query: str) -> int:
@@ -1065,9 +1065,12 @@ def _insert_values_start(query: str) -> int:
             return -1
         # The dot in 1. belongs to the number, and the one in t.1.x starts a name
         if token == _SQL_TOKEN_NON_KEYWORD_WORD and query[token_end : token_end + 1] == "." and query[index - 1] != ".":
-            token_end += query[index:token_end].isdigit()
+            token_end += query[index:token_end].replace("_", "").isdigit()
         if token != _SQL_TOKEN_WORD and token not in _SQL_TRIVIA:
-            operand = token == _SQL_TOKEN_PUNCTUATION and query[index] not in "]}"
+            previous = ""
+            # A * where an operand is due is a wildcard, not a multiplication or the end of ~*
+            wildcard = operand and query[index] == "*" and query[index - 1] != "~"
+            operand = token == _SQL_TOKEN_PUNCTUATION and query[index] not in "]}" and not wildcard
         if token == _SQL_TOKEN_OPEN_PAREN:
             depth += 1
         elif token == _SQL_TOKEN_CLOSE_PAREN:
@@ -1083,9 +1086,9 @@ def _insert_values_start(query: str) -> int:
                         return -1
             elif operand and word != "NOT":
                 word = ""
-            elif word == "VALUES":
+            elif word == "VALUES" and previous != "EXCEPT":
                 return token_end
-            elif word in ("SELECT", "WITH") or previous == "FORMAT":
+            elif word in ("SELECT", "WITH") or previous == "FORMAT" or (word == "FROM" and previous != "DISTINCT"):
                 return -1
             # NOT is a prefix where an operand is due, and otherwise the start of NOT IN, NOT LIKE or NOT BETWEEN
             if word != "NOT":

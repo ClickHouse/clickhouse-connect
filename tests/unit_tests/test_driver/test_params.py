@@ -1611,6 +1611,13 @@ def test_finalize_query_reads_the_insert_target_as_a_name(query, expected):
         "/* key */ select",
         "a > 1.",
         "a.1.values",
+        "*",
+        "t.*",
+        "a * values",
+        "a ~* values",
+        "a > 1_000.",
+        "* EXCEPT values",
+        "* REPLACE values + 1 AS a",
     ],
 )
 def test_finalize_query_reads_keywords_in_the_partition_key_as_names(key):
@@ -1624,6 +1631,18 @@ def test_finalize_query_reads_keywords_in_the_partition_key_as_names(key):
     )
     assert finalize_query(f"{insert} SELECT %(m)s", parameters) == f"{bound} SELECT map('a', 1)"
     assert finalize_query(f"{insert} WITH %(m)s AS x SELECT x", parameters) == f"{bound} WITH map('a', 1) AS x SELECT x"
+
+
+@pytest.mark.usefixtures("map_format")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "INSERT INTO t FROM s JOIN values('m Map(String, UInt8)', %(m)s) AS v ON 1 SELECT m",
+        "INSERT INTO t (SELECT * FROM s) EXCEPT SELECT * FROM values('m Map(String, UInt8)', %(m)s)",
+    ],
+)
+def test_finalize_query_reads_values_in_the_query_of_an_insert_as_a_table_function(query):
+    assert finalize_query(query, {"m": {"a": 1}}) == query.replace("%(m)s", "map('a', 1)")
 
 
 @pytest.mark.usefixtures("map_format")
