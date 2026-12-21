@@ -60,6 +60,17 @@ def test_executemany_with_tuple_rows(dbapi_connection, table_context: Callable):
         assert cursor.fetchall() == [(13, "user_1"), (79, "user_2")]
 
 
+def test_executemany_deduplicates_retries_without_dropping_rows(dbapi_connection, table_context: Callable):
+    with table_context("dbapi_dedup", ["id UInt32"], settings={"non_replicated_deduplication_window": 100}):
+        cursor = dbapi_connection.cursor()
+        query = "INSERT INTO dbapi_dedup (id) VALUES (%s)"
+        for _ in range(2):
+            cursor.executemany(query, [(1,), (2,)], settings={"insert_deduplication_token": "tok"})
+            cursor.executemany(query, [(3,)], settings={"insert_deduplication_token": "tok_1"})
+            cursor.execute("SELECT id FROM dbapi_dedup ORDER BY id")
+            assert cursor.fetchall() == [(1,), (2,), (3,)]
+
+
 def test_executemany_with_dict_rows(dbapi_connection, table_context: Callable):
     with table_context("dbapi_executemany_dicts", ["id UInt32", "name String"]):
         cursor = dbapi_connection.cursor()
