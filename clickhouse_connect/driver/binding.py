@@ -1014,33 +1014,37 @@ def finalize_query(query: str, parameters: Sequence | dict[str, Any] | None, ser
 _percent_spec_re = re.compile(r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[diouxXeEfFgGcrsa%]")
 
 
-def _next_significant_token(query: str, index: int, heredoc_ends: dict[str, int]) -> tuple[int, int, int]:
+def _next_significant_token(query: str, index: int, state: _SqlScanState) -> tuple[int, int, int]:
     """The kind, start and end of the next token that is not trivia; INVALID at the end of the query."""
     while index < len(query):
-        token, token_end = _next_sql_token(query, index, heredoc_ends)
-        if token != _SQL_TOKEN_TRIVIA:
+        token, token_end = _next_sql_token(query, index, state)
+        if token not in _SQL_TRIVIA:
             return token, index, token_end
         index = token_end
     return _SQL_TOKEN_INVALID, index, index
 
 
-def _insert_target_end(query: str, index: int, heredoc_ends: dict[str, int]) -> int:
+# Tokens that cannot be a table or function name
+_SQL_NOT_NAME = (_SQL_TOKEN_INVALID, _SQL_TOKEN_SEMICOLON, _SQL_TOKEN_OPEN_PAREN, _SQL_TOKEN_CLOSE_PAREN)
+
+
+def _insert_target_end(query: str, index: int, state: _SqlScanState) -> int:
     """The end of the target after INSERT INTO, read as the server reads it: an optional TABLE, then FUNCTION and
     the function name, or [db.]table. Keywords are not reserved, so the names may be SELECT, VALUES or FORMAT."""
-    token, start, end = _next_significant_token(query, index, heredoc_ends)
+    token, start, end = _next_significant_token(query, index, state)
     if token == _SQL_TOKEN_WORD and query[start:end].upper() == "TABLE":
-        token, start, end = _next_significant_token(query, end, heredoc_ends)
+        token, start, end = _next_significant_token(query, end, state)
     function = token == _SQL_TOKEN_WORD and query[start:end].upper() == "FUNCTION"
     if function:
-        token, start, end = _next_significant_token(query, end, heredoc_ends)
-    if token not in (_SQL_TOKEN_WORD, _SQL_TOKEN_OTHER):
+        token, start, end = _next_significant_token(query, end, state)
+    if token in _SQL_NOT_NAME:
         return -1
     if function:
         return end
-    dot, dot_start, dot_end = _next_significant_token(query, end, heredoc_ends)
-    if dot == _SQL_TOKEN_OTHER and query[dot_start:dot_end] == ".":
-        token, start, end = _next_significant_token(query, dot_end, heredoc_ends)
-        if token not in (_SQL_TOKEN_WORD, _SQL_TOKEN_OTHER):
+    dot, dot_start, dot_end = _next_significant_token(query, end, state)
+    if dot == _SQL_TOKEN_PUNCTUATION and query[dot_start:dot_end] == ".":
+        token, start, end = _next_significant_token(query, dot_end, state)
+        if token in _SQL_NOT_NAME:
             return -1
     return end
 
@@ -1049,10 +1053,10 @@ def _insert_values_start(query: str) -> int:
     """Where the data of a leading INSERT ... VALUES or FORMAT Values starts; -1 for any other statement."""
     if not _query_is_insert(query):
         return -1
-    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(query)} if "$" in query else {}
+    state = _SqlScanState()
     index, depth, into, previous = 0, 0, False, ""
     while index < len(query):
-        token, token_end = _next_sql_token(query, index, heredoc_ends)
+        token, token_end = _next_sql_token(query, index, state)
         if token == _SQL_TOKEN_INVALID:
             return -1
         if token == _SQL_TOKEN_OPEN_PAREN:
@@ -1062,10 +1066,10 @@ def _insert_values_start(query: str) -> int:
         elif token == _SQL_TOKEN_WORD and not depth:
             word = query[index:token_end].upper()
             if not into:
-                if word == "INSERT" and _next_keyword_is_into(query, token_end, heredoc_ends):
+                if word == "INSERT" and _next_keyword_is_into(query, token_end, state):
                     into = True
-                    _, _, into_end = _next_significant_token(query, token_end, heredoc_ends)
-                    token_end = _insert_target_end(query, into_end, heredoc_ends)
+                    _, _, into_end = _next_significant_token(query, token_end, state)
+                    token_end = _insert_target_end(query, into_end, state)
                     if token_end < 0:
                         return -1
             elif word == "VALUES":
