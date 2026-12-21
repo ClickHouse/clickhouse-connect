@@ -106,7 +106,10 @@ class ByteArraySource(ByteSource):
         if encoding is None:
             return [string_bytes]
 
-        return [string_bytes.decode(encoding)]
+        try:
+            return [string_bytes.decode(encoding)]
+        except UnicodeDecodeError:
+            return [string_bytes.hex()]
 
     def read_bytes_col(self, sz, num_rows):
         raise NotImplementedError("read_bytes_col not needed for single-value decoding")

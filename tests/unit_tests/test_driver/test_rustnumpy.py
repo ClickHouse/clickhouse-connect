@@ -1,14 +1,12 @@
 import sys
+import warnings
 from array import array
-from datetime import datetime
 from types import SimpleNamespace
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from clickhouse_connect.datatypes.dynamic import typed_variant
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.datatypes.string import String
 from clickhouse_connect.datatypes.temporal import Time64
 from clickhouse_connect.driver import rustnumpy
 from clickhouse_connect.driver.exceptions import ProgrammingError
@@ -351,177 +349,105 @@ def test_low_card_time_converter_decodes_dictionary(byteorder, prefix):
     np.testing.assert_array_equal(values, np.array([-5, "NaT", 13], dtype="timedelta64[s]"))
 
 
-def test_nested_time64_converter_preserves_nanoseconds():
+@pytest.mark.parametrize("type_name,expected_type", [("Int8", "int8"), ("UInt64", "uint64"), ("Float32", "float32"), ("Bool", "bool")])
+def test_leaf_materializer_preserves_numpy_scalar_width(type_name, expected_type):
     np = pytest.importorskip("numpy")
-    ch_type = get_from_name("Array(Tuple(Time, Nullable(Time64(9))))")
-
-    class _Batch:
-        @staticmethod
-        def column_data(_index, *, raw_time_ticks):
-            assert raw_time_ticks is True
-            return [[(-5, -1), (13, None), (79, 1)]]
-
-    context = type("Context", (), {"as_pandas": False, "use_extended_dtypes": False, "use_numpy": True})()
-    result = rustnumpy._make_nested_time_convert(ch_type, context)(None, _Batch(), 0)
-
-    assert result == [
-        [
-            (np.timedelta64(-5, "s"), np.timedelta64(-1, "ns")),
-            (np.timedelta64(13, "s"), None),
-            (np.timedelta64(79, "s"), np.timedelta64(1, "ns")),
-        ]
-    ]
-
-
-def test_nested_data_type_time64_converter_preserves_units_and_extended_nulls():
-    np = pytest.importorskip("numpy")
-    pd = pytest.importorskip("pandas")
-    ch_type = get_from_name("Nested(v Time64(0), n Nullable(Time64(0)), i Nullable(Int64))")
-
-    class _Batch:
-        @staticmethod
-        def column_data(_index, *, raw_time_ticks):
-            assert raw_time_ticks is True
-            return [[{"v": -5, "n": None, "i": None}, {"v": 13, "n": 79, "i": 13}]]
-
-    np_context = QueryContext(use_numpy=True)
-    result = rustnumpy._make_nested_time_convert(ch_type, np_context)(None, _Batch(), 0)
-    assert result == [
-        [
-            {"v": np.timedelta64(-5, "s"), "n": None, "i": None},
-            {"v": np.timedelta64(13, "s"), "n": np.timedelta64(79, "s"), "i": 13},
-        ]
-    ]
-
-    pd_context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
-    result = rustnumpy._make_nested_time_convert(ch_type, pd_context)(None, _Batch(), 0)
-    assert result[0][0]["v"] == np.timedelta64(-5, "s")
-    assert np.isnat(result[0][0]["n"])
-    assert result[0][0]["n"].dtype == np.dtype("timedelta64[s]")
-    assert result[0][0]["i"] is pd.NA
-    assert result[0][1] == {"v": np.timedelta64(13, "s"), "n": np.timedelta64(79, "s"), "i": 13}
-
-
-def test_json_typed_time64_converter_preserves_dotted_path_units_and_shared_data(monkeypatch):
-    np = pytest.importorskip("numpy")
-    ch_type = get_from_name("JSON(`v` Time64(0), `nested.t` Nullable(Time64(0)), `items` Array(Time64(0)), `plain` Int64)")
-    original_segments = rustnumpy.dynamic_module._json_path_segments
-    prepared_paths = []
-
-    def track_segments(path):
-        prepared_paths.append(path)
-        return original_segments(path)
-
-    monkeypatch.setattr(rustnumpy.dynamic_module, "_json_path_segments", track_segments)
-
-    class _Batch:
-        @staticmethod
-        def column_data(_index, *, raw_time_ticks):
-            assert raw_time_ticks is True
-            return [
-                {"v": -5, "nested": {"t": None}, "items": [13, 79], "plain": 13, "shared": _COMPOUND_JSON_CELL},
-                {"v": 79, "nested": {"t": 13}, "items": [], "plain": 79, "shared": _COMPOUND_JSON_CELL},
-            ]
-
-    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
-    result = rustnumpy._make_nested_time_convert(ch_type, context)(None, _Batch(), 0)
-
-    assert result[0]["v"] == np.timedelta64(-5, "s")
-    assert np.isnat(result[0]["nested"]["t"])
-    assert result[0]["nested"]["t"].dtype == np.dtype("timedelta64[s]")
-    assert result[0]["items"] == [np.timedelta64(13, "s"), np.timedelta64(79, "s")]
-    assert result[0]["shared"] == [np.uint8(1), np.uint8(2), np.uint8(3)]
-    assert all(type(value) is np.uint8 for value in result[0]["shared"])
-    assert result[1]["v"] == np.timedelta64(79, "s")
-    assert result[1]["nested"]["t"] == np.timedelta64(13, "s")
-    assert result[1]["shared"] == [np.uint8(1), np.uint8(2), np.uint8(3)]
-    assert sorted(prepared_paths) == ["items", "nested.t", "v"]
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True))
+    result = materialize(type_name, [False, True] if type_name == "Bool" else [13, 79], "native")
+    assert all(type(value) is np.dtype(expected_type).type for value in result)
 
 
 @pytest.mark.parametrize(
-    ("type_name", "expected"),
+    "type_name,kind,values",
     [
-        ("Array(Date)", True),
-        ("Array(DateTime('UTC'))", False),
-        ("Array(DateTime64(3, 'UTC'))", False),
-        ("Array(Nullable(DateTime64(3, 'UTC')))", True),
-        ("Tuple(Time, Nullable(Int64))", True),
-        ("Tuple(String, Nullable(Time))", False),
-        ("Nested(t Time64(0), n Nullable(Int64))", True),
+        ("Int8", "int8", [-13, 79]),
+        ("UInt64", "uint64", [13, 2**64 - 1]),
+        ("Float32", "float32", [1.5, -2.25]),
+        ("Float64", "float64", [1.5, -2.25]),
+        ("Date", "uint16", [0, 13]),
+        ("Date32", "int32", [-13, 79]),
+        ("DateTime", "uint32", [13, 79]),
+        ("DateTime64(9)", "int64", [-1, 1700000000123456789]),
+        ("Time", "int32", [-13, 79]),
+        ("Time64(9)", "int64", [-1, 13]),
+        ("SimpleAggregateFunction(anyLast, Int64)", "int64", [-13, 79]),
     ],
 )
-def test_needs_refinalize_only_gates_transforming_leaves(type_name, expected):
-    assert rustnumpy._needs_refinalize(get_from_name(type_name)) is expected
+@pytest.mark.parametrize("as_pandas", [False, True])
+def test_leaf_materializer_buffer_matches_object_values(type_name, kind, values, as_pandas):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("pandas")
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True, as_pandas=as_pandas, use_extended_dtypes=as_pandas))
+    payload = np.array(values, dtype=kind).tobytes()
+    actual = materialize(type_name, (kind, payload, len(values)), "native_buffer")
+    expected = materialize(type_name, values, "native")
+    np.testing.assert_array_equal(actual, expected)
+    assert [type(value) for value in actual] == [type(value) for value in expected]
 
 
-@pytest.mark.parametrize(
-    ("type_name", "column"),
-    [
-        ("Tuple(Nullable(Int64), String)", [(None, "untouched"), (13, "also untouched")]),
-        ("Map(String, Nullable(Int64))", [{"untouched": None}, {"also untouched": 13}]),
-    ],
-)
-def test_refinalize_skips_unaffected_sibling_leaves(monkeypatch, type_name, column):
+@pytest.mark.parametrize("storage", ["python", "pyarrow"])
+@pytest.mark.parametrize("use_none", [False, True])
+def test_leaf_materializer_string_extended_matches_scalar_values(storage, use_none):
     pd = pytest.importorskip("pandas")
-
-    def fail_finalize(*_args):
-        raise AssertionError("unaffected String leaf was finalized")
-
-    monkeypatch.setattr(String, "_finalize_column", fail_finalize)
-    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
-
-    result = rustnumpy._refinalize_leaves(get_from_name(type_name), column, context)
-
-    leaf = result[0][0] if isinstance(result[0], tuple) else result[0]["untouched"]
-    assert leaf is pd.NA
-
-
-class _ObjectExitBatch:
-    def __init__(self, column):
-        self._column = column
-
-    def column_data(self, _index):
-        return list(self._column)
+    if storage == "pyarrow":
+        pytest.importorskip("pyarrow")
+    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True, use_none=use_none, max_str_len=3)
+    materialize = rustnumpy._make_leaf_materializer(context)
+    with pd.option_context("mode.string_storage", storage):
+        result = materialize("Nullable(String)", ["user_1", None, "ff"], "native")
+        assert result[0] == "user_1"
+        assert type(result[0]) is str
+        assert result[1] is pd.NA if use_none else result[1] == ""
+        assert result[2] == "ff"
 
 
-@pytest.mark.parametrize("type_name", ["DateTime('America/Denver')", "DateTime64(3, 'America/Denver')"])
-def test_object_convert_numpy_keeps_stdlib_aware_datetimes(type_name):
-    pytest.importorskip("numpy")
-    tz = ZoneInfo("America/Denver")
-    values = [None, datetime.fromtimestamp(13, tz), datetime.fromtimestamp(79, tz)]
-
-    converter = rustnumpy._make_object_convert(get_from_name(f"Nullable({type_name})"), QueryContext(use_numpy=True))
-    result = converter(None, _ObjectExitBatch(values), 0)
-
-    assert list(result) == values
-    assert type(result[1]) is datetime
-
-
-@pytest.mark.parametrize("type_name", ["DateTime('America/Denver')", "DateTime64(3, 'America/Denver')"])
-def test_object_convert_numpy_aware_datetimes_without_pandas(monkeypatch, type_name):
-    pytest.importorskip("numpy")
-    monkeypatch.setattr(rustnumpy.options, "pd", None)
-    tz = ZoneInfo("America/Denver")
-    values = [None, datetime.fromtimestamp(13, tz)]
-
-    converter = rustnumpy._make_object_convert(get_from_name(f"Nullable({type_name})"), QueryContext(use_numpy=True))
-    result = converter(None, _ObjectExitBatch(values), 0)
-
-    assert list(result) == values
-
-
-@pytest.mark.parametrize("type_name", ["DateTime('America/Denver')", "DateTime64(3, 'America/Denver')"])
-def test_refinalize_nullable_named_timezone_datetimes(type_name):
+@pytest.mark.parametrize("type_name", ["Nullable(Float32)", "Nullable(Float64)"])
+def test_leaf_materializer_nullable_float_uses_python_scalars(type_name):
     pd = pytest.importorskip("pandas")
-    timezone = ZoneInfo("America/Denver")
-    value = datetime.fromtimestamp(1, timezone)
-    ch_type = get_from_name(f"Array(Nullable({type_name}))")
-    context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True)
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
+    result = materialize(type_name, [1.5, None], "native")
+    assert type(result[0]) is float
+    assert type(result[1]) is float
+    assert pd.isna(result[1])
 
-    result = rustnumpy._refinalize_leaves(ch_type, [[None, value]], context)
 
-    assert result[0][0] is pd.NaT
-    assert result[0][1] == pd.Timestamp(value)
+def test_leaf_materializer_unwraps_simple_aggregate_function():
+    pd = pytest.importorskip("pandas")
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
+    result = materialize("SimpleAggregateFunction(max, Nullable(String))", ["user_1", None], "native")
+    assert result[0] == "user_1"
+    assert result[1] is pd.NA
+
+
+@pytest.mark.parametrize("storage", ["dynamic_shared", "json_shared"])
+def test_leaf_materializer_shared_values_use_binary_decoder(storage):
+    np = pytest.importorskip("numpy")
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True, max_str_len=3))
+    result = materialize("Dynamic", [b"\x1e\x01\x02\x0d\x4f"], storage)
+    assert result == [[13, 79]]
+    assert all(type(value) is np.uint8 for value in result[0])
+
+
+def test_leaf_materializer_keeps_shared_origin_fallbacks():
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True))
+    assert materialize("Dynamic", [b"plain"], "dynamic_shared") == ["plain"]
+    assert materialize("JSON", [b"plain"], "json_shared") == [b"plain"]
+
+
+@pytest.mark.parametrize("as_pandas", [False, True])
+def test_leaf_materializer_datetime64_keeps_raw_nanoseconds(as_pandas):
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True, as_pandas=as_pandas, use_extended_dtypes=as_pandas))
+    result = materialize("Nullable(DateTime64(9, 'America/Denver'))", [-1, 1700000000123456789, None], "native")
+    if as_pandas:
+        assert result[0].value == -1
+        assert result[1].value == 1700000000123456789
+        assert str(result[1].tz) == "America/Denver"
+        assert result[2] is pd.NaT
+    else:
+        assert result[:2] == [np.datetime64(-1, "ns"), np.datetime64(1700000000123456789, "ns")]
+        assert result[2] is None
 
 
 class _ColBatch:
@@ -530,8 +456,12 @@ class _ColBatch:
     def __init__(self, columns):
         self._columns = columns
 
-    def column_data(self, index):
-        return list(self._columns[index])
+    def column_data(self, index, *, leaf_materializer=None):
+        if leaf_materializer is None:
+            return list(self._columns[index])
+        return list(
+            leaf_materializer("Nullable(String)" if None in self._columns[index] else "String", list(self._columns[index]), "native")
+        )
 
 
 def _extended_pandas_context():
@@ -757,7 +687,23 @@ def test_array_time_buffers_reject_unsupported_precision(scale, wrapper):
 def test_container_time_buffer_scope_keeps_object_routes(monkeypatch, declared):
     marker = object()
     monkeypatch.setattr(rustnumpy, "_make_object_convert", lambda *_args: lambda *_args: marker)
-    monkeypatch.setattr(rustnumpy, "_make_nested_time_convert", lambda *_args: lambda *_args: marker)
     converter = rustnumpy._build_converter(get_from_name(declared), QueryContext(use_numpy=True))
     assert not converter.needs_arrow
     assert converter(None, None, 0) is marker
+
+
+def test_nullable_noop_policy_retains_input_list():
+    values = [13, None, 79]
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True))
+    assert materialize("Nullable(Int64)", values, "native") is values
+    with pytest.raises(ValueError, match="Unknown leaf storage"):
+        materialize("Int64", values, "unknown")
+
+
+def test_nullable_date_nat_has_a_unit():
+    pytest.importorskip("pandas")
+    materialize = rustnumpy._make_leaf_materializer(QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        result = materialize("Nullable(Date)", [13, None], "native")
+    assert str(result[1]) == "NaT"

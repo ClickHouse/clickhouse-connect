@@ -18,6 +18,7 @@ from clickhouse_connect.driver.constants import PROTOCOL_VERSION_WITH_LOW_CARD
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.models import ColumnDef, SettingDef, setting_status
+from clickhouse_connect.driver.query import QueryResult
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ class InitializationResult:
     protocol_version: int
     timezone_dst_safe: bool
     apply_server_timezone: bool
+    builtin_settings: frozenset[str]
 
 
 InitializationSequence = Generator[Operation, object, InitializationResult]
@@ -65,22 +67,32 @@ def _named_rows(result: object, description: str) -> Iterable[Mapping[str, Any]]
     raise OperationalError(f"Unexpected response to {description} query: {result!r}")
 
 
-def _setting_definitions(result: object) -> dict[str, SettingDef]:
-    definitions: dict[str, SettingDef] = {}
-    for row in _named_rows(result, "server settings"):
-        if not isinstance(row, Mapping):
-            raise OperationalError(f"Unexpected row in server settings query: {row!r}")
-        try:
-            name = row["name"]
-            value = row["value"]
-            readonly = row["readonly"]
-        except KeyError as ex:
-            raise OperationalError(f"Unexpected row in server settings query: {row!r}") from ex
-        if not isinstance(name, str) or not isinstance(value, str) or not isinstance(readonly, int):
-            raise OperationalError(f"Unexpected row in server settings query: {row!r}")
-        setting = SettingDef(name=name, value=value, readonly=readonly)
-        definitions[setting.name] = setting
-    return definitions
+def _setting_definitions(result: object, include_setting_types: bool) -> tuple[dict[str, SettingDef], frozenset[str]]:
+    if not isinstance(result, QueryResult):
+        raise OperationalError(f"Unexpected response to server settings query: {result!r}")
+    if not result.column_names:
+        return {}, frozenset()
+    columns = dict(zip(result.column_names, result.result_columns))
+    try:
+        names, values, readonly = columns["name"], columns["value"], columns["readonly"]
+        setting_types = columns["type"] if include_setting_types else None
+    except KeyError as ex:
+        raise OperationalError(f"Unexpected row in server settings query: missing column {ex}") from ex
+
+    # Native decoding uses the same type for all values in a settings column.
+    if names and not (
+        isinstance(names[0], str)
+        and isinstance(values[0], str)
+        and isinstance(readonly[0], int)
+        and (setting_types is None or isinstance(setting_types[0], str))
+    ):
+        raise OperationalError(f"Unexpected row in server settings query: {tuple(column[0] for column in columns.values())!r}")
+
+    definitions = {name: SettingDef(name, value, flag) for name, value, flag in zip(names, values, readonly)}
+    builtin_settings = (
+        frozenset(name for name, kind in zip(names, setting_types) if kind != "Custom") if setting_types is not None else frozenset()
+    )
+    return definitions, builtin_settings
 
 
 def init_sequence(config: ClientConfig) -> InitializationSequence:
@@ -109,8 +121,9 @@ def init_sequence(config: ClientConfig) -> InitializationSequence:
             tzutil.local_tz.tzname(None),
         )
 
-    settings_result = yield QueryOp("SELECT name, value, readonly FROM system.settings LIMIT 10000")
-    server_settings = _setting_definitions(settings_result)
+    columns = "name, value, readonly, type" if config.include_setting_types else "name, value, readonly"
+    settings_result = yield QueryOp(f"SELECT {columns} FROM system.settings LIMIT 10000")
+    server_settings, builtin_settings = _setting_definitions(settings_result, config.include_setting_types)
 
     protocol_version = 0
     if config.probe_http_protocol and common.get_setting("use_protocol_version"):
@@ -151,6 +164,7 @@ def init_sequence(config: ClientConfig) -> InitializationSequence:
         protocol_version=protocol_version,
         timezone_dst_safe=timezone_dst_safe,
         apply_server_timezone=apply_server_timezone,
+        builtin_settings=builtin_settings,
     )
 
 
@@ -177,6 +191,8 @@ def insert_context_sequence(
             for row in _named_rows(describe_result, "DESCRIBE TABLE")
             if row["default_type"] not in ("ALIAS", "MATERIALIZED")
         ]
+    elif column_types is not None:
+        column_types = [get_from_name(ch_type._server_type_name) if ch_type._server_type_name else ch_type for ch_type in column_types]
     if column_names is None or isinstance(column_names, str) and column_names == "*":
         column_names = [cd.name for cd in column_defs]
         column_types = [cd.ch_type for cd in column_defs]

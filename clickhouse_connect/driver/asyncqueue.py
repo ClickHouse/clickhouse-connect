@@ -1,7 +1,8 @@
 import asyncio
 import threading
 from collections import deque
-from typing import Any, Generic, TypeVar
+from collections.abc import Sized
+from typing import Any, Generic, TypeVar, cast
 
 from clickhouse_connect.driver.exceptions import ProgrammingError
 
@@ -16,8 +17,10 @@ EOF_SENTINEL: Any = object()
 class AsyncSyncQueue(Generic[T]):
     """High-performance bridge between AsyncIO and Threading."""
 
-    def __init__(self, maxsize: int = 100):
+    def __init__(self, maxsize: int = 100, *, max_bytes: int | None = None):
         self._maxsize = maxsize
+        self._max_bytes = max_bytes
+        self._queued_bytes = 0
         self._queue: deque[T] = deque()
         self._shutdown = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -98,6 +101,16 @@ class AsyncSyncQueue(Generic[T]):
                 self._async_getters.clear()
                 self._async_putters.clear()
 
+    def _full(self) -> bool:
+        return (self._maxsize > 0 and len(self._queue) >= self._maxsize) or (
+            self._max_bytes is not None and bool(self._queue) and self._queued_bytes >= self._max_bytes
+        )
+
+    @property
+    def queued_bytes(self) -> int:
+        with self._lock:
+            return self._queued_bytes
+
     @property
     def qsize(self) -> int:
         with self._lock:
@@ -122,6 +135,8 @@ class _SyncQueueInterface(Generic[T]):
                 return EOF_SENTINEL
 
             item = self._p._queue.popleft()
+            if self._p._max_bytes is not None:
+                self._p._queued_bytes -= len(cast(Sized, item))
             self._p._sync_not_full.notify()
             self._p._wakeup_async_waiter(self._p._async_putters)
 
@@ -132,7 +147,7 @@ class _SyncQueueInterface(Generic[T]):
             if self._p._shutdown:
                 raise RuntimeError("Queue is shutdown")
 
-            while self._p._maxsize > 0 and len(self._p._queue) >= self._p._maxsize:
+            while self._p._full():
                 if not block:
                     raise Full()
 
@@ -142,6 +157,8 @@ class _SyncQueueInterface(Generic[T]):
                 if self._p._shutdown:
                     raise RuntimeError("Queue is shutdown")
 
+            if self._p._max_bytes is not None:
+                self._p._queued_bytes += len(cast(Sized, item))
             self._p._queue.append(item)
 
             self._p._sync_not_empty.notify()
@@ -158,6 +175,8 @@ class _AsyncQueueInterface(Generic[T]):
             with self._p._lock:
                 if self._p._queue:
                     item = self._p._queue.popleft()
+                    if self._p._max_bytes is not None:
+                        self._p._queued_bytes -= len(cast(Sized, item))
                     self._p._sync_not_full.notify()
                     self._p._wakeup_async_waiter(self._p._async_putters)
                     return item
@@ -184,7 +203,9 @@ class _AsyncQueueInterface(Generic[T]):
                 if self._p._shutdown:
                     raise RuntimeError("Queue is shutdown")
 
-                if self._p._maxsize <= 0 or len(self._p._queue) < self._p._maxsize:
+                if not self._p._full():
+                    if self._p._max_bytes is not None:
+                        self._p._queued_bytes += len(cast(Sized, item))
                     self._p._queue.append(item)
                     self._p._sync_not_empty.notify()
                     self._p._wakeup_async_waiter(self._p._async_getters)

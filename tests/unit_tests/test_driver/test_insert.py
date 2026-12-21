@@ -81,6 +81,26 @@ def test_convert_pandas_integer_missing_values(dtype, type_name):
     pd.testing.assert_frame_equal(source, original)
 
 
+@pytest.mark.parametrize(
+    "type_name,dtype",
+    [
+        ("SimpleAggregateFunction(anyLast, Nullable(Int32))", "Int32"),
+        ("SimpleAggregateFunction(anyLast, Nullable(UInt64))", "UInt64"),
+        ("SimpleAggregateFunction(anyLast, Nullable(Float64))", "float64"),
+        ("SimpleAggregateFunction(anyLast, Nullable(Int32))", "float64"),
+        ("SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, Nullable(Int32)))", "Int32"),
+    ],
+)
+def test_convert_pandas_nullable_simple_aggregate(type_name, dtype):
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"value": pd.Series([13, None, 79], dtype=dtype)})
+    ctx = InsertContext("fake_table", ["value"], [get_from_name(type_name)], source)
+
+    (column,) = next(ctx.next_block()).column_data
+    assert list(column) == [13, None, 79]
+    assert type(column[0]) is (float if "Float64" in type_name else int)
+
+
 @pytest.mark.parametrize("type_name", ["Int128", "UInt128", "Int256", "UInt256"])
 def test_convert_pandas_wide_integer_keeps_missing(type_name):
     pd = pytest.importorskip("pandas")

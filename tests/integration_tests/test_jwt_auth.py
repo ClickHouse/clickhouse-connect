@@ -1,11 +1,11 @@
+import time
 from os import environ
 
+import jwt
 import pytest
 
 from clickhouse_connect.driver import ProgrammingError, create_async_client, create_client
 from tests.integration_tests.conftest import TestConfig
-
-pytest.skip("JWT tests are not yet configured", allow_module_level=True)
 
 
 def test_jwt_auth_sync_client(test_config: TestConfig):
@@ -204,9 +204,8 @@ def test_token_provider_sync_client_refresh(test_config: TestConfig):
     )
     assert provider.calls == 1  # initial token only
 
-    # A real token can't be made to expire on demand, so simulate the server
-    # rejecting the current token by overwriting the auth header with a bad value.
-    client.set_access_token("invalid.jwt.token")
+    # Swap in an expired token so the server rejects the next request.
+    client.set_access_token(make_access_token(expires_in=-600))
     result = client.query(query=CHECK_CLOUD_MODE_QUERY).result_set
     assert result == [(True,)]
     assert provider.calls == 2  # provider re-invoked exactly once to refresh
@@ -225,8 +224,7 @@ async def test_token_provider_async_client_refresh(test_config: TestConfig):
     )
     assert provider.calls == 1  # initial token only
 
-    # See the sync variant above for why the header is poisoned manually.
-    client.set_access_token("invalid.jwt.token")
+    client.set_access_token(make_access_token(expires_in=-600))
     result = (await client.query(query=CHECK_CLOUD_MODE_QUERY)).result_set
     assert result == [(True,)]
     assert provider.calls == 2  # provider re-invoked exactly once to refresh
@@ -260,14 +258,32 @@ async def test_token_provider_async_client_config_errors():
 
 
 CHECK_CLOUD_MODE_QUERY = "SELECT value='1' FROM system.settings WHERE name='cloud_mode'"
-JWT_SECRET_ENV_KEY = "CLICKHOUSE_CONNECT_TEST_JWT_SECRET"
+JWT_PRIVATE_KEY_ENV_KEY = "CLICKHOUSE_CONNECT_TEST_JWT_PRIVATE_KEY"
+JWT_ISSUER = "https://github.com/ClickHouse/clickhouse-connect"
+JWT_AUDIENCE = "clickhouse-connect-ci"
+JWT_KEY_ID = "ci-1"
 
 
-def make_access_token():
-    secret = environ.get(JWT_SECRET_ENV_KEY)
-    if not secret:
-        raise ValueError(f"{JWT_SECRET_ENV_KEY} environment variable is not set")
-    return secret
+def make_access_token(expires_in: int = 900) -> str:
+    """Sign a token for the test service's cc-ci JWT provider.
+
+    The provider trusts the public key in jwt_ci_jwks.json. A negative
+    ``expires_in`` returns an already expired token.
+    """
+    private_key = environ.get(JWT_PRIVATE_KEY_ENV_KEY)
+    if not private_key:
+        pytest.skip(f"{JWT_PRIVATE_KEY_ENV_KEY} environment variable is not set")
+    now = int(time.time())
+    expires_at = now + expires_in
+    payload = {
+        "iss": JWT_ISSUER,
+        "aud": JWT_AUDIENCE,
+        "sub": "clickhouse_connect_ci",
+        # Back-dated to tolerate clock skew
+        "iat": min(now, expires_at) - 60,
+        "exp": expires_at,
+    }
+    return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": JWT_KEY_ID})
 
 
 class _SequenceTokenProvider:

@@ -118,7 +118,7 @@ class AsyncClient(AsyncBackendClient):
         connect_timeout: float = 10,
         send_receive_timeout: float = 300,
         client_name: str | None = None,
-        verify: bool | str = True,
+        verify: bool | int | str | None = True,
         ca_cert: str | None = None,
         client_cert: str | None = None,
         client_cert_key: str | None = None,
@@ -175,7 +175,7 @@ class AsyncClient(AsyncBackendClient):
             credentials = b64encode(f"{username}:{password}".encode()).decode()
             self.headers["Authorization"] = f"Basic {credentials}"
 
-        self.headers["User-Agent"] = common.build_client_name(client_name)
+        self.headers["User-Agent"] = common.build_client_name(client_name, mode="async")
         # Prevent aiohttp from automatically requesting compressed responses
         # We'll manually set Accept-Encoding when compression is desired
         self.headers["Accept-Encoding"] = "identity"
@@ -232,7 +232,6 @@ class AsyncClient(AsyncBackendClient):
         transform = _make_native_transform(native_codec)
         client_settings: dict[str, str] = {}
         self._reported_libs: set[str] = set()
-        self.headers["User-Agent"] = self.headers["User-Agent"].replace("mode:sync;", "mode:async;")
         if headers:
             self.headers.update(headers)
         if not isinstance(transform, NativeTransform):

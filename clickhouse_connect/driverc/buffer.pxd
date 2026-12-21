@@ -7,6 +7,7 @@ cdef class ResponseBuffer:
         char* buffer
         char* slice
         unsigned char _read_byte_load(self) except ?255
+        unsigned long long _read_leb128_tail(self, unsigned char b) except? -1
         char* read_bytes_c(self, unsigned long long sz) except NULL
         Py_buffer buff_source
         cdef object _read_str_col(self, unsigned long long num_rows, char * encoding)

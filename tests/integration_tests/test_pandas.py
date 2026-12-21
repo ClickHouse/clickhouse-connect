@@ -3,7 +3,7 @@ import random
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 from io import StringIO
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -115,6 +115,23 @@ def test_pandas_integer_missing_defaults(param_client, call, table_context, dtyp
         rows = call(param_client.query, "SELECT value FROM test_pandas_integer_missing_defaults ORDER BY id").result_rows
         assert rows == [(13,), (None if nullable else 0,), (79,)]
     pd.testing.assert_frame_equal(source, original)
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("inner_type,dtype", [("Int32", "Int32"), ("UInt64", "UInt64"), ("Float64", "float64"), ("Int32", "float64")])
+def test_pandas_nullable_simple_aggregate(param_client, call, inner_type, dtype):
+    table = f"test_pandas_nullable_simple_aggregate_{uuid4().hex}"
+    source = pd.DataFrame({"id": [0, 1, 2], "value": pd.Series([13, None, 79], dtype=dtype)})
+    call(
+        param_client.command,
+        f"CREATE TABLE {table} (id UInt8, value SimpleAggregateFunction(anyLast, Nullable({inner_type}))) ENGINE Memory",
+    )
+    try:
+        call(param_client.insert_df, table, source)
+        rows = call(param_client.query, f"SELECT value FROM {table} ORDER BY id").result_rows
+        assert rows == [(13,), (None,), (79,)]
+    finally:
+        call(param_client.command, f"DROP TABLE {table}")
 
 
 @pytest.mark.local_only
@@ -688,6 +705,7 @@ def test_pandas_datetime64_scale_resolution(param_client: Client, call, table_co
         assert _dtype_unit(result_df["dt9"].dtype) == "ns"
 
 
+@pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP")
 def test_pandas_query_df_arrow(param_client: Client, call, table_context: Callable):
     """Test Arrow dtype backend for query results."""
     if arrow is None:
@@ -713,6 +731,7 @@ def test_pandas_query_df_arrow(param_client: Client, call, table_context: Callab
             assert isinstance(dt, pd.ArrowDtype)
 
 
+@pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP")
 def test_pandas_insert_df_arrow(param_client: Client, call, table_context: Callable):
     """Test Arrow dtype insert."""
     if arrow is None:
@@ -769,10 +788,8 @@ def test_pandas_timestamp_datetime64_insert_nanoseconds(param_client: Client, ca
         assert result.result_rows == [(value, value[:-3], value) for value in values]
 
 
-def test_pandas_map_values(param_client: Client, call, test_config):
+def test_pandas_map_values(param_client: Client, call):
     """Map columns in query_df match the decoded keys and values across blocks, including NULL values."""
-    if test_config.native_codec != "python":
-        pytest.skip("The Rust codec returns Python ints for Map values instead of NumPy scalars")
     query = (
         "SELECT map('k', number, 'v', number * 13) AS m,"
         " CAST(if(number % 2 = 0, map(), map('n', if(number = 1, NULL, number))), 'Map(String, Nullable(Int32))') AS nm"
@@ -834,9 +851,7 @@ def test_pandas_nullable_int(param_client: Client, call, type_name: str, dtype: 
 
 
 @pytest.mark.parametrize("block_size", [1, 2, 7])
-def test_pandas_nullable_uint64_precision(param_client: Client, call, test_config, block_size):
-    if test_config.native_codec != "python":
-        pytest.skip("The Rust codec still rounds large nested nullable UInt64 values")
+def test_pandas_nullable_uint64_precision(param_client: Client, call, block_size):
     query = (
         "SELECT x, [x] AS a, tuple(x) AS t, [tuple(x)] AS at, map('value', x) AS m FROM "
         "(SELECT CAST([9007199254740993, 9223372036854775808, NULL, 18446744073709551615], "
@@ -872,9 +887,7 @@ def test_pandas_nullable_datetime_null_blocks(param_client: Client, call, consum
 
 @pytest.mark.parametrize("scale,unit", [(3, "ms"), (6, "us")])
 @pytest.mark.parametrize("timezone", ["Asia/Tokyo", "America/New_York"])
-def test_pandas_nullable_datetime64_beyond_nanoseconds(param_client: Client, call, test_config, scale, unit, timezone):
-    if test_config.native_codec != "python":
-        pytest.skip("The Rust codec still converts nullable datetimes through nanoseconds on pandas 2")
+def test_pandas_nullable_datetime64_beyond_nanoseconds(param_client: Client, call, scale, unit, timezone):
     query = f"SELECT arrayJoin([toDateTime64('2299-01-01 12:34:56.123', {scale}, '{timezone}'), NULL]) AS dt"
     df = call(param_client.query_df, query)
     assert str(df["dt"].dtype) == f"datetime64[{unit}, {timezone}]"

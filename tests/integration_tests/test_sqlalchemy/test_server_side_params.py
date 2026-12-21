@@ -11,20 +11,14 @@ from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import Int32
 from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import String as ChString
 from clickhouse_connect.driver.binding import format_str
 from tests.integration_tests.conftest import TestConfig
-from tests.integration_tests.test_sqlalchemy.conftest import verify_tables_ready
+from tests.integration_tests.test_sqlalchemy.conftest import _engine_url, verify_tables_ready
 
 TABLE = "server_side_params_test"
 
 
 @fixture(scope="module", name="server_side_engine")
 def server_side_engine_fixture(test_config: TestConfig) -> Iterator[Engine]:
-    conn_str = (
-        f"clickhousedb://{test_config.username}:{test_config.password}@{test_config.host}:"
-        f"{test_config.port}/{test_config.test_database}?ca_cert=certifi"
-    )
-    if test_config.cloud:
-        conn_str += "&select_sequential_consistency=1"
-    engine = create_engine(conn_str, server_side_params=True)
+    engine = create_engine(_engine_url(test_config, test_config.interface), server_side_params=True)
     yield engine
     engine.dispose()
 

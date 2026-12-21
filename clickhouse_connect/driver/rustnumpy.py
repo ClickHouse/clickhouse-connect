@@ -14,18 +14,20 @@ enums, and remaining nullable columns take the rust python-object exit and are f
 import logging
 import sys
 from collections.abc import Callable, Sequence
-from typing import Any, cast
+from typing import Any
 
 from clickhouse_connect.datatypes import dynamic as dynamic_module
-from clickhouse_connect.datatypes.base import ClickHouseType
+from clickhouse_connect.datatypes.base import ArrayType, ClickHouseType
 from clickhouse_connect.datatypes.container import Array, Map, Nested, Tuple
-from clickhouse_connect.datatypes.numeric import BFloat16, Interval
+from clickhouse_connect.datatypes.geometric import MultiPolygon, Point, Polygon, Ring
+from clickhouse_connect.datatypes.numeric import BFloat16, Interval, UInt64
+from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.datatypes.special import SimpleAggregateFunction
 from clickhouse_connect.datatypes.string import String
 from clickhouse_connect.datatypes.temporal import Date, DateTimeBase, Time, Time64
 from clickhouse_connect.driver import options
 from clickhouse_connect.driver.common import first_value
-from clickhouse_connect.driver.exceptions import NotSupportedError
+from clickhouse_connect.driver.exceptions import DataError, NotSupportedError
 from clickhouse_connect.driver.query import QueryContext
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -209,7 +211,8 @@ def _make_numeric_dictionary_convert(ch_type: ClickHouseType, context: QueryCont
     while isinstance(ch_type, SimpleAggregateFunction):
         ch_type = ch_type.element_type
     binary = isinstance(ch_type, BFloat16)
-    unit = _INTERVAL_ARROW_UNITS.get(ch_type.base_type or "") if isinstance(ch_type, Interval) else None
+    # The depth-2 alias caller omits context and keeps duration units.
+    unit = _INTERVAL_ARROW_UNITS.get(ch_type.base_type or "") if context is None and isinstance(ch_type, Interval) else None
     dtype = options.np.dtype(object if binary else f"timedelta64[{unit}]" if unit else ch_type.np_type).newbyteorder("=")
     nullable = context is not None and ch_type.nullable
     extended_int = nullable and context is not None and context.as_pandas and context.use_extended_dtypes and dtype.kind in ("i", "u")
@@ -485,129 +488,6 @@ def _validate_time64_units(ch_type: ClickHouseType) -> None:
     _any_leaf(ch_type, validate)
 
 
-JsonTimePath = tuple[tuple[str, ...], ClickHouseType]
-JsonTimePaths = dict[ClickHouseType, tuple[JsonTimePath, ...]]
-
-
-def _prepare_json_time_paths(ch_type: ClickHouseType) -> JsonTimePaths:
-    prepared: JsonTimePaths = {}
-
-    def is_time(leaf: ClickHouseType) -> bool:
-        return isinstance(leaf, (Time, Time64))
-
-    def prepare(current: ClickHouseType) -> None:
-        if isinstance(current, Array):
-            prepare(current.element_type)
-            return
-        if isinstance(current, Map):
-            prepare(current.key_type)
-            prepare(current.value_type)
-            return
-        if isinstance(current, dynamic_module.JSON):
-            prepared[current] = tuple(
-                (tuple(dynamic_module._json_path_segments(path)), typed_type)
-                for path, typed_type in zip(current.typed_paths, current.typed_types)
-                if _any_leaf(typed_type, is_time)
-            )
-            for typed_type in current.typed_types:
-                prepare(typed_type)
-            return
-        for element_type in getattr(current, "element_types", ()):
-            prepare(element_type)
-
-    prepare(ch_type)
-    return prepared
-
-
-def _contains_nested_time(ch_type: ClickHouseType) -> bool:
-    # Container-only: bare Time/Time64 variants keep their dedicated or object-exit converters.
-    return isinstance(ch_type, (Array, Tuple, Map, Nested, dynamic_module.JSON)) and _any_leaf(
-        ch_type, lambda leaf: isinstance(leaf, (Time, Time64))
-    )
-
-
-def _materialize_raw_times(
-    ch_type: ClickHouseType,
-    raw: Any,
-    extended_time_null: bool,
-    json_time_paths: JsonTimePaths,
-) -> Any:
-    """Replace raw Time ticks in an otherwise materialized Python object tree."""
-    if raw is None:
-        if extended_time_null and isinstance(ch_type, Time):
-            return options.np.timedelta64("NaT", "s")
-        if extended_time_null and isinstance(ch_type, Time64):
-            return options.np.timedelta64("NaT", _TIME64_UNITS[ch_type.scale])
-        return None
-    if isinstance(ch_type, Time):
-        return options.np.timedelta64(raw, "s")
-    if isinstance(ch_type, Time64):
-        return options.np.timedelta64(raw, _TIME64_UNITS[ch_type.scale])
-    if isinstance(ch_type, dynamic_module.JSON):
-        for segments, typed_type in json_time_paths.get(ch_type, ()):
-            item = raw
-            for segment in segments[:-1]:
-                item = item[segment]
-            key = segments[-1]
-            item[key] = _materialize_raw_times(typed_type, item[key], extended_time_null, json_time_paths)
-        return raw
-    if isinstance(ch_type, Nested):
-        return [
-            {
-                name: _materialize_raw_times(element_type, item[name], extended_time_null, json_time_paths)
-                for name, element_type in zip(ch_type.element_names, ch_type.element_types)
-            }
-            for item in raw
-        ]
-    if isinstance(ch_type, Array):
-        for index, value in enumerate(raw):
-            raw[index] = _materialize_raw_times(ch_type.element_type, value, extended_time_null, json_time_paths)
-        return raw
-    if isinstance(ch_type, Tuple):
-        if isinstance(raw, dict):
-            return {
-                name: _materialize_raw_times(elem_type, raw[name], extended_time_null, json_time_paths)
-                for name, elem_type in zip(ch_type.element_names, ch_type.element_types)
-            }
-        return tuple(
-            _materialize_raw_times(elem_type, value, extended_time_null, json_time_paths)
-            for elem_type, value in zip(ch_type.element_types, raw)
-        )
-    if isinstance(ch_type, Map):
-        return {
-            _materialize_raw_times(ch_type.key_type, key, extended_time_null, json_time_paths): _materialize_raw_times(
-                ch_type.value_type, value, extended_time_null, json_time_paths
-            )
-            for key, value in raw.items()
-        }
-    return raw
-
-
-def _make_nested_time_convert(ch_type: ClickHouseType, context: QueryContext) -> BlockConverter:
-    _validate_time64_units(ch_type)
-    extended_time_null = context.as_pandas and context.use_extended_dtypes
-    json_time_paths = _prepare_json_time_paths(ch_type)
-    leaf_predicate = _refinalize_predicate(ch_type, context)
-
-    def convert(_arrow_table: Any, col_batch: Any, index: int) -> Any:
-        try:
-            column = col_batch.column_data(index, raw_time_ticks=True)
-        except NotImplementedError as ex:
-            raise NotSupportedError(
-                f"The rust native codec cannot decode this column for numpy/pandas output: {ex}. "
-                'Use native_codec="python" to fall back to the Python codec'
-            ) from ex
-        if json_time_paths:
-            column = cast(list[Any], _normalize_json_shared_column(ch_type, column, context))
-        for row, value in enumerate(column):
-            column[row] = _materialize_raw_times(ch_type, value, extended_time_null, json_time_paths)
-        if leaf_predicate is not None:
-            column = _refinalize_leaves(ch_type, column, context, leaf_predicate)
-        return column
-
-    return convert
-
-
 def _array_time_leaf(ch_type: ClickHouseType) -> tuple[int, Time | Time64] | None:
     """Return (nesting depth, leaf type) for pure Array(...(Time/Time64)) columns, else None."""
     depth = 0
@@ -695,186 +575,152 @@ def _make_low_card_time_convert(ch_type: Time, as_pandas: bool) -> BlockConverte
     return convert
 
 
-def _extended_refinalize_leaf(leaf: ClickHouseType) -> bool:
-    # Nullable leaves gain pd.NA/NaN/NaT, and Date leaves are converted from rust's datetime.date objects
-    # to the numpy datetime64 values produced by the Python codec. Time leaves are excluded:
-    # _materialize_raw_times fully renders them before refinalize runs.
-    return (leaf.nullable and not isinstance(leaf, (Time, Time64))) or isinstance(leaf, Date)
+def _make_leaf_materializer(context: QueryContext) -> Callable[[str, Sequence[Any], str], Sequence[Any]]:
+    """Convert native, native_buffer, json_shared_path, json_shared, or dynamic_shared leaves."""
+    policies: dict[str, Callable[[Sequence[Any]], Sequence[Any]]] = {}
+
+    def materialize(type_name: str, values: Sequence[Any], storage: str) -> Sequence[Any]:
+        if storage == "dynamic_shared":
+            return [dynamic_module.decode_shared_variant_value(value, context) for value in values]
+        if storage == "json_shared":
+            return [dynamic_module.decode_shared_data_value(value, context) for value in values]
+        if storage == "json_shared_path":
+            values = [_decode_string(value) for value in values]
+        elif storage == "native_buffer":
+            kind, data, rows = values
+            values = options.np.frombuffer(data, dtype=kind, count=rows)
+        elif storage != "native":
+            raise ValueError(f"Unknown leaf storage kind: {storage}")
+        policy = policies.get(type_name)
+        if policy is None:
+            ch_type = get_from_name(type_name)
+            policy = _make_leaf_policy(ch_type, context)
+            policies[type_name] = policy
+        return policy(values)
+
+    return materialize
 
 
-def _bfloat16_refinalize_leaf(leaf: ClickHouseType) -> bool:
-    # Non-extended numpy output only densifies nullable BFloat16 leaves. Other nullable leaves keep
-    # python None, matching the Python codec.
-    return isinstance(leaf, BFloat16) and leaf.nullable and not leaf.low_card
+def _decode_string(value: bytes) -> str:
+    try:
+        return value.decode("utf8")
+    except UnicodeDecodeError:
+        return value.hex()
 
 
-LeafPredicate = Callable[[ClickHouseType], bool]
+def _make_leaf_policy(ch_type: ClickHouseType, context: QueryContext) -> Callable[[Sequence[Any]], Sequence[Any]]:
+    if isinstance(ch_type, SimpleAggregateFunction):
+        element_policy = _make_leaf_policy(ch_type.element_type, context)
+        if not ch_type.nullable:
+            return element_policy
+        null_value = ch_type._active_null(context)
 
+        def convert_alias(values: Sequence[Any]) -> Sequence[Any]:
+            valid = iter(element_policy([value for value in values if value is not None]))
+            return [null_value if value is None else next(valid) for value in values]
 
-def _needs_refinalize(ch_type: ClickHouseType, leaf_predicate: LeafPredicate = _extended_refinalize_leaf) -> bool:
-    # Only leaves need rewriting.
-    return _any_leaf(ch_type, leaf_predicate)
+        return convert_alias
 
-
-def _refinalize_predicate(ch_type: ClickHouseType, context: QueryContext) -> LeafPredicate | None:
-    """Select the leaf predicate for nested refinalize, or None when no leaf needs it."""
-    if not isinstance(ch_type, (Array, Tuple, Map, Nested)):
-        return None
-    if context.as_pandas and context.use_extended_dtypes:
-        predicate: LeafPredicate = _extended_refinalize_leaf
-    elif context.use_numpy:
-        predicate = _bfloat16_refinalize_leaf
-    else:
-        return None
-    return predicate if _needs_refinalize(ch_type, predicate) else None
-
-
-def _refinalize_leaves(
-    ch_type: ClickHouseType,
-    column: list,
-    context: QueryContext,
-    leaf_predicate: LeafPredicate = _extended_refinalize_leaf,
-) -> list:
-    """Rebuild a rust-decoded object column so nested leaves match the Python codec.
-
-    The rust object exit materializes nulls as python None. The Python codec finalizes each flat leaf
-    column, so pandas/numpy leaves render nulls as pd.NA/NaT and values as numpy scalars. Each affected
-    leaf is flattened, run through its own _finalize_column, and resliced. Unaffected sibling leaves keep
-    their value-equal rust-native scalars.
-    """
-    if isinstance(ch_type, Array):
-        lengths = [None if cell is None else len(cell) for cell in column]
-        flat = _refinalize_leaves(
-            ch_type.element_type,
-            [item for cell in column if cell is not None for item in cell],
-            context,
-            leaf_predicate,
+    temporal = isinstance(ch_type, (Date, DateTimeBase, Time, Time64))
+    numpy_read = temporal or (
+        isinstance(ch_type, ArrayType)
+        and (
+            not ch_type.nullable
+            or ch_type.low_card
+            or isinstance(ch_type, BFloat16)
+            or (isinstance(ch_type, UInt64) and context.as_pandas and context.use_extended_dtypes)
         )
-        out: list = []
-        pos = 0
-        for length in lengths:
-            if length is None:
-                out.append(None)
-                continue
-            out.append(flat[pos : pos + length])
-            pos += length
-        return out
-    if isinstance(ch_type, Nested):
-        lengths = [None if row is None else len(row) for row in column]
-        flat = [dict(item) for row in column if row is not None for item in row]
-        refinalize_indexes = [index for index, elem in enumerate(ch_type.element_types) if _needs_refinalize(elem, leaf_predicate)]
-        if refinalize_indexes:
-            refinalized_columns = [
-                _refinalize_leaves(
-                    ch_type.element_types[index],
-                    [item[ch_type.element_names[index]] for item in flat],
-                    context,
-                    leaf_predicate,
-                )
-                for index in refinalize_indexes
-            ]
-            for item_index, item in enumerate(flat):
-                for element_index, values in zip(refinalize_indexes, refinalized_columns):
-                    item[ch_type.element_names[element_index]] = values[item_index]
-        out = []
-        position = 0
-        for length in lengths:
-            if length is None:
-                out.append(None)
-                continue
-            out.append(flat[position : position + length])
-            position += length
-        return out
-    if isinstance(ch_type, Tuple):
-        refinalize_indexes = [index for index, elem in enumerate(ch_type.element_types) if _needs_refinalize(elem, leaf_predicate)]
-        if not refinalize_indexes:
-            return column
-        keyed = bool(ch_type.element_names) and isinstance(first_value(column), dict)
-        keys: list = [ch_type.element_names[index] if keyed else index for index in refinalize_indexes]
-        columns: list[list] = [[] for _ in refinalize_indexes]
-        for row in column:
-            if row is None:
-                continue
-            for slot, key in zip(columns, keys):
-                slot.append(row[key])
-        columns = [
-            _refinalize_leaves(ch_type.element_types[index], slot, context, leaf_predicate)
-            for index, slot in zip(refinalize_indexes, columns)
-        ]
-        rows_iter = iter(zip(*columns))
-        out = []
-        for row in column:
-            if row is None:
-                out.append(None)
-                continue
-            replaced = next(rows_iter)
-            if keyed:
-                updated = dict(row)
-                updated.update(zip(keys, replaced))
-                out.append(updated)
+    )
+    active_tz = context.active_tz(ch_type.tzinfo) if isinstance(ch_type, DateTimeBase) else None
+    dtype = options.np.dtype(ch_type.np_type) if numpy_read else None
+    itemsize = dtype.itemsize if dtype is not None else 0
+    extended_temporal = temporal and context.as_pandas and context.use_extended_dtypes
+    null_value = ch_type._active_null(context) if ch_type.nullable else None
+
+    def convert(values: Sequence[Any]) -> Sequence[Any]:
+        column: Any = values
+        if numpy_read:
+            nulls = options.np.fromiter((value is None for value in values), dtype=bool, count=len(values)) if ch_type.nullable else None
+            ticks = [0 if value is None else value for value in values] if ch_type.nullable else values
+            if temporal and isinstance(ticks, options.np.ndarray) and ticks.dtype.itemsize == itemsize:
+                column = ticks.view(dtype)
             else:
-                values = list(row)
-                for index, value in zip(refinalize_indexes, replaced):
-                    values[index] = value
-                out.append(tuple(values))
-        return out
-    if isinstance(ch_type, Map):
-        refinalize_keys = _needs_refinalize(ch_type.key_type, leaf_predicate)
-        refinalize_values = _needs_refinalize(ch_type.value_type, leaf_predicate)
-        if not refinalize_keys and not refinalize_values:
-            return column
-        key_iter = None
-        if refinalize_keys:
-            key_iter = iter(_refinalize_leaves(ch_type.key_type, [key for row in column if row for key in row], context, leaf_predicate))
-        value_iter = None
-        if refinalize_values:
-            value_iter = iter(
-                _refinalize_leaves(ch_type.value_type, [value for row in column if row for value in row.values()], context, leaf_predicate)
-            )
-        out = []
-        for row in column:
-            if row is None:
-                out.append(None)
-                continue
-            mapped = {}
-            for key, value in row.items():
-                mapped[next(key_iter) if key_iter is not None else key] = next(value_iter) if value_iter is not None else value
-            out.append(mapped)
-        return out
-    # Float leaf nulls become numpy NaN via the Python codec's numpy read rather than _finalize_column.
-    # BFloat16 leaves fall through to _finalize_column, which produces pd.array Float32 in extended mode.
-    if _np_kind(ch_type) == "f" and not (isinstance(ch_type, BFloat16) and not ch_type.low_card):
-        return list(options.np.array(column, dtype=ch_type.np_type))
-    # Aware stdlib datetimes from the rust exit become Timestamps so _finalize_column takes its tz-aware path.
-    if isinstance(ch_type, DateTimeBase) and getattr(first_value(column), "tzinfo", None) is not None:
-        column = [None if value is None else options.pd.Timestamp(value) for value in column]
-    # _finalize_column returns a pandas/numpy container for the types that diverge.
-    finalized = ch_type._finalize_column(column, context)
-    return finalized if isinstance(finalized, list) else list(finalized)
+                column = options.np.asarray(ticks, dtype=dtype)
+            if isinstance(ch_type, UInt64) and nulls is not None and context.as_pandas and context.use_extended_dtypes:
+                column = options.pd.arrays.IntegerArray(column.view(column.dtype.str), nulls)
+                return ch_type._finalize_column(column, context)
+            if isinstance(ch_type, DateTimeBase) and context.as_pandas and active_tz:
+                column = options.pd.DatetimeIndex(column, tz="UTC").tz_convert(active_tz)
+                if nulls is not None and extended_temporal:
+                    column = column.where(~nulls)
+            elif isinstance(ch_type, Date) and extended_temporal and nulls is not None:
+                column[nulls] = options.np.datetime64("NaT", "D")
+            if (
+                nulls is not None
+                and not (extended_temporal and isinstance(ch_type, Date))
+                and not (extended_temporal and isinstance(ch_type, DateTimeBase) and active_tz)
+            ):
+                column = [null_value if hidden else value for hidden, value in zip(nulls, column)]
+        elif ch_type.nullable and null_value is not None:
+            column = [null_value if value is None else value for value in values]
+        if isinstance(ch_type, String):
+            if context.use_extended_dtypes and ch_type.read_format(context) == "native":
+                return [options.pd.NA if value is None else value for value in column] if ch_type.nullable else column
+        return ch_type._finalize_column(column, context)
+
+    return convert
+
+
+def _binding_column_data(col_batch: Any, index: int) -> Any:
+    try:
+        return col_batch.column_data(index)
+    except ValueError as ex:
+        raise DataError(str(ex)) from ex
+
+
+def _make_temporal_object_fallback(ch_type: ClickHouseType, context: QueryContext) -> BlockConverter:
+    def convert(_arrow_table: Any, col_batch: Any, index: int) -> Any:
+        column = _binding_column_data(col_batch, index)
+        if context.use_extended_dtypes and isinstance(ch_type, DateTimeBase) and getattr(first_value(column), "tzinfo", None) is not None:
+            column = [None if value is None else options.pd.Timestamp(value) for value in column]
+        return ch_type._finalize_column(column, context)
+
+    return convert
 
 
 def _make_object_convert(ch_type: ClickHouseType, context: QueryContext) -> BlockConverter:
-    leaf_predicate = _refinalize_predicate(ch_type, context)
-    extended_pandas = context.as_pandas and context.use_extended_dtypes
+    leaf_type = ch_type
+    while isinstance(leaf_type, SimpleAggregateFunction):
+        leaf_type = leaf_type.element_type
+    nested = isinstance(
+        leaf_type,
+        (
+            Array,
+            Tuple,
+            Map,
+            Nested,
+            Point,
+            Ring,
+            Polygon,
+            MultiPolygon,
+            dynamic_module.Variant,
+            dynamic_module.Dynamic,
+            dynamic_module.JSON,
+        ),
+    )
+    if not nested and isinstance(leaf_type, DateTimeBase):
+        return _make_temporal_object_fallback(leaf_type, context)
+    materialize = _make_leaf_materializer(context) if nested else None
 
     def convert(_arrow_table: Any, col_batch: Any, index: int) -> Any:
         try:
-            column = col_batch.column_data(index)
+            column = col_batch.column_data(index, leaf_materializer=materialize) if nested else _binding_column_data(col_batch, index)
         except NotImplementedError as ex:
             raise NotSupportedError(
                 f"The rust native codec cannot decode this column for numpy/pandas output: {ex}. "
                 'Use native_codec="python" to fall back to the Python codec'
             ) from ex
-        column = cast(list[Any], _normalize_json_shared_column(ch_type, column, context))
-        if leaf_predicate is not None:
-            column = _refinalize_leaves(ch_type, column, context, leaf_predicate)
-        if extended_pandas and isinstance(ch_type, DateTimeBase) and getattr(first_value(column), "tzinfo", None) is not None:
-            # DateTimeBase._finalize_column's extended-dtype path recognizes timezone-aware pandas values
-            # by their `.tz` attribute. The rust object exit produces stdlib datetime values, whose
-            # equivalent attribute is `.tzinfo`, so wrap them before nullable pandas finalization selects
-            # a naive dtype. Non-pandas output keeps the stdlib datetimes the Python codec returns.
-            column = [None if value is None else options.pd.Timestamp(value) for value in column]
-        return ch_type._finalize_column(column, context)
+        return column if nested else ch_type._finalize_column(column, context)
 
     return convert
 
@@ -973,14 +819,16 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
             active_tz = context.active_tz(temporal_type.tzinfo) if isinstance(temporal_type, DateTimeBase) else None
             return _Converter(
                 False,
-                _make_nullable_temporal_pandas_convert(temporal_type, extended, active_tz, _make_object_convert(ch_type, context)),
+                _make_nullable_temporal_pandas_convert(
+                    temporal_type, extended, active_tz, _make_temporal_object_fallback(ch_type, context)
+                ),
             )
     if isinstance(ch_type, BFloat16) and not ch_type.low_card:
         extended = ch_type.nullable and context.as_pandas and context.use_extended_dtypes
         return _Converter(False, _make_bfloat16_convert(extended))
     if (
         ch_type.low_card
-        and (ch_type.base_type in _NUMERIC_BUFFER_TYPES or ch_type.base_type in ("Bool", "Boolean"))
+        and (ch_type.base_type in _NUMERIC_BUFFER_TYPES or ch_type.base_type in ("Bool", "Boolean") or isinstance(ch_type, Interval))
         and ch_type.read_format(context) == "native"
     ):
         return _Converter(False, _make_numeric_dictionary_convert(ch_type, context))
@@ -998,8 +846,6 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
     if array_time is not None:
         depth, leaf = array_time
         return _Converter(False, _make_array_time_convert(leaf, depth, context))
-    if _contains_nested_time(ch_type):
-        return _Converter(False, _make_nested_time_convert(ch_type, context))
     if (
         isinstance(ch_type, String)
         and not ch_type.low_card

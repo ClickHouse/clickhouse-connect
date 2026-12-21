@@ -75,7 +75,7 @@ pub(super) fn bfloat16_to_f32(word: [u8; 2]) -> f32 {
 /// Requires the GIL. `make` must return an owned reference or null; each
 /// pointer passed to `sink` is an owned reference the sink must take over
 /// exactly once.
-unsafe fn fill_prim<T, F, S>(
+pub(super) unsafe fn fill_prim<T, F, S>(
     py: Python<'_>,
     values: &[T],
     validity: Option<&Bitmap>,

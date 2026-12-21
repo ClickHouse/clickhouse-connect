@@ -8,6 +8,7 @@ from clickhouse_connect.driver import Client
 from clickhouse_connect.driver.options import arrow, pl
 
 pytestmark = [
+    pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP"),
     pytest.mark.skipif(pl is None, reason="polars package not installed"),
     pytest.mark.skipif(arrow is None, reason="pyarrow package not installed"),
 ]

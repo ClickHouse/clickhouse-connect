@@ -1,14 +1,45 @@
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from urllib3.poolmanager import PoolManager
 
+import clickhouse_connect
 from clickhouse_connect.driver import httpclient, httputil
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.httpclient import HttpClient
+
+
+def test_import_does_not_ignore_insecure_request_warning():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import warnings
+
+from urllib3.exceptions import InsecureRequestWarning
+
+warnings.resetwarnings()
+
+import clickhouse_connect
+
+if any(
+    action == "ignore" and category is InsecureRequestWarning
+    for action, _, category, _, _ in warnings.filters
+):
+    raise AssertionError("Importing clickhouse_connect ignored InsecureRequestWarning")
+""",
+        ],
+        check=True,
+        cwd=Path(clickhouse_connect.__file__).resolve().parents[1],
+        timeout=30,
+    )
 
 
 def make_client(**kwargs):

@@ -2,6 +2,8 @@ import unittest
 from ipaddress import IPv4Address, IPv6Address
 from unittest.mock import MagicMock, Mock, patch
 
+import pytest
+
 from clickhouse_connect.datatypes.base import TypeDef
 from clickhouse_connect.datatypes.network import IPV4_V6_MASK, V6_NULL, IPv6
 
@@ -151,6 +153,55 @@ class TestIPv6DataType(unittest.TestCase):
 
         self.assertIn("Failed to parse", str(e.exception))
         self.assertIn("test_ipv6_col", str(e.exception))
+
+
+def test_write_ipv6_mixed_values():
+    class IPv6Subclass(IPv6Address):
+        @property
+        def packed(self):
+            return IPv6Address("::79").packed
+
+    raw = bytes(range(16))
+    mapped = IPv6Address("::ffff:192.0.2.13").packed
+    address = IPv6Address("2001:db8::79")
+    scoped = IPv6Address("fe80::d%eth0")
+    column = [
+        address,
+        scoped,
+        str(address),
+        str(scoped),
+        IPv4Address("192.0.2.13"),
+        "192.0.2.13",
+        13,
+        raw,
+        b"\xc0\x00\x02\x0d",
+        IPv6Subclass("::"),
+        None,
+    ]
+    dest = bytearray()
+    IPv6(TypeDef())._write_column_binary(column, dest, Mock(column_name="v"))
+    assert dest == b"".join(
+        [
+            address.packed,
+            scoped.packed,
+            address.packed,
+            scoped.packed,
+            mapped,
+            mapped,
+            IPv6Address("::ffff:0.0.0.13").packed,
+            raw,
+            mapped,
+            IPv6Address("::79").packed,
+            bytes(16),
+        ]
+    )
+
+
+def test_write_ipv6_address_with_out_of_range_ip():
+    address = IPv6Address("::")
+    address._ip = -1
+    with pytest.raises(ValueError, match="^Address negative or too large for IPv6$"):
+        IPv6(TypeDef())._write_column_binary([address], bytearray(), Mock(column_name="v"))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,9 @@ use ch_core_rs::schema::ChType;
 use crate::buffers::{column_buffers, ColumnBuffers};
 use crate::decoder::{buffer_to_vec, decode_err, decode_options};
 use crate::pyval::{
-    fill_column, prepare_column_ctx, resolve_default_timezone, ColumnCtx, DefaultTimezoneScope,
+    contains_json, fill_column, materialize_run, prepare_column_ctx,
+    prepare_column_ctx_with_materializer, resolve_default_timezone, ColumnCtx,
+    DefaultTimezoneScope, JsonSharedScope,
 };
 
 /// Wrapper to make ArrowArrayStream Send-safe for PyCapsule.
@@ -222,12 +224,14 @@ impl ColBatch {
     }
 
     /// Get column `index` as a single Python list, concatenated across chunks.
-    #[pyo3(signature = (index, raw_time_ticks = false))]
+    /// `leaf_materializer(type_name, values, storage)` converts each nonempty typed leaf.
+    #[pyo3(signature = (index, raw_time_ticks = false, leaf_materializer = None))]
     fn column_data<'py>(
         &self,
         py: Python<'py>,
         index: usize,
         raw_time_ticks: bool,
+        leaf_materializer: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         if index >= self.inner.num_columns() {
             return Err(PyValueError::new_err(format!(
@@ -236,8 +240,14 @@ impl ColBatch {
             )));
         }
 
+        let _json_scope = JsonSharedScope::enter(false);
         let _scope = DefaultTimezoneScope::enter(self.default_timezone.clone());
-        let ctx = prepare_column_ctx(py, &self.inner.schema.fields[index].ch_type, raw_time_ticks)?;
+        let ctx = prepare_column_ctx_with_materializer(
+            py,
+            &self.inner.schema.fields[index].ch_type,
+            raw_time_ticks,
+            leaf_materializer,
+        )?;
         column_to_pylist(py, &self.inner.chunks, index, &ctx)
     }
 
@@ -245,6 +255,7 @@ impl ColBatch {
     fn to_python_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let total_rows = self.inner.num_rows();
         let num_cols = self.inner.num_columns();
+        let _json_scope = JsonSharedScope::enter(false);
         // Covers every context prepared below, including the per-child
         // contexts Dynamic and SharedVariant cells resolve during the fill.
         let _scope = DefaultTimezoneScope::enter(self.default_timezone.clone());
@@ -322,7 +333,40 @@ impl ColBatch {
         typed_numeric: bool,
         tuple_columns: Option<Vec<bool>>,
     ) -> PyResult<Bound<'py, PyList>> {
-        if let Some(flags) = &tuple_columns {
+        self.python_columns(py, typed_numeric, tuple_columns.as_deref(), None)
+    }
+
+    /// Get Python columns and the indexes of JSON-containing columns with
+    /// raw shared cells. Always report JSON-containing columns with a
+    /// `FixedString` or `AggregateFunction` leaf. Container options match
+    /// `to_python_columns`.
+    #[pyo3(signature = (*, typed_numeric = false, tuple_columns = None))]
+    fn to_python_columns_with_json_shared<'py>(
+        &self,
+        py: Python<'py>,
+        typed_numeric: bool,
+        tuple_columns: Option<Vec<bool>>,
+    ) -> PyResult<(Bound<'py, PyList>, Vec<usize>)> {
+        let mut json_shared_columns = Vec::new();
+        let columns = self.python_columns(
+            py,
+            typed_numeric,
+            tuple_columns.as_deref(),
+            Some(&mut json_shared_columns),
+        )?;
+        Ok((columns, json_shared_columns))
+    }
+}
+
+impl ColBatch {
+    fn python_columns<'py>(
+        &self,
+        py: Python<'py>,
+        typed_numeric: bool,
+        tuple_columns: Option<&[bool]>,
+        mut json_shared_columns: Option<&mut Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        if let Some(flags) = tuple_columns {
             if flags.len() != self.inner.num_columns() {
                 return Err(PyValueError::new_err(format!(
                     "tuple_columns has {} entries, expected {}",
@@ -335,6 +379,7 @@ impl ColBatch {
             check_chunk_shape(chunk, self.inner.num_columns())?;
         }
         let _scope = DefaultTimezoneScope::enter(self.default_timezone.clone());
+        let json_scope = JsonSharedScope::enter(json_shared_columns.is_some());
         let array_ctor = if typed_numeric {
             Some(PyModule::import(py, "array")?.getattr("array")?)
         } else {
@@ -343,19 +388,28 @@ impl ColBatch {
         let cols: Vec<Bound<'py, PyAny>> = (0..self.inner.num_columns())
             .map(|ci| {
                 let ch_type = &self.inner.schema.fields[ci].ch_type;
-                if tuple_columns.as_ref().is_some_and(|flags| flags[ci]) {
-                    let ctx = prepare_column_ctx(py, ch_type, false)?;
-                    return Ok(column_to_pytuple(py, &self.inner.chunks, ci, &ctx)?.into_any());
-                }
-                if let Some(ctor) = &array_ctor {
-                    if let Some(column) =
-                        typed_numeric_column(py, &self.inner.chunks, ci, ch_type, ctor)?
-                    {
-                        return Ok(column);
+                let as_tuple = tuple_columns.is_some_and(|flags| flags[ci]);
+                if !as_tuple {
+                    if let Some(ctor) = &array_ctor {
+                        if let Some(column) =
+                            typed_numeric_column(py, &self.inner.chunks, ci, ch_type, ctor)?
+                        {
+                            return Ok(column);
+                        }
                     }
                 }
                 let ctx = prepare_column_ctx(py, ch_type, false)?;
-                Ok(column_to_pylist(py, &self.inner.chunks, ci, &ctx)?.into_any())
+                let column = if as_tuple {
+                    column_to_pytuple(py, &self.inner.chunks, ci, &ctx)?.into_any()
+                } else {
+                    column_to_pylist(py, &self.inner.chunks, ci, &ctx)?.into_any()
+                };
+                if let Some(indexes) = &mut json_shared_columns {
+                    if json_scope.take() && contains_json(ch_type) {
+                        indexes.push(ci);
+                    }
+                }
+                Ok(column)
             })
             .collect::<PyResult<_>>()?;
         PyList::new(py, &cols)
@@ -500,6 +554,16 @@ fn column_to_pylist<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     check_column_shape(chunks, col_idx)?;
     let total_rows: usize = chunks.iter().map(|c| c.num_rows).sum();
+    if ctx.materializer.is_some() {
+        let mut values = Vec::with_capacity(total_rows);
+        for chunk in chunks {
+            // Safety: the held Python token and check_column_shape validate each fill.
+            values.extend(unsafe {
+                materialize_run(py, &chunk.columns[col_idx], ctx, chunk.num_rows)?
+            });
+        }
+        return PyList::new(py, values);
+    }
     unsafe {
         let list_ptr = ffi::PyList_New(total_rows as ffi::Py_ssize_t);
         if list_ptr.is_null() {

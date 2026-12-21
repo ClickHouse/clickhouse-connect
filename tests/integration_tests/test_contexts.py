@@ -3,6 +3,8 @@ from collections.abc import Callable
 import pytest
 
 from clickhouse_connect.driver import Client
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.query import QueryContext, QueryResult
 
 
@@ -115,7 +117,10 @@ def test_query_context_command(param_client: Client, call, client_mode, binding)
         result = call(param_client.query, context=query_context)
         assert isinstance(result, QueryResult)
         assert result.row_count == 1
-        assert result.first_item["written_rows"] == 0
+        if isinstance(param_client, (TcpClient, TcpAsyncClient)):
+            assert set(result.first_item) == {"query_id"}
+        else:
+            assert result.first_item["written_rows"] == 0
         assert result.first_item["query_id"]
         assert len(result.column_types) == len(result.column_names)
         assert call(param_client.command, f"EXISTS TABLE {table}") == 1

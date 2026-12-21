@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, column_property, declarative_base
 
 from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import DateTime64, UInt64
 from clickhouse_connect.cc_sqlalchemy.sql import cte
+from clickhouse_connect.driver._tcpclient import TcpClient
 
 Base = declarative_base()
 
@@ -50,7 +51,7 @@ class _Status(Enum):
 
 
 @pytest.fixture
-def metadata_connection(client_mode, call, test_engine):
+def metadata_connection(client_mode, call, test_engine, test_async_url):
     if client_mode == "sync":
         with test_engine.connect() as connection:
             yield connection
@@ -59,7 +60,7 @@ def metadata_connection(client_mode, call, test_engine):
     pytest.importorskip("sqlalchemy", minversion="2.0.44")
     from sqlalchemy.ext.asyncio import create_async_engine
 
-    engine = create_async_engine(test_engine.url.set(drivername="clickhousedb+async"))
+    engine = create_async_engine(test_async_url)
     connection = call(engine.connect)
     try:
         yield connection
@@ -132,8 +133,13 @@ def test_result_processors_skip_metadata_probe(metadata_connection, client_mode,
 
     assert list(result.keys()) == ["value_1"]
     if empty:
-        assert result.cursor.description[0][1] is None
-        assert result.cursor.description[0][6] is None
+        description = result.cursor.description[0]
+        if isinstance(client, TcpClient):
+            assert description[1].startswith("Nullable(")
+            assert description[6] is True
+        else:
+            assert description[1] is None
+            assert description[6] is None
     assert result.all() == ([] if empty else [(expected,), (None,)])
     assert query.call_count == 1
 
@@ -227,7 +233,7 @@ def test_empty_raw_projection_keeps_server_metadata(metadata_connection, client_
 
     assert list(result.keys()) == expected_keys
     assert result.all() == []
-    assert query.call_count == 2
+    assert query.call_count == (1 if isinstance(client, TcpClient) else 2)
 
 
 def test_empty_materialized_cte_keeps_compiled_metadata_shortcut(metadata_connection, client_mode, call):
@@ -274,7 +280,7 @@ def test_empty_self_join_preserves_cursor_description(metadata_connection, clien
     if label_style == sa.LABEL_STYLE_NONE:
         assert populated_names == ["dummy", "b.dummy"]
         assert populated_keys == ["dummy", "dummy"]
-        assert query.call_count == 2
+        assert query.call_count == (1 if isinstance(client, TcpClient) else 2)
     else:
         assert populated_names == ["dummy", "dummy_1"]
         assert populated_keys == ["dummy", "dummy_1"]

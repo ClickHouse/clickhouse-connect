@@ -1,17 +1,127 @@
 use std::error::Error;
+use std::ffi::c_int;
+use std::sync::Arc;
 
-use ch_core_rs::native::decode::decode_next_block;
+use ch_core_rs::native::decode::{
+    decode_next_block, native_header_columns, DecodeError, DecodeOptions,
+};
 use ch_core_rs::native::varint::ByteReader;
+use ch_core_rs::schema::Schema;
 use ch_tcp_proto::{
     ClientHello, Connection, Event, FailureKind, InsertBlockError, ProtocolError, Query,
-    ServerHello, State, DEFAULT_MAX_BLOCK_BYTES,
+    ServerHello, SettingKind, State, DEFAULT_MAX_BLOCK_BYTES,
 };
-use pyo3::exceptions::{PyEOFError, PyMemoryError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyEOFError, PyMemoryError, PyRuntimeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
-use crate::decoder::{decode_err, decode_err_ref, decode_options};
-use crate::pyval::bytes_owned_ptr;
+use crate::batch::ColBatch;
+use crate::decoder::{buffer_to_vec, decode_err, decode_err_ref, decode_options};
+use crate::pyval::{bytes_owned_ptr, resolve_default_timezone};
+
+/// One complete, uncompressed Native block from a TCP packet.
+#[pyclass(frozen)]
+pub struct TcpBlock(Vec<u8>);
+
+#[pymethods]
+impl TcpBlock {
+    #[new]
+    fn new(data: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(buffer_to_vec(data)?))
+    }
+
+    fn __len__(&self) -> usize {
+        self.0.len()
+    }
+
+    fn __bytes__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        py_bytes(py, &self.0)
+    }
+
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut ffi::Py_buffer,
+        flags: c_int,
+    ) -> PyResult<()> {
+        if view.is_null() {
+            return Err(PyBufferError::new_err("Buffer view is null"));
+        }
+        // SAFETY: CPython supplies a writable Py_buffer. Leave obj null on error.
+        unsafe { (*view).obj = std::ptr::null_mut() };
+        let data = &slf.get().0;
+        let len = isize::try_from(data.len())?;
+        // SAFETY: CPython supplies a writable Py_buffer. FillInfo pins the exporter
+        // and rejects writable requests. The frozen block owns the immutable bytes.
+        let result = unsafe {
+            ffi::PyBuffer_FillInfo(
+                view,
+                slf.as_ptr(),
+                data.as_ptr().cast_mut().cast(),
+                len,
+                1,
+                flags,
+            )
+        };
+        if result == -1 {
+            return Err(PyErr::fetch(slf.py()));
+        }
+        Ok(())
+    }
+}
+
+/// Decode complete TCP blocks and enforce a common schema.
+#[pyclass]
+pub struct TcpBlockDecoder {
+    options: DecodeOptions,
+    default_timezone: Option<Arc<str>>,
+    schema: Option<Schema>,
+    blocks_seen: usize,
+}
+
+#[pymethods]
+impl TcpBlockDecoder {
+    #[new]
+    #[pyo3(signature = (protocol_revision, default_timezone = None))]
+    fn new(
+        py: Python<'_>,
+        protocol_revision: u64,
+        default_timezone: Option<String>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            options: decode_options(false, Some(protocol_revision)),
+            default_timezone: resolve_default_timezone(py, default_timezone)?,
+            schema: None,
+            blocks_seen: 0,
+        })
+    }
+
+    fn decode(&mut self, py: Python<'_>, block: &Bound<'_, TcpBlock>) -> PyResult<ColBatch> {
+        let data = &block.get().0;
+        let (batch, remaining) = py
+            .detach(|| {
+                let mut reader = ByteReader::new(data);
+                let batch = decode_next_block(&mut reader, &self.options)?;
+                Ok((batch, reader.remaining()))
+            })
+            .map_err(decode_err)?;
+        let batch = batch.ok_or_else(|| PyEOFError::new_err("Missing Native block"))?;
+        if remaining != 0 {
+            return Err(PyValueError::new_err("Trailing bytes after Native block"));
+        }
+        match &self.schema {
+            None => self.schema = Some(batch.schema.clone()),
+            Some(first) if batch.schema != *first => {
+                return Err(decode_err(DecodeError::BlockSchemaMismatch {
+                    block_index: self.blocks_seen,
+                }));
+            }
+            Some(_) => {}
+        }
+        self.blocks_seen += 1;
+        Ok(ColBatch::from_block(batch).with_default_timezone(self.default_timezone.clone()))
+    }
+}
 
 #[pyclass]
 pub struct TcpConnection {
@@ -19,6 +129,7 @@ pub struct TcpConnection {
     os_user: String,
     client_hostname: String,
     server_hello: Option<Box<ServerHello>>,
+    owned_blocks: bool,
     poisoned: bool,
 }
 
@@ -53,7 +164,8 @@ fn command_err(error: ProtocolError) -> PyErr {
             InsertBlockError::Truncated
             | InsertBlockError::TrailingBytes { .. }
             | InsertBlockError::NoColumns
-            | InsertBlockError::TooLarge { .. },
+            | InsertBlockError::TooLarge { .. }
+            | InsertBlockError::VariantOrderMismatch { .. },
         ) => PyValueError::new_err(protocol_error_message(&error)),
         ProtocolError::InsertOutputAllocationFailed { .. } => {
             PyMemoryError::new_err(protocol_error_message(&error))
@@ -91,8 +203,36 @@ impl TcpConnection {
             .with_query_id(query_id)
             .with_os_user(self.os_user.as_str())
             .with_hostname(self.client_hostname.as_str());
-        for (name, value) in query_pairs(settings)? {
-            query = query.with_setting(name, value);
+        if let Some(settings) = settings {
+            for entry in settings.try_iter()? {
+                let entry = entry?;
+                let (name, value, kind) = match entry.cast::<PyTuple>()?.len() {
+                    2 => {
+                        let (name, value) = entry.extract::<(String, String)>()?;
+                        (name, value, SettingKind::Important)
+                    }
+                    3 => {
+                        let (name, value, kind) = entry.extract::<(String, String, &str)>()?;
+                        let kind = match kind {
+                            "important" => SettingKind::Important,
+                            "optional" => SettingKind::Optional,
+                            "custom" => SettingKind::Custom,
+                            _ => {
+                                return Err(PyValueError::new_err(format!(
+                                    "Unknown TCP setting kind {kind:?}"
+                                )))
+                            }
+                        };
+                        (name, value, kind)
+                    }
+                    length => {
+                        return Err(PyValueError::new_err(format!(
+                            "TCP setting tuples must have 2 or 3 items, got {length}"
+                        )))
+                    }
+                };
+                query = query.with_setting_kind(name, value, kind);
+            }
         }
         for (name, value) in query_pairs(parameters)? {
             query = query.with_parameter(name, value);
@@ -126,6 +266,9 @@ impl TcpConnection {
                     self.server_hello = Some(hello);
                     emit!("ServerHello", value);
                 }
+                Event::Data(block) if self.owned_blocks => emit!("Data", TcpBlock(block)),
+                Event::Totals(block) if self.owned_blocks => emit!("Totals", TcpBlock(block)),
+                Event::Extremes(block) if self.owned_blocks => emit!("Extremes", TcpBlock(block)),
                 Event::Data(block) => emit!("Data", py_bytes(py, &block)?),
                 Event::Totals(block) => emit!("Totals", py_bytes(py, &block)?),
                 Event::Extremes(block) => emit!("Extremes", py_bytes(py, &block)?),
@@ -136,20 +279,11 @@ impl TcpConnection {
                         .ok_or_else(|| PyRuntimeError::new_err("Missing TCP revision"))
                         .and_then(|revision| {
                             let options = decode_options(false, Some(revision));
-                            decode_next_block(&mut ByteReader::new(&block), &options)
-                                .map_err(decode_err)?
-                                .ok_or_else(|| {
-                                    PyRuntimeError::new_err("Missing INSERT schema block")
-                                })
+                            py.detach(|| native_header_columns(&block, &options))
+                                .map_err(decode_err)
                         });
                     let fields = match schema {
-                        Ok(batch) => {
-                            let fields = PyList::empty(py);
-                            for field in batch.schema.fields {
-                                fields.append((field.name, field.ch_type.to_string()))?;
-                            }
-                            Some(fields)
-                        }
+                        Ok(fields) => Some(fields),
                         Err(error) => {
                             conversion_error.get_or_insert(error);
                             None
@@ -220,7 +354,7 @@ impl TcpConnection {
     #[pyo3(signature = (
         client_name, user, password="", database="", quota_key="", compression=false,
         max_block_bytes=DEFAULT_MAX_BLOCK_BYTES, *,
-        client_version_major=0, client_version_minor=0, os_user="", client_hostname=""
+        client_version_major=0, client_version_minor=0, os_user="", client_hostname="", owned_blocks=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -235,6 +369,7 @@ impl TcpConnection {
         client_version_minor: u64,
         os_user: &str,
         client_hostname: &str,
+        owned_blocks: bool,
     ) -> PyResult<Self> {
         let hello = ClientHello::new(client_name, user)
             .with_client_version(client_version_major, client_version_minor)
@@ -250,6 +385,7 @@ impl TcpConnection {
             os_user: os_user.to_owned(),
             client_hostname: client_hostname.to_owned(),
             server_hello: None,
+            owned_blocks,
             poisoned: false,
         })
     }
@@ -262,10 +398,14 @@ impl TcpConnection {
         Ok(output)
     }
 
-    fn feed<'py>(&mut self, py: Python<'py>, data: Py<PyBytes>) -> PyResult<Bound<'py, PyTuple>> {
+    fn feed<'py>(
+        &mut self,
+        py: Python<'py>,
+        data: &Bound<'_, PyBytes>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
         self.check_poisoned()?;
+        let bytes = data.as_bytes();
         self.poisoned = true;
-        let bytes = data.as_bytes(py);
         let error = py.detach(|| self.inner.feed(bytes)).err();
         let output = self.events(py, error)?;
         self.poisoned = false;
@@ -343,6 +483,9 @@ impl TcpConnection {
             State::AwaitingPong => "AwaitingPong",
             State::Failed(FailureKind::ServerException) => "Failed(ServerException)",
             State::Failed(FailureKind::Protocol) => "Failed(Protocol)",
+            State::Failed(FailureKind::InsertEndedBeforeSchema) => {
+                "Failed(InsertEndedBeforeSchema)"
+            }
             State::Closed => "Closed",
             _ => "Unknown",
         }

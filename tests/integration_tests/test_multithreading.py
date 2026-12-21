@@ -69,6 +69,7 @@ async def test_async_client_threadsafe_submission(test_native_async_client, test
     assert sorted(results) == [0, 1, 2]
 
 
+@pytest.mark.http_only("HTTP sessions and session IDs")
 def test_sync_concurrent_session_usage_detection(test_config: TestConfig):
     """Test that ClickHouse server detects concurrent usage of the same session (sync client)."""
     if test_config.cloud:
@@ -108,6 +109,7 @@ def test_sync_concurrent_session_usage_detection(test_config: TestConfig):
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("HTTP sessions and session IDs")
 async def test_async_concurrent_session_usage_detection(test_config: TestConfig):
     """Test that ClickHouse server detects concurrent usage of the same session (async client)."""
     if test_config.cloud:

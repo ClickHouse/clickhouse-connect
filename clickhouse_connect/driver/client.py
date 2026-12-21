@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfoNotFoundError
 from clickhouse_connect import common
 from clickhouse_connect.common import version
 from clickhouse_connect.datatypes.base import ClickHouseType
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.dynamic import _validate_variant_order
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
 from clickhouse_connect.driver import options, tzutil
 from clickhouse_connect.driver._backend.models import ClientConfig, QueryRuntime
 from clickhouse_connect.driver._backend.operations import CommandOp, Operation, QueryOp, RawQueryOp
@@ -154,6 +155,7 @@ class Client(ABC):
     # initialization so generated setting defaults never overwrite them
     _initial_settings: dict[str, Any] | None = None
     _probe_http_protocol = True
+    _include_setting_types = False
     valid_transport_settings: set[str] = set()
     optional_transport_settings: set[str] = set()
     # Names and name prefixes the transport reserves for request parameters rather than query
@@ -166,6 +168,7 @@ class Client(ABC):
     max_error_message: int = 0
     _tz_source: TzSource = "auto"
     _apply_server_tz = False
+    _legacy_variant_names = False
     tz_mode: TzMode = "naive_utc"
     show_clickhouse_errors: ShowClickHouseErrors = True
 
@@ -241,7 +244,10 @@ class Client(ABC):
 
     def _init_common_settings(self, tz_source: TzSource):
         config = ClientConfig(
-            settings=self._initial_settings or {}, timezone_policy=tz_source, probe_http_protocol=self._probe_http_protocol
+            settings=self._initial_settings or {},
+            timezone_policy=tz_source,
+            probe_http_protocol=self._probe_http_protocol,
+            include_setting_types=self._include_setting_types,
         )
         result = run_sync(init_sequence(config), self._execute_operation)
         self._apply_init_result(result)
@@ -266,6 +272,7 @@ class Client(ABC):
     def _apply_init_result(self, result: InitializationResult) -> None:
         server_info = result.server_info
         self.server_version = server_info.version
+        self._legacy_variant_names = not self.min_version("26.5")
         self.server_tz = server_info.timezone
         self._dst_safe = result.timezone_dst_safe
         self._apply_server_tz = result.apply_server_timezone
@@ -355,12 +362,17 @@ class Client(ABC):
         return setting_status(self.server_settings, key)
 
     def _prep_query(self, context: QueryContext):
-        if self.query_limit and context.is_select and not context.has_limit:
+        if self.query_limit and not context.is_insert and context.is_select and not context.has_limit:
             limit = f"\n LIMIT {self.query_limit}"
             if isinstance(context.query, bytes):
                 return context.final_query + limit.encode()
             return context.final_query + limit
         return context.final_query
+
+    def _validate_insert_variant_order(self, context: InsertContext) -> None:
+        if self._legacy_variant_names:
+            for column_type in context.column_types:
+                _validate_variant_order(column_type)
 
     def _columns_only_result(self, context: QueryContext, columns_meta: Sequence[dict[str, Any]]) -> QueryResult:
         """Build the empty result for a columns-only (LIMIT 0) metadata probe."""
@@ -375,7 +387,7 @@ class Client(ABC):
                 except Exception as e:
                     logger.debug("Failed to rename col '%s'. Skipping rename. Error: %s", name, e)
             names.append(name)
-            types.append(get_from_name(col["type"]))
+            types.append(_get_from_server_name(col["type"]))
         if context.use_numpy:
             return cast(QueryResult, NumpyResult(None, tuple(names), tuple(types)))
         return QueryResult([], None, tuple(names), tuple(types))  # type: ignore[arg-type]
@@ -1076,9 +1088,9 @@ class Client(ABC):
     def ping(self, timeout: float | None = None) -> bool:
         """
         Validate the connection. Network failures return False (see debug logs).
-        :param timeout: Positive timeout in seconds for each HTTP connection and read operation.
-          Defaults to 3 seconds when None. Ignored by the chDB client.
-        :raises ProgrammingError: If an HTTP timeout is zero or negative.
+        :param timeout: Positive timeout in seconds. Defaults to 3 seconds when None. The HTTP client applies it
+          to each connection and read operation. The chDB client ignores this parameter.
+        :raises ProgrammingError: If an HTTP or TCP timeout is not positive.
         :return: ClickHouse server is up and reachable
         """
 
@@ -1116,6 +1128,7 @@ class Client(ABC):
         """
         if (context is None or context.empty) and data is None:
             raise ProgrammingError("No data specified for insert") from None
+        fresh_schema = context is None and column_types is None and column_type_names is None
         if context is None:
             if table is None:
                 raise ProgrammingError("No table specified for insert") from None
@@ -1133,7 +1146,13 @@ class Client(ABC):
             if not context.empty:
                 raise ProgrammingError("Attempting to insert new data with non-empty insert context") from None
             context.data = data
-        return self.data_insert(context)
+        if not fresh_schema:
+            return self.data_insert(context)
+        context._fresh_insert_schema = True
+        try:
+            return self.data_insert(context)
+        finally:
+            context._fresh_insert_schema = False
 
     def insert_df(
         self,
@@ -1359,9 +1378,7 @@ class Client(ABC):
 
     @abstractmethod
     def close_connections(self) -> None:
-        """
-        Subclass implementation to disconnect all "re-used" client connections
-        """
+        """Close idle network connections. Active TCP connections close after the operation or stream finishes."""
 
     def _context_query(self, lcls: dict, **overrides):
         kwargs = lcls.copy()

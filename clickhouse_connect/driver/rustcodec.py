@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from typing import Any, Literal
 
 from clickhouse_connect import common
@@ -41,6 +41,8 @@ from clickhouse_connect.driver.types import ByteSource, Closable
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+_BINDING_ERROR_PREFIXES = ("Malformed payload:", "internal error:")
+
 NativeCodec = Literal["python", "rust", "rust_strict"]
 
 _VALID_CODECS = ("python", "rust", "rust_strict")
@@ -51,6 +53,13 @@ REQUIRED_COLUMN_BUFFER_API_VERSION = 1
 # Optional capability: StreamDecoder(default_timezone=...) materializes timezone-less DateTime/DateTime64 in a
 # named zone. Older cores lack it and keep routing ambient-timezone queries to Python.
 DEFAULT_TIMEZONE_API_VERSION = 1
+# Optional capability for NumPy and pandas leaf conversion.
+LEAF_MATERIALIZER_API_VERSION = 1
+# Optional capability for reporting columns that may need JSON shared-data decoding.
+JSON_SHARED_COLUMNS_API_VERSION = 1
+# Optional capability for preserving server-ordered Variant types during inserts.
+VARIANT_WIRE_ORDER_API_VERSION = 1
+TCP_BLOCK_API_VERSION = 1
 
 _versions_logged = False
 
@@ -70,12 +79,17 @@ def _log_versions_once(resolved: str, core: Any) -> None:
         return
     _versions_logged = True
     logger.info(
-        "native_codec=%s using clickhouse-connect-core %s (binding API %s, column buffer API %s, default timezone API %s), clickhouse-connect %s",
+        "native_codec=%s using clickhouse-connect-core %s (binding API %s, column buffer API %s, default timezone API %s, "
+        "leaf materializer API %s, JSON shared columns API %s, Variant wire order API %s, TCP block API %s), clickhouse-connect %s",
         resolved,
         getattr(core, "__version__", "unknown"),
         getattr(core, "BINDING_API_VERSION", 0),
         getattr(core, "COLUMN_BUFFER_API_VERSION", 0),
         getattr(core, "DEFAULT_TIMEZONE_API_VERSION", 0),
+        getattr(core, "LEAF_MATERIALIZER_API_VERSION", 0),
+        getattr(core, "JSON_SHARED_COLUMNS_API_VERSION", 0),
+        getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0),
+        getattr(core, "TCP_BLOCK_API_VERSION", 0),
         common.version(),
     )
 
@@ -139,6 +153,10 @@ def _core_supports_default_timezone() -> bool:
     return getattr(core, "DEFAULT_TIMEZONE_API_VERSION", 0) >= DEFAULT_TIMEZONE_API_VERSION
 
 
+def _core_supports_tcp_blocks(core: Any) -> bool:
+    return getattr(core, "TCP_BLOCK_API_VERSION", 0) >= TCP_BLOCK_API_VERSION
+
+
 def _rust_query_ineligible_reason(context: QueryContext) -> str | None:
     """Return a short reason the rust decoder cannot serve this query, or None if it can.
 
@@ -171,6 +189,8 @@ def _rust_query_ineligible_reason(context: QueryContext) -> str | None:
         context.use_numpy or _ambient_timezone_name(context) is None or not _core_supports_default_timezone()
     ):
         return "ambient timezone"
+    if context.use_numpy and getattr(_ch_core_module(), "LEAF_MATERIALIZER_API_VERSION", 0) < LEAF_MATERIALIZER_API_VERSION:
+        return "NumPy/pandas leaf materialization capability"
     return None
 
 
@@ -212,8 +232,6 @@ def _unsupported_decode_error(ex: Exception) -> NotSupportedError:
 
 
 def _binding_value_error(ex: ValueError) -> Error:
-    # The binding raises NotImplementedError for unsupported input (handled separately at
-    # each call site), so any ValueError from it is malformed data.
     return DataError(str(ex))
 
 
@@ -305,7 +323,7 @@ class _RustNativeTransform:
     def __init__(self, strict: bool = False):
         self.strict = strict
 
-    def parse_response(self, source: ByteSource, context: QueryContext) -> NumpyResult | QueryResult:
+    def parse_response(self, source: ByteSource, context: QueryContext, *, read_ahead: bool = True) -> NumpyResult | QueryResult:
         if context.internal:
             # Driver-internal metadata queries pin read formats and always use the Python codec, even under strict.
             return NativeTransform.parse_response(source, context)
@@ -313,6 +331,13 @@ class _RustNativeTransform:
         if reason is not None:
             if self.strict:
                 source.close()
+                if reason == "NumPy/pandas leaf materialization capability":
+                    raise NotSupportedError(
+                        'native_codec="rust_strict" requires a newer clickhouse-connect-core with the '
+                        "NumPy/pandas leaf materialization capability. "
+                        "Upgrade it with pip install --upgrade clickhouse-connect-core, "
+                        'or use native_codec="python" or "rust"'
+                    )
                 raise NotSupportedError(f'native_codec="rust_strict" does not support {reason}; use native_codec="python" or "rust"')
             logger.info("Native codec fallback to Python for query: %s", reason)
             return NativeTransform.parse_response(source, context)
@@ -325,14 +350,18 @@ class _RustNativeTransform:
         # Read-ahead: a daemon thread pulls transport chunks into a bounded queue so the network read overlaps
         # decode. The consumer generator re-raises producer errors verbatim, in stream order, so the exception
         # mapping, tag scanning, and last-chunk heuristics below run unchanged on the consuming thread.
-        read_source = ReadAheadSource(source, close_source_first=True) if context.protocol_revision else ReadAheadSource(source)
+        read_source: ByteSource | ReadAheadSource = source
+        if read_ahead:
+            read_source = ReadAheadSource(source, close_source_first=True) if context.protocol_revision else ReadAheadSource(source)
         ambient_tz_name = _ambient_timezone_name(context)
         decoder_options: dict[str, Any] = {"has_block_info": context.block_info}
         if ambient_tz_name is not None:
             decoder_options["default_timezone"] = ambient_tz_name
-        if context.protocol_revision:
-            decoder_options["protocol_revision"] = context.protocol_revision
-        decoder = core.StreamDecoder(**decoder_options)
+        decode_blocks = context._tcp_decode_blocks = bool(context.protocol_revision)
+        if decode_blocks:
+            decoder = core.TcpBlockDecoder(context.protocol_revision, ambient_tz_name)
+        else:
+            decoder = core.StreamDecoder(**decoder_options)
         exception_tag = read_source.exception_tag
         scanner = _ExceptionTagScanner(exception_tag) if exception_tag else None
         last_chunk = b""
@@ -354,6 +383,10 @@ class _RustNativeTransform:
             # consuming thread with the same mapping the Python codec uses; the source is closed before every raise.
             nonlocal last_chunk
             try:
+                if decode_blocks:
+                    for block in read_source.gen:
+                        yield decoder.decode(block)
+                    return
                 for chunk in read_source.gen:
                     last_chunk = chunk
                     if scanner is not None:
@@ -404,30 +437,49 @@ class _RustNativeTransform:
         renamer = context.column_renamer
         try:
             names = tuple(renamer(name) if renamer is not None else name for name in first.column_names)
-            col_types = tuple(registry.get_from_name(type_name) for type_name in first.column_type_names)
+            col_types = tuple(registry._get_from_server_name(type_name) for type_name in first.column_type_names)
         except Exception:
             read_source.close()
             raise
 
-        json_flags = [_contains_json_type(col_type) for col_type in col_types]
-        needs_post = any(json_flags)
+        json_flags = [] if context.use_numpy else [_contains_json_type(col_type) for col_type in col_types]
+        has_json = any(json_flags)
+        track_json = has_json and getattr(core, "JSON_SHARED_COLUMNS_API_VERSION", 0) >= JSON_SHARED_COLUMNS_API_VERSION
+        typed_numeric = context.streaming
+        tuple_flags = [_python_codec_tuple_container(col_type) for col_type in col_types] if typed_numeric and not context.use_numpy else []
+        # Older cores leave tuple wrapping to the Python walk for JSON-containing columns.
+        flags = [tf and not jf for tf, jf in zip(tuple_flags, json_flags)] if has_json and not track_json else tuple_flags
+        # None skips the binding's per-call flag extraction when no flag is set.
+        rust_tuple_flags = flags if any(flags) else None
 
-        def normalize_json_columns(columns: list) -> list:
-            return [_normalize_json_shared_column(col_type, column, context) for col_type, column in zip(col_types, columns)]
+        def materialize_columns(batch: Any) -> list[Sequence[Any]]:
+            if track_json:
+                columns, json_indices = batch.to_python_columns_with_json_shared(
+                    typed_numeric=typed_numeric, tuple_columns=rust_tuple_flags
+                )
+            elif typed_numeric:
+                columns = batch.to_python_columns(typed_numeric=True, tuple_columns=rust_tuple_flags)
+                if not has_json:
+                    return columns
+                json_indices = (i for i, flag in enumerate(json_flags) if flag)
+            else:
+                columns = batch.to_python_columns()
+                if has_json:
+                    return [_normalize_json_shared_column(col_type, column, context) for col_type, column in zip(col_types, columns)]
+                return columns
+            for i in json_indices:
+                normalized = _normalize_json_shared_column(col_types[i], columns[i], context)
+                columns[i] = tuple(normalized) if tuple_flags and tuple_flags[i] else normalized
+            return columns
 
         if not context.use_numpy and not context.streaming:
             # Buffered query: materialize each batch to Python columns as it arrives so object building
             # on this thread overlaps the producer's transport drain, and any decode error surfaces here
             # rather than on a later result access.
             try:
-                if needs_post:
-                    batch_columns = [normalize_json_columns(first.to_python_columns())]
-                    for batch in blocks:
-                        batch_columns.append(normalize_json_columns(batch.to_python_columns()))
-                else:
-                    batch_columns = [first.to_python_columns()]
-                    for batch in blocks:
-                        batch_columns.append(batch.to_python_columns())
+                batch_columns = [materialize_columns(first)]
+                for batch in blocks:
+                    batch_columns.append(materialize_columns(batch))
             except NotImplementedError as ex:
                 read_source.close()
                 raise _unsupported_decode_error(ex) from ex
@@ -440,33 +492,19 @@ class _RustNativeTransform:
             read_source.close()
             return _BufferedQueryResult(batch_columns, names, col_types, context.column_oriented, read_source)
 
-        tuple_flags = [_python_codec_tuple_container(col_type) for col_type in col_types]
-        # JSON-containing columns normalize in Python below, so their tuple wrap stays there too.
-        # None when no flag is set skips the per-call flag extraction in the binding.
-        flags = [tf and not jf for tf, jf in zip(tuple_flags, json_flags)]
-        rust_tuple_flags = flags if any(flags) else None
-
-        def post_process_json(columns: list) -> list:
-            # Streamed blocks match the Python codec's per-column containers.
-            for i, json_flag in enumerate(json_flags):
-                if json_flag:
-                    normalized = _normalize_json_shared_column(col_types[i], columns[i], context)
-                    columns[i] = tuple(normalized) if tuple_flags[i] else normalized
-            return columns
-
         try:
             if context.use_numpy:
                 converters = _build_converters(col_types, context)
                 first_columns = _convert_block(first, converters)
             else:
-                first_columns = first.to_python_columns(typed_numeric=True, tuple_columns=rust_tuple_flags)
-                if needs_post:
-                    first_columns = post_process_json(first_columns)
+                first_columns = materialize_columns(first)
         except NotImplementedError as ex:
             read_source.close()
             raise _unsupported_decode_error(ex) from ex
         except ValueError as ex:
             read_source.close()
+            if context.use_numpy and not str(ex).startswith(_BINDING_ERROR_PREFIXES):
+                raise
             raise _binding_value_error(ex) from ex
         except Exception:
             read_source.close()
@@ -485,7 +523,9 @@ class _RustNativeTransform:
                         raise _unsupported_decode_error(ex) from ex
                     except ValueError as ex:
                         read_source.close()
-                        raise _binding_value_error(ex) from ex
+                        if str(ex).startswith(_BINDING_ERROR_PREFIXES):
+                            raise _binding_value_error(ex) from ex
+                        raise
                     except Exception:
                         read_source.close()
                         raise
@@ -497,9 +537,7 @@ class _RustNativeTransform:
             yield first_columns
             for batch in blocks:
                 try:
-                    columns = batch.to_python_columns(typed_numeric=True, tuple_columns=rust_tuple_flags)
-                    if needs_post:
-                        columns = post_process_json(columns)
+                    columns = materialize_columns(batch)
                 except NotImplementedError as ex:
                     read_source.close()
                     raise _unsupported_decode_error(ex) from ex
@@ -556,9 +594,25 @@ class _RustNativeTransform:
 
         column_names = list(context.column_names)
         type_names = [col_type.name for col_type in context.column_types]
+        server_names = [col_type._server_type_name for col_type in context.column_types]
+        type_options: dict[str, Any] = {}
+        if any(server_names):
+            if getattr(core, "VARIANT_WIRE_ORDER_API_VERSION", 0) >= VARIANT_WIRE_ORDER_API_VERSION:
+                type_names = [server_name or name for server_name, name in zip(server_names, type_names)]
+                type_options["type_names_from_server"] = [name is not None for name in server_names]
+            elif any(
+                server_name is not None and registry.get_from_name(server_name).name != name
+                for server_name, name in zip(server_names, type_names)
+            ):
+                if self.strict:
+                    raise NotSupportedError(
+                        'native_codec="rust_strict" requires a newer clickhouse-connect-core to insert server-ordered Variant types'
+                    )
+                logger.info("Native codec fallback to Python for insert: server-ordered Variant type")
+                return NativeTransform.build_insert(context, error_handler)
         revision = context.protocol_revision
         try:
-            core.encode_native_block(column_names, type_names, [[] for _ in column_names], 0, None)
+            core.encode_native_block(column_names, type_names, [[] for _ in column_names], 0, None, **type_options)
         except NotImplementedError as ex:
             if self.strict:
                 raise NotSupportedError(
@@ -574,12 +628,13 @@ class _RustNativeTransform:
             for block in context.next_block():
                 try:
                     names = list(block.column_names)
-                    types = [col_type.name for col_type in block.column_types]
                     columns = list(block.column_data)
                     if revision:
-                        output = core.encode_native_block(names, types, columns, block.row_count, prefix=None, protocol_revision=revision)
+                        output = core.encode_native_block(
+                            names, type_names, columns, block.row_count, prefix=None, protocol_revision=revision, **type_options
+                        )
                     else:
-                        output = core.encode_native_block(names, types, columns, block.row_count, block.prefix)
+                        output = core.encode_native_block(names, type_names, columns, block.row_count, block.prefix, **type_options)
                 except Exception as ex:
                     logger.error("Error serializing insert with Rust Native encoder", exc_info=True)
                     if not isinstance(ex, Error):
