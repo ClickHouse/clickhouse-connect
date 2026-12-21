@@ -45,8 +45,22 @@ jobs:
           fi
           echo "Watching $GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run_id"
 
-          gh run watch "$run_id" --interval 60 > /dev/null || true
-          conclusion=$(gh run view "$run_id" --json conclusion --jq .conclusion)
+          # gh run watch can stop early on a transient API error while the run is
+          # still going. Watch again until the run reports a conclusion, so a
+          # short GitHub error does not decide the result.
+          conclusion=
+          for attempt in 1 2 3 4 5; do
+            gh run watch "$run_id" --interval 60 > /dev/null || true
+            conclusion=$(gh run view "$run_id" --json status,conclusion \
+              --jq 'if .status == "completed" then .conclusion else "" end') || true
+            [ -n "$conclusion" ] && break
+            echo "$WORKFLOW run $run_id is not finished (attempt $attempt), watching again"
+            sleep 30
+          done
+          if [ -z "$conclusion" ]; then
+            echo "::error::No conclusion for $WORKFLOW run $run_id"
+            exit 1
+          fi
           echo "$WORKFLOW finished: $conclusion"
           # A push to main can replace a queued run of the same workflow.
           case "$conclusion" in
