@@ -1,4 +1,5 @@
 import logging
+from collections import deque
 from collections.abc import Callable, Generator
 from typing import Protocol
 
@@ -313,18 +314,22 @@ class ExceptionTail:
     def __init__(self, exception_tag: str | None, show_clickhouse_errors: ShowClickHouseErrors):
         self.exception_tag = exception_tag if isinstance(exception_tag, str) else None
         self.show_clickhouse_errors = show_clickhouse_errors
-        self._tail = bytearray()
+        # Received chunks, newest last, dropped from the left once the rest still cover the tail size.
+        # Chunks are kept by reference and only joined when a read fails, so a stream is not copied.
+        self._chunks: deque[bytes] = deque()
+        self._size = 0
 
     def add(self, data: object) -> None:
         if not self.exception_tag or not isinstance(data, (bytes, bytearray)) or not data:
             return
-        self._tail += data
-        excess = len(self._tail) - TAGGED_EXCEPTION_TAIL_SIZE
-        if excess > 0:
-            del self._tail[:excess]
+        chunk = bytes(data[-TAGGED_EXCEPTION_TAIL_SIZE:])
+        self._chunks.append(chunk)
+        self._size += len(chunk)
+        while self._size - len(self._chunks[0]) >= TAGGED_EXCEPTION_TAIL_SIZE:
+            self._size -= len(self._chunks.popleft())
 
     def error(self) -> StreamFailureError | None:
-        return tagged_stream_error(self._tail, self.exception_tag, self.show_clickhouse_errors)
+        return tagged_stream_error(b"".join(self._chunks), self.exception_tag, self.show_clickhouse_errors)
 
 
 def format_stream_error(error_msg: str, show_clickhouse_errors: ShowClickHouseErrors) -> str:
