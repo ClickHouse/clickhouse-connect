@@ -1,4 +1,6 @@
 from clickhouse_connect.driver.transform import (
+    TAGGED_EXCEPTION_TAIL_SIZE,
+    ExceptionTail,
     extract_error_message,
     extract_exception_with_tag,
 )
@@ -34,3 +36,29 @@ class TestExceptionExtraction:
         result = extract_error_message(response_body)
         assert "Code: 60" in result
         assert "doesn't exist" in result
+
+
+def test_exception_tail_keeps_only_the_last_chunks():
+    tag = "osgtueedaufafzsj"
+    message = "Code: 395. DB::Exception: failure at row 10000. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)"
+    block = f"__exception__\r\n{tag}\r\n{message}\n{len(message)} {tag}\r\n__exception__\r\n".encode()
+    tail = ExceptionTail(tag, True)
+    big = b"x" * (TAGGED_EXCEPTION_TAIL_SIZE * 4)
+    tail.add(big)
+    for n in range(10_000):
+        tail.add(b"%d\n" % n)
+    tail.add(block)
+    kept = b"".join(tail._chunks)
+    assert len(kept) <= 2 * TAGGED_EXCEPTION_TAIL_SIZE
+    assert kept.endswith(block)
+    error = tail.error()
+    assert error is not None
+    assert error.code == 395
+    assert str(error) == message
+
+
+def test_exception_tail_ignores_data_without_a_tag_header():
+    tail = ExceptionTail(None, True)
+    tail.add(b"rows\n")
+    assert not tail._chunks
+    assert tail.error() is None

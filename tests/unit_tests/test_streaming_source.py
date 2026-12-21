@@ -1996,5 +1996,35 @@ async def test_async_client_raw_stream_drains_buffered_chunks_on_payload_error()
     assert chunks == [b"row_1\n", b"row_2\n"]
 
 
+@pytest.mark.asyncio
+async def test_async_client_raw_stream_reports_tagged_server_error():
+    loop = asyncio.get_running_loop()
+    tag = "osgtueedaufafzsj"
+    message = "Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)"
+    block = f"__exception__\r\n{tag}\r\n{message}\n{len(message)} {tag}\r\n__exception__\r\n".encode()
+    reader = _make_aiohttp_reader(
+        loop,
+        [b"row_1\n", b"row_2\n" + block],
+        error=aiohttp.ClientPayloadError("Response payload is not completed"),
+    )
+    response = Mock(content=reader, headers={"X-ClickHouse-Exception-Tag": tag}, closed=False, close=Mock(), _lease_release=Mock())
+
+    client = AsyncClient("http", "unit.invalid", 8123)
+    client._backend.execute_raw_stream = AsyncMock(return_value=response)
+
+    chunks: list[bytes] = []
+    stream = await client.raw_stream("SELECT 13", fmt="TabSeparated")
+    with pytest.raises(StreamFailureError) as exc_info:
+        async with stream:
+            async for chunk in stream:
+                chunks.append(chunk)
+
+    assert b"".join(chunks) == b"row_1\nrow_2\n" + block
+    assert exc_info.value.code == 395
+    assert exc_info.value.name == "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
+    assert str(exc_info.value) == message
+    assert isinstance(exc_info.value.__cause__, aiohttp.ClientPayloadError)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
