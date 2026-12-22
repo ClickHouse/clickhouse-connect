@@ -357,7 +357,7 @@ jobs:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-core-smoke
         run: |
-          docker compose -f docker-compose.yml up -d --wait clickhouse clickhouse_tls
+          scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait clickhouse clickhouse_tls
           timeout 60s bash -c '
             until docker compose exec -T clickhouse clickhouse-client --query "SELECT 1" &&
                   docker compose exec -T clickhouse_tls clickhouse-client --secure --port 9440 \

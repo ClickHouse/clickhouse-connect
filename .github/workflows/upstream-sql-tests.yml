@@ -108,7 +108,7 @@ jobs:
         env:
           CLICKHOUSE_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          docker run -d --name clickhouse-upstream-tests --hostname "$(hostname)" \
+          scripts/docker_retry.sh docker run -d --name clickhouse-upstream-tests --hostname "$(hostname)" \
             -p 8123:8123 -p 9000:9000 \
             -e CLICKHOUSE_SKIP_USER_SETUP=1 --ulimit nofile=262144:262144 \
             "clickhouse/clickhouse-server:${CLICKHOUSE_VERSION}"

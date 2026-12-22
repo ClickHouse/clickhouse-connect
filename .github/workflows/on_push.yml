@@ -125,7 +125,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
-        run: docker compose -f docker-compose.yml up -d --wait
+        run: scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -186,7 +186,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ matrix.clickhouse-version }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
-        run: docker compose -f docker-compose.yml up -d --wait
+        run: scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -243,7 +243,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Start ClickHouse in Docker
-        run: docker compose -f docker-compose.yml up -d --wait clickhouse clickhouse_tls
+        run: scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait clickhouse clickhouse_tls
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -289,7 +289,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
-        run: docker compose -f docker-compose.yml up -d --wait
+        run: scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -330,7 +330,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
-        run: docker compose -f docker-compose.yml up -d --wait
+        run: scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait
       - name: Set up Python 3.14
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -372,7 +372,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: ${{ needs.clickhouse-versions.outputs.default }}
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
-        run: docker compose -f docker-compose.yml up -d --wait
+        run: scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait
       - name: Set up Python 3.11
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

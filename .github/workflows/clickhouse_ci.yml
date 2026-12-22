@@ -31,7 +31,7 @@ jobs:
         env:
           CLICKHOUSE_CONNECT_TEST_CH_VERSION: head
           COMPOSE_PROJECT_NAME: clickhouse-connect-ci
-        run: docker compose -f docker-compose.yml up -d --wait clickhouse
+        run: scripts/docker_retry.sh docker compose -f docker-compose.yml up -d --wait clickhouse
       - name: Run HEAD tests
         run: pytest tests/integration_tests -n 4
       - name: remove HEAD container
@@ -57,7 +57,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Start ClickHouse in Docker
         run: |
-          docker compose up -d --wait clickhouse clickhouse_tls
+          scripts/docker_retry.sh docker compose up -d --wait clickhouse clickhouse_tls
           docker image inspect --format '{{join .RepoDigests ", "}}' clickhouse/clickhouse-server:head
           docker compose exec -T clickhouse clickhouse-server --version
           docker compose exec -T clickhouse_tls clickhouse-server --version
