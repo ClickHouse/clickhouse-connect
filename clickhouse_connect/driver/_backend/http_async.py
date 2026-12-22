@@ -45,7 +45,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     summary_from_headers,
 )
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
-from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy
+from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy, merge_headers, set_header
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.streaming import start_streaming_response
 
@@ -683,9 +683,9 @@ class HttpAsyncBackend:
         if self.autogenerate_query_id and "query_id" not in final_params:
             final_params["query_id"] = str(uuid.uuid4())
 
-        req_headers = dict_copy(self.headers, headers)
+        req_headers = merge_headers(self.headers, headers)
         if self.server_host_name:
-            req_headers["Host"] = self.server_host_name
+            set_header(req_headers, "Host", self.server_host_name)
         query_session = final_params.get("session_id")
         attempts = 0
         auth_retried = False

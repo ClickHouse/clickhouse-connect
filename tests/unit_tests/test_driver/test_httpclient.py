@@ -36,6 +36,11 @@ def create_mock_response(status=500, headers=None, data=None):
     return response
 
 
+def header_values(headers, name):
+    """Return the values of all headers with this name, in all letter cases."""
+    return [value for key, value in headers.items() if key.lower() == name.lower()]
+
+
 class TestHttpClientHeaders:
     """Test client-level HTTP header configuration."""
 
@@ -88,6 +93,56 @@ class TestHttpClientHeaders:
         assert request_headers["X-Gateway"] == "cloudflare"
         assert request_headers["Authorization"] == client.headers["Authorization"]
         assert request_headers["User-Agent"] == client.headers["User-Agent"]
+
+    def test_custom_headers_override_client_headers_in_any_letter_case(self):
+        response = create_mock_response(status=200, headers={"Content-Length": "0"})
+        pool_mgr = Mock()
+        pool_mgr.request.return_value = response
+
+        with patch.object(Client, "_init_common_settings", autospec=True):
+            client = HttpClient(
+                interface="http",
+                host="localhost",
+                port=8123,
+                username="default",
+                password="",
+                database="default",
+                pool_mgr=pool_mgr,
+                headers={"user-agent": "client-agent", "AUTHORIZATION": "Basic custom"},
+            )
+
+        assert header_values(client.headers, "User-Agent") == ["client-agent"]
+        assert header_values(client.headers, "Authorization") == ["Basic custom"]
+
+        client._raw_request(b"", {}, headers={"USER-AGENT": "request-agent"})
+
+        request_headers = pool_mgr.request.call_args.kwargs["headers"]
+        assert header_values(request_headers, "User-Agent") == ["request-agent"]
+        assert header_values(request_headers, "Authorization") == ["Basic custom"]
+
+    def test_server_host_name_replaces_host_header_in_any_letter_case(self):
+        response = create_mock_response(status=200, headers={"Content-Length": "0"})
+        pool_mgr = Mock()
+        pool_mgr.request.return_value = response
+
+        with patch.object(Client, "_init_common_settings", autospec=True):
+            client = HttpClient(
+                interface="http",
+                host="localhost",
+                port=8123,
+                username="default",
+                password="",
+                database="default",
+                pool_mgr=pool_mgr,
+                server_host_name="clickhouse.example.com",
+                headers={"host": "proxy.example.com"},
+            )
+
+        client._raw_request(b"", {}, headers={"HOST": "request.example.com"})
+        assert header_values(pool_mgr.request.call_args.kwargs["headers"], "Host") == ["clickhouse.example.com"]
+
+        assert client.ping() is True
+        assert header_values(pool_mgr.request.call_args.kwargs["headers"], "Host") == ["clickhouse.example.com"]
 
     def test_ping_uses_client_headers(self):
         response = create_mock_response(status=200)
@@ -176,6 +231,36 @@ class TestAsyncClientHeaders:
         assert request_headers["Authorization"] == client.headers["Authorization"]
         assert request_headers["User-Agent"] == client.headers["User-Agent"]
         assert request_headers["Accept-Encoding"] == client.headers["Accept-Encoding"]
+
+    @pytest.mark.asyncio
+    async def test_custom_headers_override_client_headers_in_any_letter_case(self):
+        client = AsyncClient(
+            interface="http",
+            host="localhost",
+            port=8123,
+            username="default",
+            password="",
+            database="default",
+            server_host_name="clickhouse.example.com",
+            headers={"user-agent": "client-agent", "AUTHORIZATION": "Basic custom", "host": "proxy.example.com"},
+        )
+        session = Mock()
+        session.closed = False
+        response = Mock()
+        response.status = 200
+        response.headers = {}
+        session.request = AsyncMock(return_value=response)
+        client._session = session
+
+        assert header_values(client.headers, "User-Agent") == ["client-agent"]
+        assert header_values(client.headers, "Authorization") == ["Basic custom"]
+
+        await client._raw_request(None, {}, headers={"USER-AGENT": "request-agent"})
+
+        request_headers = session.request.call_args.kwargs["headers"]
+        assert header_values(request_headers, "User-Agent") == ["request-agent"]
+        assert header_values(request_headers, "Authorization") == ["Basic custom"]
+        assert header_values(request_headers, "Host") == ["clickhouse.example.com"]
 
     @pytest.mark.asyncio
     async def test_dsn_headers_query_param_must_be_dict(self):
