@@ -86,6 +86,16 @@ def _read_request_retryable(
     return retryable
 
 
+def drop_content_type(headers: dict[str, Any]) -> None:
+    """Remove all Content-Type headers, in all letter cases, from the headers of a multipart request.
+
+    The HTTP library sets the multipart Content-Type, which contains the boundary of the request
+    body. A custom Content-Type replaces it, and then the server cannot read the form.
+    """
+    for name in [name for name in headers if name.lower() == "content-type"]:
+        del headers[name]
+
+
 # A removed comment leaves a space behind, so the gap before the 0 is not always a single space
 columns_only_re = re.compile(r"LIMIT\s+0\s*(?:;\s*)*$", re.IGNORECASE)
 
