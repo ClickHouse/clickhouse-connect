@@ -41,7 +41,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     summary_from_headers,
 )
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
-from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy
+from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy, merge_headers, set_header
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.httputil import ResponseSource, _close_pool_manager, check_conn_expiration, get_response_data
 
@@ -320,7 +320,7 @@ class HttpSyncBackend:
     ) -> HTTPResponse:
         if isinstance(data, str):
             data = data.encode()
-        headers = dict_copy(self.headers, headers)
+        headers = merge_headers(self.headers, headers)
         attempts = 0
         auth_retried = False
         final_params = dict_copy(self.params)
@@ -344,7 +344,7 @@ class HttpSyncBackend:
         kwargs: dict[str, Any] = {"headers": headers, "timeout": self.timeout, "retries": self.http_retries, "preload_content": not stream}
         if self.server_host_name:
             kwargs["assert_same_host"] = False
-            kwargs["headers"].update({"Host": self.server_host_name})
+            set_header(kwargs["headers"], "Host", self.server_host_name)
         if fields:
             kwargs["fields"] = fields
         else:
@@ -447,7 +447,7 @@ class HttpSyncBackend:
             kwargs: dict[str, Any] = {"headers": headers, "timeout": 3 if timeout is None else timeout, "preload_content": True}
             if self.server_host_name:
                 kwargs["assert_same_host"] = False
-                headers["Host"] = self.server_host_name
+                set_header(headers, "Host", self.server_host_name)
             response = cast(PoolManager, self.http).request("GET", f"{self.url.rstrip('/')}/ping", **kwargs)
             return 200 <= response.status < 300
         except HTTPError:

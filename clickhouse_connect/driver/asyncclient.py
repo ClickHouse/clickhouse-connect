@@ -40,6 +40,7 @@ from clickhouse_connect.driver.common import (
     coerce_show_clickhouse_errors,
     dict_copy,  # noqa: F401  (compatibility re-export)
     format_uri_host,
+    merge_headers,
 )
 from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
@@ -233,7 +234,7 @@ class AsyncClient(AsyncBackendClient):
         client_settings: dict[str, str] = {}
         self._reported_libs: set[str] = set()
         if headers:
-            self.headers.update(headers)
+            self.headers = merge_headers(self.headers, headers)
         if not isinstance(transform, NativeTransform):
             # The codec is a client-level choice, so the tag is applied at construction rather than per call.
             add_integration_tag(self.headers, self._reported_libs, "clickhouse-connect-core")

@@ -2,7 +2,7 @@ import struct
 
 import pytest
 
-from clickhouse_connect.driver.common import write_array
+from clickhouse_connect.driver.common import merge_headers, set_header, write_array
 from clickhouse_connect.driver.exceptions import DataError
 
 
@@ -141,3 +141,27 @@ def test_write_native_col_success(native_writer, code):
     dest = bytearray(b"prefix")
     assert native_writer(code, values, dest, "value") == 0
     assert dest == b"prefix" + struct.pack(f"<2{code}", *values)
+
+
+def test_merge_headers_ignores_letter_case():
+    source = {"User-Agent": "client", "Authorization": "Basic client", "X-Trace": "13"}
+    merged = merge_headers(source, {"user-agent": "custom", "AUTHORIZATION": "Basic custom", "x-gateway": "79"})
+    assert list(merged.items()) == [
+        ("User-Agent", "custom"),
+        ("Authorization", "Basic custom"),
+        ("X-Trace", "13"),
+        ("x-gateway", "79"),
+    ]
+    assert source == {"User-Agent": "client", "Authorization": "Basic client", "X-Trace": "13"}
+
+
+def test_merge_headers_keeps_one_header_for_each_name():
+    assert merge_headers({"User-Agent": "a", "user-agent": "b"}, {"USER-AGENT": "c", "uSeR-aGeNt": "d"}) == {"User-Agent": "d"}
+    assert merge_headers({"user-agent": "a", "User-Agent": "b"}) == {"user-agent": "b"}
+    assert merge_headers() == {}
+
+
+def test_set_header_ignores_letter_case():
+    headers = {"host": "proxy", "X-Trace": "13", "HOST": "other"}
+    set_header(headers, "Host", "server")
+    assert headers == {"X-Trace": "13", "Host": "server"}

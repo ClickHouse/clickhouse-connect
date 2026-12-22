@@ -1388,3 +1388,42 @@ async def test_async_insert_cancelled_during_body_read_releases_connection(monke
         await asyncio.gather(insert, read_waiter, return_exceptions=True)
         await close_live_backend("async", backend)
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+async def test_request_sends_one_line_for_each_header_name(transport):
+    received = []
+
+    async def handler(request):
+        received.append([(name.decode(), value.decode()) for name, value in request.raw_headers])
+        return web.Response()
+
+    runner, url = await start_local_server(handler)
+    if transport == "sync":
+        backend = make_sync_backend(url, pool_manager=PoolManager(), timeout=Timeout(total=5))
+    else:
+        backend = make_async_backend(url, timeout=aiohttp.ClientTimeout(total=5))
+    backend.headers = {"User-Agent": "client-agent", "Authorization": "Basic client", "X-Gateway": "cloudflare"}
+    backend.server_host_name = "clickhouse.example.com"
+    if transport == "async":
+        backend.ensure_session()
+    request_headers = {"user-agent": "request-agent", "AUTHORIZATION": "Basic request", "host": "proxy.example.com"}
+    try:
+        if transport == "sync":
+            response = await asyncio.to_thread(backend.request, b"", {}, request_headers, server_wait=False)
+        else:
+            response = await backend.request(b"", {}, request_headers, server_wait=False)
+        release_lease(response)
+    finally:
+        await close_live_backend(transport, backend)
+        await runner.cleanup()
+
+    [headers] = received
+    values: dict[str, list[str]] = {}
+    for name, value in headers:
+        values.setdefault(name.lower(), []).append(value)
+    assert values["user-agent"] == ["request-agent"]
+    assert values["authorization"] == ["Basic request"]
+    assert values["host"] == ["clickhouse.example.com"]
+    assert values["x-gateway"] == ["cloudflare"]

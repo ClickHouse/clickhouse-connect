@@ -1,4 +1,5 @@
 import uuid
+from base64 import b64encode
 from collections.abc import Callable
 from pathlib import Path
 from time import sleep
@@ -211,6 +212,28 @@ def test_client_headers(client_factory, call):
     assert client.headers["CF-Access-Client-Id"] == "test_client_id"
     assert client.headers["CF-Access-Client-Secret"] == "test_client_secret"
     assert call(client.command, "SELECT 79") == 79
+
+
+@pytest.mark.http_only("HTTP headers")
+@pytest.mark.parametrize("name", ["Authorization", "authorization"])
+def test_custom_authorization_header_in_any_letter_case(
+    param_client: Client, test_config: TestConfig, client_factory: Callable, call, name
+):
+    if test_config.cloud:
+        pytest.skip("Skipping custom user test in cloud mode - cannot create custom users")
+    user = f"ch_connect_header_user_{uuid.uuid4().hex[:12]}"
+    password = "R7m!pZt9qL#y"
+    authorization = "Basic " + b64encode(f"{user}:{password}".encode()).decode()
+    call(param_client.command, f"CREATE USER {user} IDENTIFIED BY '{password}'")
+    try:
+        # The client sends the credentials of the test user, and the custom header must replace them.
+        client = client_factory(database="default", apply_test_settings=False, headers={name: authorization})
+        assert call(client.command, "SELECT currentUser()") == user
+
+        client = client_factory(database="default", apply_test_settings=False)
+        assert call(client.command, "SELECT currentUser()", transport_settings={name: authorization}) == user
+    finally:
+        call(param_client.command, f"DROP USER IF EXISTS {user}")
 
 
 def test_legacy_default_database_sentinel(client_factory, call):

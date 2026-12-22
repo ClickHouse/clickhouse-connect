@@ -245,6 +245,29 @@ def dict_copy(source: dict | None = None, update: dict | None = None) -> dict:
     return copy
 
 
+def merge_headers(source: dict | None = None, update: dict | None = None) -> dict:
+    """Copy the source HTTP headers and add the update headers.
+
+    HTTP header names are case-insensitive. A later header replaces an earlier header with the same
+    name in all letter cases, and keeps the letter case of the earlier name. Thus the result has only
+    one header for each name.
+    """
+    merged: dict = {}
+    names: dict[str, str] = {}
+    for headers in (source, update):
+        if headers:
+            for name, value in headers.items():
+                merged[names.setdefault(name.lower(), name)] = value
+    return merged
+
+
+def set_header(headers: dict, name: str, value: Any) -> None:
+    """Set an HTTP header, and remove the header with the same name in all other letter cases."""
+    for key in [key for key in headers if key.lower() == name.lower()]:
+        del headers[key]
+    headers[name] = value
+
+
 def dict_add(source: dict, key: str, value: Any) -> dict:
     if value is not None:
         source[key] = value
