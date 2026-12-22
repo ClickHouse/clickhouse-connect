@@ -33,6 +33,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     build_http_error,
     columns_only_meta,
     decompress_response,
+    drop_content_type,
     ex_header,
     ex_tag_header,
     plan_command_request,
@@ -684,6 +685,8 @@ class HttpAsyncBackend:
             final_params["query_id"] = str(uuid.uuid4())
 
         req_headers = dict_copy(self.headers, headers)
+        if files:
+            drop_content_type(req_headers)
         if self.server_host_name:
             req_headers["Host"] = self.server_host_name
         query_session = final_params.get("session_id")
@@ -746,7 +749,11 @@ class HttpAsyncBackend:
                         else:
                             replayable_form = replayable_form and isinstance(field_value, (str, bytes, bytearray, memoryview))
                             form.add_field(field_name, field_value, content_type="text/plain")
-                    request_kwargs["data"] = form
+                    # The session sends the client headers as defaults, so the request must set the
+                    # Content-Type of the form itself to replace a custom Content-Type.
+                    form_payload = form()
+                    req_headers["Content-Type"] = form_payload.content_type
+                    request_kwargs["data"] = form_payload
                 elif isinstance(data, (bytes, bytearray, memoryview)):
                     request_kwargs["data"] = io.BytesIO(data)
                 elif isinstance(data, str):

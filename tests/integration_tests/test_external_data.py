@@ -91,6 +91,16 @@ def test_external_binary(param_client: Client, call):
     assert result[1][2] == "The Sting"
 
 
+def test_external_with_custom_content_type(client_factory, call):
+    actors = b"Robert Redford\t1936\tThe Sting\nAl Pacino\t1940\tScarface"
+    data = ExternalData(file_name="actors.csv", data=actors, structure="name String, birth_year UInt16, movie String")
+    client = client_factory(headers={"content-type": "text/plain"})
+
+    result = call(client.query, "SELECT * FROM actors ORDER BY birth_year DESC", external_data=data).result_rows
+    assert [row[2] for row in result] == ["Scarface", "The Sting"]
+    assert call(client.command, "SELECT count() FROM actors", external_data=data) == 2
+
+
 def test_external_empty_binary(param_client: Client, call):
     data = ExternalData(file_name="empty.csv", data=b"", structure="name String")
     result = call(param_client.query, "SELECT * FROM empty", external_data=data).result_rows

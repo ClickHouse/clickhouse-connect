@@ -1143,6 +1143,67 @@ async def test_legacy_request_retry_policy(monkeypatch, transport, failure, data
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["sync", "async"])
+@pytest.mark.parametrize("source", ["client", "request"])
+@pytest.mark.parametrize("name", ["Content-Type", "content-type", "CONTENT-TYPE"])
+async def test_multipart_request_ignores_custom_content_type(transport, source, name):
+    received = []
+
+    async def handler(request):
+        form = await request.post()
+        received.append((request.headers.getall("Content-Type"), dict(form), request.headers.get("X-Custom")))
+        return web.Response()
+
+    runner, url = await start_local_server(handler)
+    custom = {name: "text/plain", "X-Custom": "13"}
+    if transport == "sync":
+        backend = make_sync_backend(url, pool_manager=PoolManager(), timeout=Timeout(total=5))
+    else:
+        backend = make_async_backend(url, timeout=aiohttp.ClientTimeout(total=5))
+    if source == "client":
+        backend.headers = dict(custom)
+    if transport == "async":
+        backend.ensure_session()
+    request_headers = dict(custom) if source == "request" else None
+    try:
+        if transport == "sync":
+            response = await asyncio.to_thread(backend.request, None, {}, request_headers, fields={"query": "SELECT 13"}, server_wait=False)
+        else:
+            response = await backend.request(None, {}, request_headers, files={"query": (None, "SELECT 13")}, server_wait=False)
+        release_lease(response)
+    finally:
+        await close_live_backend(transport, backend)
+        await runner.cleanup()
+
+    [(content_types, form, custom_header)] = received
+    assert len(content_types) == 1
+    assert content_types[0].startswith("multipart/form-data; boundary=")
+    assert form == {"query": "SELECT 13"}
+    assert custom_header == "13"
+    if source == "client":
+        assert backend.headers == custom
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+async def test_request_without_form_keeps_custom_content_type(transport):
+    backend = make_sync_backend() if transport == "sync" else make_async_backend()
+    backend.headers = {"content-type": "text/plain"}
+    success = SimpleNamespace(status=200, headers={"Content-Length": "0"})
+    if transport == "sync":
+        sender = Mock(return_value=success)
+        backend.http.request = sender
+        response = backend.request(b"SELECT 13", {}, server_wait=False)
+    else:
+        sender = AsyncMock(return_value=success)
+        backend.session = SimpleNamespace(closed=False, request=sender)
+        response = await backend.request(b"SELECT 13", {}, server_wait=False)
+    release_lease(response)
+
+    assert sender.call_args.kwargs["headers"] == {"content-type": "text/plain"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
 @pytest.mark.parametrize("status", [429, 503, 504])
 @pytest.mark.parametrize("retries", [0, 2])
 @pytest.mark.parametrize("stream", [False, True])

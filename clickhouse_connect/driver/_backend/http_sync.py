@@ -29,6 +29,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     auth_failed_ex_code,
     build_http_error,
     columns_only_meta,
+    drop_content_type,
     ex_header,
     ex_tag_header,
     plan_command_request,
@@ -321,6 +322,8 @@ class HttpSyncBackend:
         if isinstance(data, str):
             data = data.encode()
         headers = dict_copy(self.headers, headers)
+        if fields:
+            drop_content_type(headers)
         attempts = 0
         auth_retried = False
         final_params = dict_copy(self.params)

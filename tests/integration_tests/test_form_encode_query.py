@@ -152,6 +152,30 @@ def test_auto_form_encode_large_params(client_factory, call):
     assert result.first_row[0] == 3000
 
 
+@pytest.mark.parametrize("header", ["Content-Type", "content-type"])
+def test_form_encode_with_custom_content_type(client_factory, call, header):
+    """A custom Content-Type header does not replace the multipart Content-Type of the form"""
+    form_client = client_factory(form_encode_query_params=True, headers={header: "text/plain"})
+
+    result = call(form_client.query, "SELECT {x:UInt32} + 1", parameters={"x": 12})
+    assert result.first_row[0] == 13
+
+    result = call(form_client.query, "SELECT {x:UInt32}", parameters={"x": 79}, transport_settings={header.upper(): "text/plain"})
+    assert result.first_row[0] == 79
+
+
+def test_auto_form_encode_large_params_with_custom_content_type(client_factory, call):
+    """Large parameters move to a multipart form also when the client has a custom Content-Type header"""
+    client = client_factory(headers={"Content-Type": "text/plain"})
+
+    result = call(
+        client.query,
+        "SELECT count() FROM numbers(5000) WHERE number IN {ids:Array(UInt64)}",
+        parameters={"ids": list(range(3000))},
+    )
+    assert result.first_row[0] == 3000
+
+
 def test_auto_form_encode_raw_query_large_params(client_factory, call):
     """raw_query auto-promotes large parameter payloads on a default client"""
     default_client = client_factory()
