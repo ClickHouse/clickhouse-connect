@@ -290,6 +290,7 @@ def plan_query_request(
     send_comp_setting: bool,
     read_format: str,
     prepped_query: str | bytes,
+    client_settings: Mapping[str, str] | None = None,
 ) -> QueryRequestPlan:
     """Shape a QueryContext into an HTTP request plan.
 
@@ -329,6 +330,13 @@ def plan_query_request(
             params["enable_http_compression"] = "1"
     final_query: Any = prepped_query
     if not context.is_insert:
+        if read_format == "Native":
+            # The Native reader expects textual type names. Per-query settings
+            # override the client defaults when the HTTP parameters are merged.
+            key = "output_format_native_encode_types_in_binary_format"
+            value = params.get(key, (client_settings or {}).get(key, "0"))
+            if str(value).lower() not in ("0", "false"):
+                raise ProgrammingError(f'{key} accepts only "0"')
         fmt = f"\n FORMAT {read_format}"
         final_query = prepped_query + fmt.encode() if isinstance(prepped_query, bytes) else prepped_query + fmt
     if use_form_encoding(final_query, context.bind_params, form_encode_query_params):

@@ -31,6 +31,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
 from clickhouse_connect.driver._backend.models import Capabilities, QueryRuntime
 from clickhouse_connect.driver.binding import MAX_FORM_QUERY_BYTES, MAX_URL_BIND_PARAM_LENGTH
 from clickhouse_connect.driver.exceptions import InternalError, OperationalError, ProgrammingError
+from clickhouse_connect.driver.query import QueryContext
 from tests.helpers import run_in_new_loop
 
 
@@ -106,6 +107,10 @@ def test_auto_form_encoding_measures_final_query(query_bytes, path):
 
 
 class TestMainPathPlan:
+    def test_json_probe_ignores_native_binary_types(self):
+        runtime = QueryRuntime(settings={"output_format_native_encode_types_in_binary_format": "1"})
+        assert plan(make_context(final_query="SELECT 1 LIMIT 0"), runtime).columns_only
+
     def test_plain_body(self):
         context = make_context(bind_params={"param_id": "7"})
         result = plan(context)
@@ -626,6 +631,37 @@ class TestBackendContracts:
     def test_capabilities(self):
         assert make_sync_backend().capabilities == Capabilities(native_async=False, sessions=True)
         assert make_async_backend().capabilities == Capabilities(native_async=True, sessions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+@pytest.mark.parametrize("scope", ["client", "query"])
+async def test_native_query_rejects_binary_type_names_before_request(transport, scope):
+    key = "output_format_native_encode_types_in_binary_format"
+    backend = make_sync_backend() if transport == "sync" else make_async_backend()
+    backend.request = Mock() if transport == "sync" else AsyncMock()
+    defaults = backend.params if transport == "sync" else backend.client_settings
+    defaults[key] = "1" if scope == "client" else "0"
+    runtime = QueryRuntime(settings={key: 1} if scope == "query" else {})
+    context = QueryContext("SELECT 1")
+    backend.request.side_effect = AssertionError("Sent incompatible Native request")
+    with pytest.raises(ProgrammingError, match=key):
+        if transport == "sync":
+            backend.execute_query(context, runtime, context.final_query)
+        else:
+            await backend.execute_query(context, runtime, context.final_query)
+    backend.request.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["0", "False", 0, False])
+def test_native_query_can_disable_client_binary_types(value):
+    key = "output_format_native_encode_types_in_binary_format"
+    backend = make_sync_backend()
+    backend.params[key] = "1"
+    backend.request = Mock(return_value=HTTPResponse(headers={}))
+    context = QueryContext("SELECT 1")
+    backend.execute_query(context, QueryRuntime(settings={key: value}), context.final_query)
+    assert backend.request.call_args.args[1][key] == value
 
 
 class TestRawExecuteFlags:
