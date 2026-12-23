@@ -63,7 +63,10 @@ module = [
 ignore_errors = true
 
 [tool.pytest.ini_options]
-markers = ["local_only: skipped on ClickHouse Cloud"]
+markers = [
+    "local_only: skipped on ClickHouse Cloud",
+    "http_only(reason): requires HTTP and is skipped for TCP clients",
+]
 log_cli = true
 log_cli_level = "INFO"
 env_files = ["test.env"]

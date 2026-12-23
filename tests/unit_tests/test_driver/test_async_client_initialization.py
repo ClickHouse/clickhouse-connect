@@ -10,6 +10,7 @@ import pytest
 from clickhouse_connect.driver._backend.operations import CommandOp, QueryOp, RawQueryOp
 from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.exceptions import ProgrammingError
+from clickhouse_connect.driver.query import QueryResult
 from tests.helpers import run_in_new_loop
 
 
@@ -80,7 +81,7 @@ def _initialization_response(operation) -> object:
     if isinstance(operation, CommandOp):
         return ("26.6.1.1193", "UTC")
     if isinstance(operation, QueryOp):
-        return []
+        return QueryResult([])
     if isinstance(operation, RawQueryOp):
         return b""
     raise AssertionError(f"Unexpected initialization operation {operation!r}")

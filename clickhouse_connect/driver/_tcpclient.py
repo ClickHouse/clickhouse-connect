@@ -3,22 +3,28 @@
 Reconnects restore the last successful USE as the fallback database and lose
 SQL SET state and temporary tables. close() clears the fallback. A server
 error while restoring the fallback also clears it and is raised to the caller.
+close() interrupts the active operation. Later calls reconnect, and ping can return True.
+close_connections() closes an idle connection. An active connection closes after the operation or stream finishes.
 USE placeholders require per-call query parameters.
 A first-response query error with wire settings retires the connection.
 Client readonly is sent with each query. For other client settings applied by
 SET, SQL SET wins until reconnect or a client update to the same setting.
-SQL SET session_timezone is invisible to the driver at revision 54460.
+SQL SET statements and SETTINGS clauses that set session_timezone are invisible
+to the driver at revision 54460. Pass session_timezone in client or per-call settings.
 Client run_query_in_background is unsupported.
 A client quota_key setting is sent in the handshake and a change reconnects.
 A per-call quota_key setting is unsupported.
 Invalid client settings can fail during construction and make ping return
 False while the invalid value is pending. Errors have numeric codes only.
-Below server 26.7, parameter names that match a setting fail. Rename the parameter or use HTTP.
+Below server 26.7, a parameter name that matches a setting fails and closes
+the connection. Rename the parameter or use HTTP.
 Database switches use SQL USE. Its SHOW DATABASES access check also applies
 when returning to the user's default database.
 Command values use client-side TSV rendering. Dynamic and Time values can
 have different spelling. DateTime64 fractions always print six digits, so
 DateTime64(3) prints .120000. Rendering ignores output_format_* settings.
+QBit values print as Python lists and float digits can differ from HTTP.
+AggregateFunction values raise NotSupportedError. HTTP returns server text.
 Command rejects FORMAT and INTO OUTFILE clauses and drops totals and extremes rows.
 Raw, Arrow and file inserts, and external data are unsupported.
 """
@@ -34,10 +40,11 @@ from clickhouse_connect import common
 from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver._backend.tcp_sync import TcpSyncBackend
 from clickhouse_connect.driver._backend.tcpcommon import (
+    _NETWORK_COMPRESSION_METHOD,
     TCP_TRANSPORT_SETTINGS,
     _unsupported,
     negotiate_tcp_compression,
-    pin_tcp_response_method,
+    tcp_response_method_override,
 )
 from clickhouse_connect.driver._backendclient import SyncBackendClient
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
@@ -84,7 +91,7 @@ class TcpClient(SyncBackendClient):
         quota_key: str = "",
         compress: bool | str | None = True,
         secure: bool = False,
-        verify: bool | str = True,
+        verify: bool | int | str | None = True,
         ca_cert: str | None = None,
         client_cert: str | None = None,
         client_cert_key: str | None = None,
@@ -96,7 +103,7 @@ class TcpClient(SyncBackendClient):
         show_clickhouse_errors: bool | str | None = None,
         rename_response_column: str | None = None,
     ) -> None:
-        compression, response_method = negotiate_tcp_compression(compress)
+        compression, response_method, explicit_method = negotiate_tcp_compression(compress)
         ssl_context = None
         if secure:
             verify, _ = _normalize_tls_options(verify, tls_mode)
@@ -131,7 +138,8 @@ class TcpClient(SyncBackendClient):
         try:
             self.protocol_version = self._backend.connect()
             self._init_common_settings(self.tz_source)
-            pin_tcp_response_method(self, response_method, logger)
+            if method := tcp_response_method_override(self, response_method, logger, explicit=explicit_method):
+                self._backend.set_client_setting(_NETWORK_COMPRESSION_METHOD, method, automatic=not explicit_method)
             for key, value in (settings or {}).items():
                 self.set_client_setting(key, value)
             # Apply the validated settings before returning the client.

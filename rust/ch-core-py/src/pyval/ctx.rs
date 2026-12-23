@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use super::*;
@@ -77,6 +77,8 @@ thread_local! {
     /// SharedVariant children resolved deep inside a fill, sees it without
     /// threading it through each call.
     static DEFAULT_TIMEZONE: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    /// None disables tracking. Some(false) is unmarked and Some(true) is marked.
+    static JSON_SHARED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Installs a batch's default timezone for the current thread and restores the
@@ -100,6 +102,46 @@ impl Drop for DefaultTimezoneScope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SharedJson {
+    Column,
+    Dynamic,
+    Json,
+}
+
+/// Track columns that can contain bytes requiring the driver's JSON walk.
+/// Restore the outer state when Python reenters a materializer.
+#[must_use]
+pub(crate) struct JsonSharedScope {
+    previous: Option<bool>,
+    track: bool,
+}
+
+impl JsonSharedScope {
+    pub(crate) fn enter(track: bool) -> Self {
+        let previous = JSON_SHARED.with(|cell| cell.replace(track.then_some(false)));
+        Self { previous, track }
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.track && JSON_SHARED.with(|cell| cell.replace(Some(false)) == Some(true))
+    }
+
+    pub(super) fn mark() {
+        JSON_SHARED.with(|cell| {
+            if cell.get() == Some(false) {
+                cell.set(Some(true));
+            }
+        });
+    }
+}
+
+impl Drop for JsonSharedScope {
+    fn drop(&mut self) {
+        JSON_SHARED.with(|cell| cell.set(self.previous));
+    }
+}
+
 /// Per-column context for materializing a column's host values, resolved once
 /// per column rather than per cell. For a temporal column it carries the
 /// timezone policy: a naive column (Date/Date32, or a DateTime/DateTime64 with
@@ -116,6 +158,8 @@ pub(crate) struct ColumnCtx<'py> {
     pub(super) time_scale: u64,
     /// Materialize Time/Time64 leaves as raw signed ticks instead of timedelta.
     pub(super) raw_time_ticks: bool,
+    /// The first Dynamic or JSON ancestor sets the shared-data policy.
+    pub(super) shared_json: SharedJson,
     /// Optional callback that converts a typed leaf before assembly.
     pub(crate) materializer: Option<Bound<'py, PyAny>>,
     /// Declared type name passed to the leaf callback.
@@ -136,7 +180,7 @@ pub(crate) struct ColumnCtx<'py> {
     /// Recursively-prepared per-field contexts. For a Tuple column, one per
     /// element in declaration order; for a Map column, exactly two (the key
     /// context then the value context); for a Variant column, one per dense
-    /// alternative in the server's canonical discriminator order. JSON uses
+    /// alternative in wire discriminator order. JSON uses
     /// one entry per declared typed path. Dynamic children are block-local, so
     /// their contexts are prepared once per child in `fill_dynamic` instead of
     /// being stored here. `None` for any other type.
@@ -232,11 +276,42 @@ pub(crate) fn prepare_column_ctx_with_materializer<'py>(
     raw_time_ticks: bool,
     materializer: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<ColumnCtx<'py>> {
+    prepare_column_ctx_with_policy(
+        py,
+        ch_type,
+        raw_time_ticks,
+        materializer,
+        SharedJson::Column,
+    )
+}
+
+pub(super) fn prepare_column_ctx_with_policy<'py>(
+    py: Python<'py>,
+    ch_type: &ChType,
+    raw_time_ticks: bool,
+    materializer: Option<&Bound<'py, PyAny>>,
+    shared_json: SharedJson,
+) -> PyResult<ColumnCtx<'py>> {
     // Unwrap LowCardinality to reach the value type before inner() strips any
     // Nullable, so LowCardinality(DateTime(tz)) still applies timezone policy.
     let resolved = match ch_type {
         ChType::LowCardinality(inner) => inner.inner(),
         other => other.inner(),
+    };
+    let shared_json = match (shared_json, resolved) {
+        (SharedJson::Column, ChType::Dynamic { .. }) => SharedJson::Dynamic,
+        (SharedJson::Column, ChType::Json { .. }) => SharedJson::Json,
+        _ => shared_json,
+    };
+    // The driver's JSON walk can also interpret bytes from ordinary leaves.
+    if matches!(
+        resolved,
+        ChType::FixedString(_) | ChType::AggregateFunction { .. }
+    ) {
+        JsonSharedScope::mark();
+    }
+    let prepare_child = |child: &ChType, raw_time_ticks| {
+        prepare_column_ctx_with_policy(py, child, raw_time_ticks, materializer, shared_json)
     };
 
     // SimpleAggregateFunction, the geo aliases, and Nested carry only a custom
@@ -245,8 +320,7 @@ pub(crate) fn prepare_column_ctx_with_materializer<'py>(
     // has already stripped any LowCardinality/Nullable, so Nullable(Point)
     // reaches here as Geo(Point).
     if let Some(delegate) = resolved.physical_delegate() {
-        let mut ctx =
-            prepare_column_ctx_with_materializer(py, &delegate, raw_time_ticks, materializer)?;
+        let mut ctx = prepare_child(&delegate, raw_time_ticks)?;
         if materializer.is_some() && ctx.element.is_none() && ctx.fields.is_none() {
             ctx.type_name = Some(ch_type.to_string());
         }
@@ -354,12 +428,7 @@ pub(crate) fn prepare_column_ctx_with_materializer<'py>(
     // which transparently covers every element shape (Nullable, LowCardinality,
     // nested Array, temporal-with-tz, enum, uuid, ip, decimal).
     let element = match resolved {
-        ChType::Array(elem) => Some(Box::new(prepare_column_ctx_with_materializer(
-            py,
-            elem,
-            raw_time_ticks,
-            materializer,
-        )?)),
+        ChType::Array(elem) => Some(Box::new(prepare_child(elem, raw_time_ticks)?)),
         _ => None,
     };
 
@@ -372,9 +441,7 @@ pub(crate) fn prepare_column_ctx_with_materializer<'py>(
         ChType::Tuple(elements) => {
             let fields = elements
                 .iter()
-                .map(|(_, t)| {
-                    prepare_column_ctx_with_materializer(py, t, raw_time_ticks, materializer)
-                })
+                .map(|(_, t)| prepare_child(t, raw_time_ticks))
                 .collect::<PyResult<Vec<_>>>()?;
             let named = !elements.is_empty() && elements.iter().all(|(name, _)| name.is_some());
             // `named` guarantees every element has a name; the empty-string
@@ -394,8 +461,8 @@ pub(crate) fn prepare_column_ctx_with_materializer<'py>(
         }
         ChType::Map(key, value) => {
             let fields = vec![
-                prepare_column_ctx_with_materializer(py, key, raw_time_ticks, materializer)?,
-                prepare_column_ctx_with_materializer(py, value, raw_time_ticks, materializer)?,
+                prepare_child(key, raw_time_ticks)?,
+                prepare_child(value, raw_time_ticks)?,
             ];
             (Some(fields), None, None)
         }
@@ -403,18 +470,14 @@ pub(crate) fn prepare_column_ctx_with_materializer<'py>(
         ChType::Variant(alternatives) => {
             let fields = alternatives
                 .iter()
-                .map(|alternative| {
-                    prepare_column_ctx_with_materializer(py, alternative, false, materializer)
-                })
+                .map(|alternative| prepare_child(alternative, false))
                 .collect::<PyResult<Vec<_>>>()?;
             (Some(fields), None, None)
         }
         ChType::Json { typed_paths, .. } => {
             let fields = typed_paths
                 .iter()
-                .map(|(_, ch_type)| {
-                    prepare_column_ctx_with_materializer(py, ch_type, raw_time_ticks, materializer)
-                })
+                .map(|(_, ch_type)| prepare_child(ch_type, raw_time_ticks))
                 .collect::<PyResult<Vec<_>>>()?;
             let paths = typed_paths
                 .iter()
@@ -431,6 +494,7 @@ pub(crate) fn prepare_column_ctx_with_materializer<'py>(
         precision,
         time_scale,
         raw_time_ticks: raw_time_ticks || materializer.is_some(),
+        shared_json,
         materializer: materializer.cloned(),
         type_name: materializer
             .filter(|_| {
@@ -483,5 +547,22 @@ mod tests {
             );
         }
         assert_eq!(current_default_timezone(), None);
+    }
+
+    #[test]
+    fn json_shared_scope_restores_nested_and_outer_state() {
+        let outer = JsonSharedScope::enter(true);
+        JsonSharedScope::mark();
+        {
+            let inner = JsonSharedScope::enter(false);
+            JsonSharedScope::mark();
+            assert!(!inner.take());
+            JsonSharedScope::mark();
+            assert!(!inner.take());
+        }
+        assert!(outer.take());
+        assert!(!outer.take());
+        drop(outer);
+        assert_eq!(JSON_SHARED.with(Cell::get), None);
     }
 }

@@ -19,12 +19,12 @@ from clickhouse_connect.driver.streaming import StreamingResponseSource
     "method, codec, cycle",
     [
         ("query", "python", False),
-        ("raw_stream", "python", False),
-        ("query_arrow_stream", "python", False),
+        pytest.param("raw_stream", "python", False, marks=pytest.mark.http_only("HTTP raw stream")),
+        pytest.param("query_arrow_stream", "python", False, marks=pytest.mark.http_only("Arrow streams")),
         ("query_rows_stream", "python", False),
         ("query_np_stream", "python", False),
         ("query_rows_stream", "rust", False),
-        pytest.param("raw_stream", "python", True, id="raw_stream-python-cycle"),
+        pytest.param("raw_stream", "python", True, id="raw_stream-python-cycle", marks=pytest.mark.http_only("HTTP raw stream")),
     ],
 )
 def test_close_after_abandoning_stream(client_factory, call, monkeypatch, method, codec, cycle):
@@ -181,6 +181,7 @@ def test_early_stream_close_reuses_client(client_factory, call, consume_stream, 
 
 
 @pytest.mark.parametrize("native_codec", ["python", "rust_strict"])
+@pytest.mark.http_only("HTTP response handling")
 def test_close_during_slow_stream_read(client_factory, call, consume_stream, client_mode, response_reads, native_codec):
     if native_codec == "rust_strict":
         pytest.importorskip("_ch_core")
@@ -375,6 +376,7 @@ async def test_stream_failure_async_slow_consumer(test_native_async_client, test
     assert rows > 0
 
 
+@pytest.mark.http_only("HTTP raw queries and streams are unavailable over TCP")
 def test_raw_stream(param_client, call, consume_stream):
     """Test raw_stream for streaming response."""
     chunks = []

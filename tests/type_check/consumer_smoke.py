@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Generator, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy
@@ -18,6 +18,7 @@ from clickhouse_connect.cc_sqlalchemy.asyncio import ClickHouseAsyncDialect
 from clickhouse_connect.dbapi.cursor import Cursor
 from clickhouse_connect.driver import AsyncClient, Client, create_async_client, create_client
 from clickhouse_connect.driver.query import QueryResult
+from clickhouse_connect.driver.sqltokens import SqlToken, SqlTokenKind, scan_sql
 from clickhouse_connect.driver.summary import QuerySummary
 
 
@@ -27,6 +28,8 @@ def entry_points() -> None:
     assert_type(clickhouse_connect.driver_name, str)
     assert_type(clickhouse_connect.get_client(host="localhost"), Client)
     assert_type(create_client(host="localhost"), Client)
+    assert_type(scan_sql("SELECT 13"), Iterator[SqlToken])
+    assert_type(next(scan_sql("SELECT 13")).kind, SqlTokenKind)
 
 
 def sync_query() -> None:

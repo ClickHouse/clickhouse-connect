@@ -7,6 +7,8 @@ from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.options import arrow
 from tests.integration_tests.conftest import TestConfig
 
+pytestmark = pytest.mark.http_only("External data is unavailable over TCP")
+
 ext_settings = {"input_format_allow_errors_num": 10, "input_format_allow_errors_ratio": 0.2}
 
 

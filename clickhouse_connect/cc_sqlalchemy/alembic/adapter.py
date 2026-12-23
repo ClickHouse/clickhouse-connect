@@ -14,6 +14,9 @@ from clickhouse_connect.cc_sqlalchemy.alembic.impl import _STANDARD_INDEX_MESSAG
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     ClickHouseIndex,
     ClickHouseProjection,
+    CreateClickHouseDatabaseOp,
+    DropClickHouseDatabaseOp,
+    ModifyClickHouseDatabaseCommentOp,
     _AddClickHouseIndexesOp,
     _AddClickHouseIndexOp,
     _AddClickHouseProjectionOp,
@@ -505,6 +508,28 @@ def _render_modify_clickhouse_view_sql_security(autogen_context: AutogenContext,
         [repr(op.name)],
         _optional_kwargs(("sql_security", op.sql_security, None), ("definer", op.definer, None), ("schema", op.schema, None)),
     )
+
+
+@render.renderers.dispatch_for(CreateClickHouseDatabaseOp)
+def _render_create_clickhouse_database(autogen_context: AutogenContext, op: CreateClickHouseDatabaseOp) -> str:
+    return _render_op_call(
+        autogen_context,
+        "create_clickhouse_database",
+        [repr(op.name)],
+        _optional_kwargs(("engine", op.engine, None), ("comment", op.comment, None), ("if_not_exists", op.if_not_exists, False)),
+    )
+
+
+@render.renderers.dispatch_for(DropClickHouseDatabaseOp)
+def _render_drop_clickhouse_database(autogen_context: AutogenContext, op: DropClickHouseDatabaseOp) -> str:
+    return _render_op_call(
+        autogen_context, "drop_clickhouse_database", [repr(op.name)], _optional_kwargs(("if_exists", op.if_exists, False))
+    )
+
+
+@render.renderers.dispatch_for(ModifyClickHouseDatabaseCommentOp)
+def _render_modify_clickhouse_database_comment(autogen_context: AutogenContext, op: ModifyClickHouseDatabaseCommentOp) -> str:
+    return _render_op_call(autogen_context, "modify_clickhouse_database_comment", [repr(op.name), repr(op.comment)], [])
 
 
 @render.renderers.dispatch_for(_CreateClickHouseFunctionOp)

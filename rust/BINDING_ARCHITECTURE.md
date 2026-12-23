@@ -96,6 +96,12 @@ decoder uses revision 1 for `has_block_info=True` and 0 otherwise.
 to encode a TCP block with BlockInfo and the per-column serialization byte.
 Only revision 0 accepts a SQL prefix.
 
+`VARIANT_WIRE_ORDER_API_VERSION = 1` advertises the optional keyword
+`type_names_from_server` on `encode_native_block`. It takes one boolean per
+column type name. `True` keeps the printed `Variant` member order for that
+column. `False` and the default use the current ClickHouse rules for
+explicit type declarations.
+
 Schema uniformity across blocks is enforced in the core for every surface.
 A mid-stream schema change raises `ValueError` rather than producing a
 result that would corrupt row materialization. `from_batches` validates
@@ -138,7 +144,9 @@ binding API 3, first packaged in core 0.2.1. Both remain required for Rust.
 The separate optional `LEAF_MATERIALIZER_API_VERSION = 1` capability enables
 NumPy/Pandas typed leaf conversion. Without it, the driver routes these queries
 to Python or rejects them in strict mode. Plain queries and inserts remain
-available. Non-nullable 8-64-bit integer, Float32/64, and Boolean converters
+available.
+
+Non-nullable 8-64-bit integer, Float32/64, and Boolean converters
 consume these buffers directly.
 Extended Pandas output uses the public `IntegerArray` values/mask constructor
 for nullable integers and float64 arrays with NaN for nullable Float32/64.
@@ -310,6 +318,14 @@ validity branch is hoisted out of the per-cell loop so non-nullable columns
 run with no per-cell null check. Rows, columns, and single-column paths
 share one cell constructor, so value policy cannot drift between them.
 
+`JSON_SHARED_COLUMNS_API_VERSION = 1` identifies
+`ColBatch.to_python_columns_with_json_shared`. It accepts the same options as
+`to_python_columns` and returns the columns and the indexes of JSON-containing
+columns with raw shared cells. It always reports JSON-containing columns with a
+`FixedString` or `AggregateFunction` leaf. `JsonSharedScope` enables
+thread-local tracking for that call, resets the mark after each column, and
+restores the previous state when the call ends.
+
 ## Value policy
 
 The binding's reason to exist. The values match the Python codec cell for
@@ -344,11 +360,12 @@ One shared mapping from core errors:
 | Native codec error | Python exception |
 |---|---|
 | unsupported type or serialization | `NotImplementedError`, named column where known |
+| declared Variant member order mismatch with unsafe Python fallback | `clickhouse_connect.driver.exceptions.NotSupportedError` |
 | invalid block layout or schema mismatch | `ValueError`, named column where known |
 | unexpected EOF | `EOFError`, truncation is distinct and retryable |
 | other IO | `RuntimeError` |
 
-The driver layer translates these into `DataError` for its public surface.
+The driver translates encoding and decoding errors into `DataError` where applicable. It passes through the driver's `NotSupportedError`.
 
 ## Native TCP
 
@@ -378,9 +395,13 @@ The engine checks these two strings when queuing a request. A value
 longer than 64 KiB in UTF-8 raises `ValueError`. Create a new connection
 to correct a value that exceeds this limit.
 
-`query` and `insert` queue a request. After `InsertSchema`, send Native
-blocks with `insert_data` and the terminator with `finish_insert`. `ping`
-queues a ping. Each command makes its bytes available through `take_output`.
+`query` and `insert` queue a request. Use `insert_data` to send Native blocks
+while waiting for `InsertSchema` or while uploading. Use `finish_insert` to
+send the terminator. The engine also accepts `finish_insert` in
+`AwaitingInsertSchema` after it queues at least one block with `insert_data`.
+An `EndOfStream` received before `InsertSchema` after early data puts the
+engine in `Failed(InsertEndedBeforeSchema)`. `ping` queues a ping. Each
+command makes its bytes available through `take_output`.
 `settings` accepts `(name, value)` pairs or `(name, value, kind)` triples
 in wire order. All items are strings. The kinds are `"important"`,
 `"optional"`, and `"custom"`. Pairs use `"important"`. Pass custom values
@@ -406,11 +427,13 @@ Each event is a `(kind, payload)` tuple.
 |---|---|
 | `ServerHello` | Dict with `server_name`, `version_major`, `version_minor`, `revision`, `effective_revision`, `timezone`, `display_name`, `version_patch` |
 | `Data`, `Totals`, `Extremes` | Decompressed Native block as `bytes` |
-| `InsertSchema` | `(block_bytes, [(name, type_name), ...])`, or `(block_bytes, None)` with a returned schema decode error |
+| `InsertSchema` | `(block_bytes, [(name, raw_type_name), ...])`, or `(block_bytes, None)` with a returned schema decode error |
 | `Progress` | `(read_rows, read_bytes, total_rows_to_read, written_rows, written_bytes, elapsed_ns)` |
 | `ProfileInfo` | `(rows, blocks, bytes, applied_limit, rows_before_limit, unused_obsolete_field)` |
 | `Exception` | `(code, name, message, stack_trace, has_nested, truncated)` |
 | `Pong`, `EndOfStream` | `None` |
+
+`InsertSchema` type names keep the exact text from the server.
 
 The binding drops `Log`, `ProfileEvents`, and `TableColumns`. A server
 `Exception` carries the class name from the wire. Check the connection state
@@ -420,7 +443,8 @@ the connection failed, so the caller reconnects. The engine has no Cancel
 packet. To stop a query early, close the socket and reconnect.
 
 Commands raise `ValueError` for caller and state errors, including a short
-`insert_data` block. `feed` and `finish` return engine errors with the events.
+`insert_data` block or a block whose `Variant` member order differs from the
+received insert schema. `feed` and `finish` return engine errors with the events.
 `feed` after protocol failure or closure returns `ValueError`. `finish` after
 a failure returns the stored error again, and after closure returns no error.
 A truncated exchange produces `EOFError`. Other wire errors produce

@@ -3,6 +3,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DatabaseError as SQLAlchemyDatabaseError
 
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.exceptions import DatabaseError as DriverDatabaseError
 
 test_query = """
@@ -13,13 +14,22 @@ test_query = """
    """
 
 
-def test_dsn_config(test_engine: Engine):
-    client = test_engine.raw_connection().driver_connection.client
-    assert client.http.connection_pool_kw["cert_reqs"] == "CERT_REQUIRED"
-    assert "use_skip_indexes" in client.params
-    assert client.params["http_max_field_name_size"] == "99999"
-    assert client.query_limit == 2333
-    assert client.compression == "zstd"
+def test_dsn_config(test_engine: Engine, test_config):
+    connection = test_engine.raw_connection()
+    try:
+        client = connection.driver_connection.client
+        assert client.query_limit == 2333
+        if test_config.interface == "tcp":
+            assert isinstance(client, TcpClient)
+            assert client.query("SELECT getSetting('use_skip_indexes')").first_row == (False,)
+            assert client.command("SELECT upper(getSetting('network_compression_method'))") == "ZSTD"
+        else:
+            assert client.http.connection_pool_kw["cert_reqs"] == "CERT_REQUIRED"
+            assert "use_skip_indexes" in client.params
+            assert client.params["http_max_field_name_size"] == "99999"
+            assert client.compression == "zstd"
+    finally:
+        connection.close()
 
 
 def test_cursor(test_engine: Engine):

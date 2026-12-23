@@ -328,7 +328,7 @@ pub(super) unsafe fn column_value_nonnull_ptr<'py>(
         // Dynamic's per-cell path is used inside Array and other containers
         // whose elements are already being materialized by index. Top-level
         // and Tuple/Map Dynamic runs use the child-major bulk scatter above.
-        Column::Dynamic(c) => dynamic_value_owned_ptr(py, c, index, cache),
+        Column::Dynamic(c) => dynamic_value_owned_ptr(py, c, ctx, index, cache),
         Column::Json(c) => json_value_owned_ptr(py, c, ctx, index, cache),
     }
 }

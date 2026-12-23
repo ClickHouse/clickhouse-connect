@@ -35,7 +35,7 @@ mod variant_dynamic;
 use containers::{fill_map, fill_tuple, point_list_owned_ptr, point_pair_slices};
 pub(crate) use ctx::{
     prepare_column_ctx, prepare_column_ctx_with_materializer, resolve_default_timezone, ColumnCtx,
-    DefaultTimezoneScope,
+    DefaultTimezoneScope, JsonSharedScope,
 };
 use ctx::{prepare_json_path, IpCtx, JsonPath, UuidCtx};
 use errors::*;
@@ -51,6 +51,7 @@ use scalar::{
     wide_int_value_ptr, DecimalScratch,
 };
 use temporal::{dt64_secs_micros, make_date, make_datetime, make_time64};
+pub(crate) use variant_dynamic::contains_json;
 use variant_dynamic::{dynamic_value_owned_ptr, fill_dynamic, fill_variant, shared_cell_owned_ptr};
 
 /// Allocate a dict sized for `len` entries. `_PyDict_NewPresized` is gone
@@ -257,7 +258,14 @@ type DictSlotCache = Vec<Option<Py<PyAny>>>;
 /// Descriptor bytes -> parsed type plus prepared context for SharedVariant
 /// and JSON shared-data cells. Distinct descriptors per block are typically
 /// single digits, so a linear scan beats hashing.
-type SharedCtxCache<'py> = Vec<(Vec<u8>, ChType, ColumnCtx<'py>)>;
+type SharedCtxCache<'py> = Vec<SharedCtx<'py>>;
+
+struct SharedCtx<'py> {
+    descriptor: Vec<u8>,
+    ch_type: ChType,
+    ctx: ColumnCtx<'py>,
+    fallback_on_error: bool,
+}
 
 /// Per-fill cache for a JSON column inside an Array element chain: the
 /// resolved `json.loads`, prepared dynamic/shared paths, shared-cell
