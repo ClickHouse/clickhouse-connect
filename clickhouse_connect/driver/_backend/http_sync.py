@@ -157,6 +157,7 @@ class HttpSyncBackend:
             compression=self.compression,
             send_comp_setting=self.send_comp_setting,
             read_format=self.read_format,
+            client_settings=self.params,
             prepped_query=prepped_query,
         )
         fields = _plan_fields(plan)

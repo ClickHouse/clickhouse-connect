@@ -446,6 +446,7 @@ class HttpAsyncBackend:
             compression=self.compression,
             send_comp_setting=self.send_comp_setting,
             read_format=self.read_format,
+            client_settings=self.client_settings,
             prepped_query=prepped_query,
         )
         files = _plan_files(plan)
