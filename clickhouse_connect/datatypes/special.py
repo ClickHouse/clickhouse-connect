@@ -99,7 +99,7 @@ class Nothing(ArrayType):
 
 
 class SimpleAggregateFunction(ClickHouseType):
-    _slots = ("element_type",)
+    _slots = ("element_type", "nullable_type")
     _type_args = _TypeArgs(2, 2, nested=(1,))
 
     @property
@@ -120,6 +120,10 @@ class SimpleAggregateFunction(ClickHouseType):
         self.byte_size = self.element_type.byte_size
         self.python_type = self.element_type.python_type
         self.nano_divisor = self.element_type.nano_divisor
+        # Nullable(SimpleAggregateFunction(f, T)) has the column bytes of Nullable(T)
+        self.nullable_type: ClickHouseType | None = None
+        if self.nullable and not self.element_type.low_card:
+            self.nullable_type = get_from_name(f"Nullable({element_name})")
 
     @property
     def np_type(self) -> str:  # type: ignore[override]
@@ -133,6 +137,11 @@ class SimpleAggregateFunction(ClickHouseType):
 
     def write_column_prefix(self, dest: bytearray):
         self.element_type.write_column_prefix(dest)
+
+    def read_column_data(self, source: ByteSource, num_rows: int, ctx: QueryContext, read_state: Any) -> Sequence:
+        if self.nullable_type is not None and ctx.as_pandas and ctx.use_extended_dtypes:
+            return self.nullable_type.read_column_data(source, num_rows, ctx, read_state)
+        return super().read_column_data(source, num_rows, ctx, read_state)
 
     def _read_column_binary(self, source: ByteSource, num_rows: int, ctx: QueryContext, read_state: Any):
         return self.element_type.read_column_data(source, num_rows, ctx, read_state)

@@ -2023,7 +2023,7 @@ def test_rust_codec_buffer_temporal_results(client_factory, call, consume_stream
 
 def test_rust_codec_buffer_nullable_alias_results(client_factory, call):
     np = pytest.importorskip("numpy")
-    pytest.importorskip("pandas")
+    pd = pytest.importorskip("pandas")
     rust_client = client_factory(native_codec="rust_strict")
     query = """
         SELECT
@@ -2041,8 +2041,9 @@ def test_rust_codec_buffer_nullable_alias_results(client_factory, call):
     assert list(result["b"]) == expected_b
     np.testing.assert_array_equal(result["f"], expected_f)
     frame = call(rust_client.query_df, query)
-    assert frame["i"].dtype == np.dtype("float64") and frame["f"].dtype == np.dtype("float32")
-    np.testing.assert_array_equal(frame["i"].to_numpy(), expected_i)
+    # Extended dtypes match Nullable(T)
+    assert frame["f"].dtype == np.dtype("float64")
+    pd.testing.assert_series_equal(frame["i"], pd.Series([None if n % 3 == 0 else n - 13 for n in range(20)], name="i", dtype="Int32"))
     assert list(frame["b"]) == expected_b
     np.testing.assert_array_equal(frame["f"].to_numpy(), expected_f)
     frame.iloc[0, 0] = 79
@@ -2123,7 +2124,7 @@ def test_rust_codec_nullable_datetime64_nanoseconds(client_factory, call, consum
     frame = call(rust_client.query_df, query, **kwargs)
     python_frame = call(python_client.query_df, query, **kwargs)
     for index, name in enumerate(frame):
-        object_blocks = block_size == 1 and (not extended or index % len(wrappers) >= 2)
+        object_blocks = block_size == 1 and (not extended or index % len(wrappers) == 2)
         assert frame[name].dtype == (np.dtype(object) if object_blocks else expected_frame[name].dtype)
         pd.testing.assert_index_equal(pd.DatetimeIndex(frame[name]), pd.DatetimeIndex(expected_frame[name]))
         pd.testing.assert_index_equal(pd.DatetimeIndex(python_frame[name]), pd.DatetimeIndex(expected_frame[name]))

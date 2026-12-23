@@ -361,17 +361,33 @@ def test_numeric_alias_buffers_preserve_chunk_promotion(core, monkeypatch, type_
     np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("leaf", ["Int64", "IntervalSecond"])
+@pytest.mark.parametrize("chunks", [[[2**53 + 1, None]], [[None, None]], [[None, None], [2**53 + 1, 79]]])
+def test_nullable_integer_alias_extended_dataframe(core, leaf, chunks):
+    pd = pytest.importorskip("pandas")
+    declared = f"Nullable(SimpleAggregateFunction(anyLast, {leaf}))"
+    ch_type = get_from_name(declared)
+    converter = rustnumpy._build_converter(ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
+    blocks = (rustnumpy._convert_block(_batch(core, [declared], [chunk]), [converter]) for chunk in chunks)
+    frame = NumpyResult(blocks, ("c0",), (ch_type,)).df_result
+    values = [value for chunk in chunks for value in chunk]
+    pd.testing.assert_frame_equal(frame, pd.DataFrame({"c0": pd.Series(values, dtype="Int64")}), check_exact=True)
+
+
 @pytest.mark.parametrize(
     "leaf,extended,chunks,dtype",
     [
         pytest.param("Int32", False, [[13, 79]], "int32", id="plain-int32"),
-        pytest.param("Int32", True, [[13, None]], "float64", id="extended-int32"),
-        pytest.param("Int32", True, [[None, None]], "object", id="all-null"),
-        pytest.param("Int32", True, [[None, None], [13, 79]], "object", id="all-null-then-valid"),
-        pytest.param("IntervalSecond", True, [[13, None]], "float64", id="extended-interval"),
+        pytest.param("Int32", False, [[13, None]], "float64", id="plain-int32-null"),
+        pytest.param("Int32", False, [[None, None]], "object", id="plain-all-null"),
+        pytest.param("Int32", False, [[None, None], [13, 79]], "object", id="plain-all-null-then-valid"),
+        pytest.param("Int64", True, [[2**53 + 1, None]], "Int64", id="extended-int64"),
+        pytest.param("Int32", True, [[None, None]], "Int32", id="extended-all-null"),
+        pytest.param("Int32", True, [[None, None], [13, 79]], "Int32", id="extended-all-null-then-valid"),
+        pytest.param("IntervalSecond", True, [[13, None]], "Int64", id="extended-interval"),
     ],
 )
-def test_nested_nullable_integer_alias_dataframe(core, leaf, extended, chunks, dtype):
+def test_nullable_integer_alias_dataframe(core, leaf, extended, chunks, dtype):
     pd = pytest.importorskip("pandas")
     declared = f"SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, {leaf})))"
     ch_type = get_from_name(declared)
@@ -469,7 +485,7 @@ def test_bfloat16_buffers_exact_words(core, monkeypatch, wrapper, as_pandas, ext
     (result,) = rustnumpy._convert_block(batch, [converter])
     expected = (np.array(_BFLOAT16_WORDS, dtype="uint32") << np.uint32(16)).view("float32")
     expected[missing] = np.nan
-    extension = extended and wrapper in ("Nullable({})", "SimpleAggregateFunction(anyLast, Nullable({}))")
+    extension = extended and "Nullable" in wrapper
     if extension:
         pd.testing.assert_extension_array_equal(result, pd.array(expected, dtype="Float32"))
         np.testing.assert_array_equal(result.isna(), np.isnan(expected))
@@ -622,23 +638,15 @@ def test_bfloat16_nested_alias_keeps_binary_output(core, monkeypatch, nullable, 
     assert list(result) == [None if missing else word.to_bytes(2, "little") for word, missing in zip(_BFLOAT16_WORDS, nulls)]
 
 
-@pytest.mark.parametrize("words,missing", [([0x3131, 0x3937], [False, False]), ([0, 0], [True, True]), ([0x4150], [False])])
-def test_bfloat16_nested_nullable_alias_preserves_float_cast(core, monkeypatch, words, missing):
-    np = pytest.importorskip("numpy")
-    pytest.importorskip("pandas")
+def test_bfloat16_nested_nullable_alias_extended(core, monkeypatch):
+    pd = pytest.importorskip("pandas")
     declared = "SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, BFloat16)))"
-    batch = core.ColBatch.decode_native(_bfloat16_wire(core, declared, words, missing))
+    batch = core.ColBatch.decode_native(_bfloat16_wire(core, declared, [0x4150, 0], [False, True]))
     converter = rustnumpy._build_converter(get_from_name(declared), QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
     assert converter.needs_arrow is False
     monkeypatch.setattr(rustnumpy.options, "arrow", None)
-    if words == [0x4150]:
-        with pytest.raises(ValueError, match="could not convert string to float"):
-            rustnumpy._convert_block(batch, [converter])
-    else:
-        (result,) = rustnumpy._convert_block(batch, [converter])
-        expected = np.array([None if null else word.to_bytes(2, "little") for word, null in zip(words, missing)], dtype="float64")
-        np.testing.assert_array_equal(result, expected)
-        assert result.dtype == np.dtype("float64")
+    (result,) = rustnumpy._convert_block(batch, [converter])
+    pd.testing.assert_extension_array_equal(result, pd.array([13.0, None], dtype="Float32"))
 
 
 @pytest.mark.parametrize("unit", _INTERVAL_UNITS)
@@ -988,7 +996,7 @@ def test_nullable_datetime64_nanosecond_pandas_buffers(core, monkeypatch, wrappe
     monkeypatch.setattr(rustnumpy.options, "arrow", None)
     (result,) = rustnumpy._convert_block(batch, [converter])
     frame = pd.DataFrame({"c0": result})
-    if nulls == "all" and (not extended or wrapper.count("SimpleAggregateFunction") > 1):
+    if nulls == "all" and (not extended or wrapper.startswith("SimpleAggregateFunction(anyLast, SimpleAggregateFunction")):
         assert frame.c0.dtype == np.dtype(object)
         assert frame.c0.tolist() == [None] * len(ticks)
     else:
