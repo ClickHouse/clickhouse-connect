@@ -535,6 +535,30 @@ def test_stream_complete_without_server_error_uses_connection_drop_message(mode)
     assert ex.value.name is None
 
 
+@pytest.mark.parametrize("result_data", [bytes(range(256)) * 4, b"row data " * 100])
+def test_stream_cut_inside_block_does_not_report_result_data(result_data):
+    class CutSource:
+        last_message = result_data
+
+        def __init__(self):
+            self.calls = 0
+
+        def read_leb128(self):
+            self.calls += 1
+            if self.calls == 1:
+                return 1
+            raise StreamCompleteException
+
+        def close(self):
+            pass
+
+    context = QueryContext()
+    context.show_clickhouse_errors = True
+    with pytest.raises(StreamFailureError) as ex:
+        NativeTransform.parse_response(CutSource(), context)
+    assert str(ex.value) == "Stream ended unexpectedly (connection closed by server)"
+
+
 @pytest.mark.parametrize("mode", [True, "scrub", False])
 def test_read_failure_without_server_error_uses_connection_drop_message(mode):
     class FailedSource:
