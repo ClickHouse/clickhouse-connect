@@ -316,7 +316,7 @@ class Map(ClickHouseType):
     def _data_size(self, sample: Collection) -> int:
         total = 0
         if len(sample) == 0:
-            return 0
+            return 8
         try:
             for x in sample:
                 total += self.key_type.data_size(x.keys())
@@ -324,7 +324,7 @@ class Map(ClickHouseType):
         except AttributeError:
             self._check_dict_values(sample)
             raise
-        return total // len(sample)
+        return total // len(sample) + 8
 
     def read_column_prefix(self, source: ByteSource, ctx: QueryContext):
         key_state = self.key_type.read_column_prefix(source, ctx)

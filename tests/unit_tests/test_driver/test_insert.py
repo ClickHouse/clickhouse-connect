@@ -214,3 +214,12 @@ def test_convert_numpy_datetime64_3d_array_column():
     values = np.array([[[0, 1, 2]], [[3, 4, 5]]], dtype="datetime64[s]")
     ctx = InsertContext("fake_table", ["a"], [get_from_name("Array(DateTime)")], values)
     assert ctx._block_rows == [[[0, 1, 2]], [[3, 4, 5]]]
+
+
+@pytest.mark.parametrize("type_name", ["Map(String, String)", "Tuple(Map(String, String))"])
+def test_block_size_for_columns_of_empty_maps(type_name):
+    value = {} if type_name.startswith("Map") else ({},)
+    context = InsertContext("test_table", ["value"], [get_from_name(type_name)], data=[[value]] * 3)
+
+    assert context.block_row_count > 0
+    assert [block.row_count for block in context.next_block()] == [3]
