@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
@@ -227,14 +228,40 @@ def _is_retryable_async_remote_close(error: aiohttp.ClientConnectionError) -> bo
     return isinstance(error.__context__, _REMOTE_CLOSE_ERRORS)
 
 
-class _TCPConnector(aiohttp.TCPConnector):
-    """Apply the connection deadline after acquiring a pool slot."""
+# TLS handshake errors of the connection attempt that the current task is running.
+_tls_errors: ContextVar[list[aiohttp.ClientSSLError] | None] = ContextVar("_tls_errors", default=None)
 
-    # This adapter uses aiohttp's private _create_connection and helpers.ceil_timeout hooks.
+
+class _TCPConnector(aiohttp.TCPConnector):
+    """Apply the connection deadline after acquiring a pool slot, and keep TLS errors
+    that a later address would replace."""
+
+    # This adapter uses aiohttp's private _create_connection, _wrap_create_connection, and helpers.ceil_timeout hooks.
     async def _create_connection(self, req: aiohttp.ClientRequest, traces: list[Trace], timeout: aiohttp.ClientTimeout) -> ResponseHandler:
-        # Include DNS, TLS, and proxy negotiation in the connection budget.
-        async with ceil_timeout(timeout.sock_connect, ceil_threshold=timeout.ceil_threshold):
-            return await super()._create_connection(req, traces, timeout)
+        tls_errors: list[aiohttp.ClientSSLError] = []
+        token = _tls_errors.set(tls_errors)
+        try:
+            # Include DNS, TLS, and proxy negotiation in the connection budget.
+            async with ceil_timeout(timeout.sock_connect, ceil_threshold=timeout.ceil_threshold):
+                return await super()._create_connection(req, traces, timeout)
+        except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as ex:
+            # aiohttp tries each resolved address and raises only the last error.
+            if tls_errors and not isinstance(ex, aiohttp.ClientSSLError):
+                raise tls_errors[0] from tls_errors[0].__cause__
+            raise
+        finally:
+            _tls_errors.reset(token)
+            # The errors hold tracebacks that refer to this frame.
+            tls_errors.clear()
+
+    async def _wrap_create_connection(self, *args: Any, **kwargs: Any) -> tuple[asyncio.Transport, ResponseHandler]:
+        try:
+            return await super()._wrap_create_connection(*args, **kwargs)
+        except aiohttp.ClientSSLError as ex:
+            tls_errors = _tls_errors.get()
+            if tls_errors is not None:
+                tls_errors.append(ex)
+            raise
 
 
 class HttpAsyncBackend:
