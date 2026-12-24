@@ -25,6 +25,7 @@ _BOOL_OPTIONS = frozenset(
     {
         "autogenerate_query_id",
         "autogenerate_session_id",
+        "compress_queries",
         "dedicated_pool",
         "form_encode_query_params",
     }
@@ -400,6 +401,9 @@ def create_client(
       to select a codec.  For TCP, True requests ZSTD responses and keeps the server codec if the user cannot
       change network_compression_method. 'lz4' or 'zstd' requests that response codec. Compressed TCP inserts
       always use LZ4.
+    :param compress_queries: If True, also compress the SQL text of HTTP queries and commands, with the method that
+      compress selects for inserts.  Form data, such as external data, is also compressed if the server is 26.8 or later.
+      Default: False
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
     :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
     :param send_receive_timeout: Read timeout in seconds for http connection
@@ -645,6 +649,9 @@ async def create_async_client(
       to select a codec.  For TCP, True requests ZSTD responses and keeps the server codec if the user cannot
       change network_compression_method. 'lz4' or 'zstd' requests that response codec. Compressed TCP inserts
       always use LZ4.
+    :param compress_queries: If True, also compress the SQL text of HTTP queries and commands, with the method that
+      compress selects for inserts.  Form data, such as external data, is also compressed if the server is 26.8 or later.
+      Default: False
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
     :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
     :param send_receive_timeout: Read timeout in seconds for http connection

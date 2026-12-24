@@ -53,6 +53,13 @@ class TestTokenProviderValidation:
         with pytest.raises(ProgrammingError):
             await create_async_client(username="user_1", token_provider=lambda: "t")
 
+    @pytest.mark.asyncio
+    async def test_async_rejects_invalid_compression_before_the_first_token(self):
+        provider = _TokenSequence("token_1")
+        with pytest.raises(ProgrammingError, match="compress_queries requires"):
+            await create_async_client(host="localhost", token_provider=provider, compress=False, compress_queries=True)
+        assert provider.calls == 0
+
     def test_rejects_generic_args_token_provider_with_username(self):
         with pytest.raises(ProgrammingError):
             create_client(interface="http", host="h", port=8123, username="user_1", generic_args={"token_provider": lambda: "t"})

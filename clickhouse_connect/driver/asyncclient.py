@@ -30,6 +30,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     ex_header,  # noqa: F401  (compatibility re-export)
     ex_tag_header,
     negotiate_compression,
+    negotiate_query_compression,
 )
 from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.binding import use_form_encoding  # noqa: F401  (compatibility re-export)
@@ -145,6 +146,7 @@ class AsyncClient(AsyncBackendClient):
         native_codec: NativeCodec | None = None,
         *,
         dedicated_pool: bool = False,
+        compress_queries: bool = False,
     ):
         """
         Async HTTP Client using aiohttp. Initialization is handled via _initialize().
@@ -240,6 +242,7 @@ class AsyncClient(AsyncBackendClient):
 
         # Store aiohttp-specific params for deferred initialization
         self._compress_param = compress
+        self._compress_queries_param = compress_queries
         self._session_id_param = session_id
         self._autogenerate_session_id_param = autogenerate_session_id
 
@@ -343,16 +346,17 @@ class AsyncClient(AsyncBackendClient):
                 self._backend.ensure_session()
                 return
 
+            compression, write_compression = negotiate_compression(self._compress_param)
+            if write_compression:
+                self.write_compression = write_compression
+            self._backend.query_compression = negotiate_query_compression(self._compress_queries_param, write_compression)
+
             self._backend.ensure_session()
             try:
                 if self._token_provider:
                     self.set_access_token(await self._resolve_token())
 
                 await self._initialize_common()
-
-                compression, write_compression = negotiate_compression(self._compress_param)
-                if write_compression:
-                    self.write_compression = write_compression
 
                 session_id = self._session_id_param
                 autogenerate_session_id = self._autogenerate_session_id_param

@@ -11,7 +11,9 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from clickhouse_connect.dbapi.cursor import Cursor
-from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
+from clickhouse_connect.driver._backend.httpcommon import decompress_response
+from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError, ProgrammingError
+from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.options import pd
 
 pytestmark = pytest.mark.http_only("HTTP wire retries")
@@ -45,6 +47,8 @@ class _RetryHandler(BaseHTTPRequestHandler):
             body = b"".join(chunks)
         else:
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.server.requests is not None:
+            self.server.requests.append((self.headers.get("Content-Encoding"), body))
 
         upstream = self.server.upstream
         connection_cls = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
@@ -113,6 +117,7 @@ class _RetryProxy(ThreadingHTTPServer):
     upstream_auth: str | None = None
     stale_token: str | None = None
     strip_query_id = False
+    requests: list[tuple[str | None, bytes]] | None = None
 
     def __init__(self, upstream_url, observer):
         super().__init__(("127.0.0.1", 0), _RetryHandler)
@@ -335,3 +340,158 @@ def test_insert_data_retries_after_delivery(retry_proxy, param_client, call, tab
         expected_rows = [(13,), (79,)] if deduplicate else [(13,), (13,), (79,), (79,)]
         assert rows == expected_rows
         assert proxy.statuses == [200, 200]
+
+
+@pytest.fixture
+def compressing_client(retry_proxy, client_factory):
+    proxy, _ = retry_proxy
+
+    def factory(**kwargs):
+        options = {"compress": "zstd", "compress_queries": True, **kwargs}
+        client = client_factory(host="127.0.0.1", port=proxy.server_port, secure=False, **options)
+        proxy.requests = []
+        return client
+
+    return factory
+
+
+@pytest.mark.parametrize(
+    ("method", "compress"),
+    [
+        ("query", "zstd"),
+        pytest.param("query", True, marks=pytest.mark.local_only),
+        pytest.param("query", "gzip", marks=pytest.mark.local_only),
+        pytest.param("columns_only", "zstd", marks=pytest.mark.local_only),
+        pytest.param("command", "zstd", marks=pytest.mark.local_only),
+        pytest.param("raw_query", "zstd", marks=pytest.mark.local_only),
+        pytest.param("raw_stream", "zstd", marks=pytest.mark.local_only),
+    ],
+)
+def test_queries_are_compressed(retry_proxy, compressing_client, call, consume_stream, method, compress):
+    proxy, _ = retry_proxy
+    client = compressing_client(compress=compress)
+    query = "SELECT {value:Int32} AS value"
+    if method == "columns_only":
+        result = call(client.query, f"{query} LIMIT 0", parameters={"value": 13})
+        assert result.column_names == ("value",)
+    else:
+        result = call(getattr(client, method), query, parameters={"value": 13})
+        if method == "query":
+            assert result.result_rows == [(13,)]
+        elif method == "raw_stream":
+            chunks = []
+            consume_stream(result, chunks.append)
+            assert b"".join(chunks).strip() == b"13"
+        else:
+            assert int(result) == 13
+
+    ((encoding, body),) = proxy.requests
+    assert encoding == client.write_compression
+    assert decompress_response(body, encoding).startswith(query.encode())
+
+
+@pytest.mark.local_only
+def test_queries_are_not_compressed_by_default(retry_proxy, call):
+    proxy, client = retry_proxy
+    proxy.requests = []
+    assert call(client.command, "SELECT 13") == 13
+    assert proxy.requests == [(None, b"SELECT 13")]
+
+
+@pytest.mark.local_only
+def test_compress_queries_requires_compress(compressing_client):
+    with pytest.raises(ProgrammingError, match="compress_queries requires"):
+        compressing_client(compress=False)
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("form_encode", [False, True])
+def test_external_data_is_compressed_if_the_server_can_read_it(retry_proxy, compressing_client, call, form_encode):
+    proxy, _ = retry_proxy
+    client = compressing_client(form_encode_query_params=form_encode)
+    data = ExternalData(file_name="keys", data=b"13\n79\n", fmt="TSV", structure="key Int32")
+    query = "SELECT max(key) FROM keys WHERE key < {limit:Int32}"
+    for method in (client.query, client.raw_query, client.command):
+        result = call(method, query, parameters={"limit": 80}, external_data=data)
+        assert (result.result_rows[0][0] if method == client.query else int(result)) == 79
+    assert len(proxy.requests) == 3
+    for encoding, body in proxy.requests:
+        assert encoding == ("zstd" if client.min_version("26.8") else None)
+        assert b"13\n79\n" in decompress_response(body, encoding)
+
+
+@pytest.mark.local_only
+def test_form_encoded_query_is_compressed_if_the_server_can_read_it(retry_proxy, compressing_client, call):
+    proxy, _ = retry_proxy
+    client = compressing_client(form_encode_query_params=True)
+    assert call(client.query, "SELECT {value:Int32}", parameters={"value": 13}).result_rows == [(13,)]
+    ((encoding, body),) = proxy.requests
+    assert encoding == ("zstd" if client.min_version("26.8") else None)
+    assert b'name="param_value"' in decompress_response(body, encoding)
+
+
+@pytest.mark.local_only
+def test_compressed_external_data_retries_with_the_same_body(retry_proxy, compressing_client, call):
+    proxy, _ = retry_proxy
+    client = compressing_client()
+    if not client.min_version("26.8"):
+        pytest.skip("the server cannot read compressed form data")
+    data = ExternalData(file_name="keys", data=b"13\n79\n", fmt="TSV", structure="key Int32")
+    proxy.arm("disconnect")
+    assert call(client.query, "SELECT max(key) FROM keys", external_data=data).result_rows == [(79,)]
+    first, second = proxy.requests
+    assert first == second
+    assert first[0] == "zstd"
+
+
+@pytest.mark.local_only
+def test_insert_payload_is_not_compressed(retry_proxy, compressing_client, call, table_context):
+    proxy, _ = retry_proxy
+    client = compressing_client()
+    with table_context("compress_queries_insert", ["key Int32"]):
+        call(client.query, "INSERT INTO compress_queries_insert VALUES (13)")
+        call(client.raw_insert, "compress_queries_insert", ["key"], b"79\n", fmt="CSV")
+        call(client.command, "INSERT INTO compress_queries_insert FORMAT CSV", data="103\n")
+        assert [encoding for encoding, _ in proxy.requests] == ["zstd", None, None]
+        assert call(client.command, "SELECT sum(key) FROM compress_queries_insert") == 195
+
+
+@pytest.mark.local_only
+def test_compressed_read_retries_with_the_same_body(retry_proxy, compressing_client, call):
+    proxy, _ = retry_proxy
+    client = compressing_client()
+    proxy.arm("disconnect")
+    assert call(client.query, "SELECT 13").result_rows == [(13,)]
+    first, second = proxy.requests
+    assert first == second
+    assert first[0] == "zstd"
+
+
+@pytest.mark.local_only
+def test_token_refresh_replays_compressed_read(token_proxy, compressing_client, call):
+    proxy, _, provider = token_proxy
+    provider.side_effect = ["token_1", "token_2"]
+    client = compressing_client(username=None, password=None, token_provider=provider)
+    proxy.tokens.clear()
+    proxy.stale_token = "token_1"
+    assert call(client.query, "SELECT 13").result_rows == [(13,)]
+    assert proxy.tokens == ["token_1", "token_2"]
+    assert [encoding for encoding, _ in proxy.requests] == ["zstd", "zstd"]
+
+
+@pytest.mark.local_only
+def test_token_refresh_does_not_replay_compressed_write(token_proxy, compressing_client, param_client, call, table_context):
+    proxy, _, provider = token_proxy
+    provider.reset_mock()
+    provider.side_effect = ["token_1", "token_2"]
+    client = compressing_client(username=None, password=None, token_provider=provider)
+    proxy.tokens.clear()
+    proxy.stale_token = "token_1"
+    with table_context("token_compressed_write", ["x UInt32"]):
+        with pytest.raises(DatabaseError) as error:
+            call(client.command, "INSERT INTO token_compressed_write VALUES (13)")
+        assert error.value.code == 516
+        assert proxy.tokens == ["token_1"]
+        assert provider.call_count == 2
+        assert [encoding for encoding, _ in proxy.requests] == ["zstd"]
+        assert call(param_client.command, "SELECT count() FROM token_compressed_write") == 0

@@ -5,6 +5,10 @@ This changelog covers the `clickhouse-connect` driver. The independently version
 
 ## UNRELEASED
 
+### New Features
+
+- Added the `compress_queries` option to the synchronous and asynchronous HTTP clients. With `compress_queries=True`, the client also compresses the SQL text of queries and commands, with the method that `compress` selects for inserts. Before, only inserts and query results could be compressed. The default is `False`. Form data, such as external data, is also compressed if the server is 26.8 or later. Older servers cannot read it compressed. Fixes [#474](https://github.com/ClickHouse/clickhouse-connect/issues/474).
+
 ### Bug Fixes
 
 - The async HTTPS client now trusts only the CAs in `ca_cert` when set, as the sync client already did. Before, it also trusted the system CA store. Include all CAs you need in the `ca_cert` bundle.

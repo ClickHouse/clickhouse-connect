@@ -19,6 +19,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     ex_header,  # noqa: F401  (compatibility re-export)
     ex_tag_header,  # noqa: F401  (compatibility re-export)
     negotiate_compression,
+    negotiate_query_compression,
 )
 from clickhouse_connect.driver._backendclient import SyncBackendClient
 from clickhouse_connect.driver.binding import (
@@ -114,6 +115,7 @@ class HttpClient(SyncBackendClient):
         native_codec: NativeCodec | None = None,
         *,
         dedicated_pool: bool = False,
+        compress_queries: bool = False,
     ):
         """
         Create an HTTP ClickHouse Connect client
@@ -198,6 +200,7 @@ class HttpClient(SyncBackendClient):
                 ch_settings["session_id"] = str(uuid.uuid4())
 
             compression, write_compression = negotiate_compression(compress)
+            query_compression = negotiate_query_compression(compress_queries, write_compression)
             if write_compression:
                 self.write_compression = write_compression
 
@@ -219,6 +222,7 @@ class HttpClient(SyncBackendClient):
                 read_format="Native",
                 form_encode_query_params=form_encode_query_params,
             )
+            self._backend.query_compression = query_compression
             self._initial_settings = settings
             # Stashed for _init_common_settings, which needs the discovered server
             # settings and so runs as part of the connect step inside super().__init__

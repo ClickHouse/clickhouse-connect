@@ -90,6 +90,7 @@ def pools(monkeypatch):
         ({"connect_timeout": 0}, ValueError),
         ({"native_codec": "invalid"}, ProgrammingError),
         ({"compress": "invalid"}, ProgrammingError),
+        ({"compress": False, "compress_queries": True}, ProgrammingError),
         ({"query_limit": "invalid"}, ValueError),
         ({"tz_mode": "invalid"}, ProgrammingError),
         ({"settings": {"query": "SELECT 13"}}, ProgrammingError),

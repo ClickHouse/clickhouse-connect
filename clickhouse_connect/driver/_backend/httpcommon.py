@@ -18,6 +18,8 @@ from importlib import import_module
 from importlib.metadata import version as dist_version
 from typing import TYPE_CHECKING, Any, Protocol
 
+from urllib3.filepost import encode_multipart_formdata
+
 if TYPE_CHECKING:
     from clickhouse_connect.driver.client import Client
     from clickhouse_connect.driver.external import ExternalData
@@ -28,7 +30,14 @@ from clickhouse_connect import common
 from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.binding import _query_has_trailing_limit_zero, _query_is_read_only, quote_identifier, use_form_encoding
 from clickhouse_connect.driver.common import ShowClickHouseErrors, coerce_bool, dict_copy
-from clickhouse_connect.driver.compression import LZ4_MISSING_MESSAGE, _lz4_decompressor, _zstd_decompress, available_compression
+from clickhouse_connect.driver.compression import (
+    LZ4_MISSING_MESSAGE,
+    _lz4_decompressor,
+    _zstd_decompress,
+    available_compression,
+    comp_map,
+    get_compressor,
+)
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
     DatabaseError,
@@ -191,6 +200,54 @@ def negotiate_compression(compress: bool | str) -> tuple[str | None, str | None]
     return None, None
 
 
+def negotiate_query_compression(compress_queries: bool, write_compression: str | None) -> str | None:
+    """Resolve the compress_queries constructor param to the Content-Encoding of query bodies."""
+    if not compress_queries:
+        return None
+    if write_compression not in comp_map:
+        raise ProgrammingError("compress_queries requires compress to be True, 'lz4', 'zstd', 'br', or 'gzip'")
+    return write_compression
+
+
+def compress_query_body(data: Any, headers: dict[str, Any], compression: str | None) -> bytes | None:
+    """Compress a request body that holds SQL text, and declare its encoding in headers.
+
+    Returns None when the body must be sent unchanged. This is the case when compression is
+    off, the body is not SQL text, or the headers already set a Content-Encoding.
+    """
+    if not compression or not data or not isinstance(data, (str, bytes)):
+        return None
+    if any(name.lower() == "content-encoding" for name in headers):
+        return None
+    compressor = get_compressor(compression)
+    body = compressor.compress_block(data.encode() if isinstance(data, str) else data)
+    compressed = bytes(body) + (compressor.flush() or b"")
+    headers["Content-Encoding"] = compression
+    return compressed
+
+
+def compress_form_body(fields: Mapping[str, Any] | None, headers: dict[str, Any], compression: str | None) -> bytes | None:
+    """Encode form fields as one multipart body, compress it, and declare both in headers.
+
+    Returns None when the transport must send the fields itself: compression is off, there are
+    no fields, a field is not str or bytes, or the headers already set a Content-Encoding.
+    """
+    if not compression or not fields or any(name.lower() == "content-encoding" for name in headers):
+        return None
+    parts: dict[str, Any] = {}
+    for name, field in fields.items():
+        value = field[1] if isinstance(field, tuple) else field
+        if not isinstance(value, (str, bytes, bytearray, memoryview)):
+            return None
+        parts[name] = value if isinstance(field, tuple) and field[0] is None else field
+    body, content_type = encode_multipart_formdata(parts)
+    compressed = compress_query_body(body, headers, compression)
+    for name in [name for name in headers if name.lower() == "content-type"]:
+        del headers[name]
+    headers["Content-Type"] = content_type
+    return compressed
+
+
 def decompress_response(data: bytes, encoding: str | None) -> bytes:
     """Decompress a fully-read response body based on its Content-Encoding header."""
     if not encoding or encoding == "identity":
@@ -235,6 +292,7 @@ class HttpTransportState(Protocol):
 
     compression: str | None
     send_comp_setting: bool
+    compress_forms: bool
     send_progress: bool | None
     progress_interval: str | None
 
@@ -245,8 +303,11 @@ def apply_http_server_settings(
     """Apply HTTP-specific client setting defaults after server settings discovery.
 
     Sets the readonly-query cancel default (unless user-supplied), response
-    compression, and the progress-header keep-alive parameters.
+    compression, and the progress-header keep-alive parameters. Also lets the transport
+    compress form data if the server can read it.
     """
+    # Older servers parse a multipart body before they decompress it
+    transport.compress_forms = client.min_version("26.8")
     cancel_setting = client._setting_status("cancel_http_readonly_queries_on_client_close")
     if (
         cancel_setting.is_writable

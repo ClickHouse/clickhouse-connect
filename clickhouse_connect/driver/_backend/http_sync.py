@@ -29,6 +29,8 @@ from clickhouse_connect.driver._backend.httpcommon import (
     auth_failed_ex_code,
     build_http_error,
     columns_only_meta,
+    compress_form_body,
+    compress_query_body,
     ex_header,
     ex_tag_header,
     plan_command_request,
@@ -111,6 +113,8 @@ class HttpSyncBackend:
         self.form_encode_query_params = form_encode_query_params
         self.show_clickhouse_errors: ShowClickHouseErrors = True
         self.compression: str | None = None
+        self.query_compression: str | None = None
+        self.compress_forms = False
         self.send_comp_setting = False
         self.send_progress: bool | None = None
         self.progress_interval: str | None = None
@@ -230,7 +234,15 @@ class HttpSyncBackend:
     ) -> dict[str, Any]:
         """Send a raw insert payload, returning the response summary."""
         plan = plan_raw_insert_request(table, column_names, insert_block, fmt, compression, runtime, transport_settings)
-        response = self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable, is_insert=True)
+        response = self.request(
+            plan.body,
+            plan.params,
+            plan.headers,
+            server_wait=False,
+            retryable=runtime.retryable,
+            is_insert=True,
+            compress_body=False,
+        )
         logger.debug("Raw insert response code: %d, content: %s", response.status, response.data)
         return summary_from_headers(response.headers)
 
@@ -296,6 +308,7 @@ class HttpSyncBackend:
             fields=plan.form_files,
             server_wait=False,
             retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.params, plan.form_files),
+            compress_body=not data,
         )
         return CommandExecution(
             body=response.data or b"",
@@ -317,6 +330,7 @@ class HttpSyncBackend:
         retry_body: Callable[[], Any] | None = None,
         retryable: bool | None = None,
         is_insert: bool = False,
+        compress_body: bool = True,
     ) -> HTTPResponse:
         if isinstance(data, str):
             data = data.encode()
@@ -345,10 +359,15 @@ class HttpSyncBackend:
         if self.server_host_name:
             kwargs["assert_same_host"] = False
             kwargs["headers"].update({"Host": self.server_host_name})
-        if fields:
+        form_body = compress_form_body(fields, headers, self.query_compression) if compress_body and self.compress_forms else None
+        if form_body is not None:
+            kwargs["body"] = form_body
+        elif fields:
             kwargs["fields"] = fields
         else:
-            kwargs["body"] = data
+            # Keep data uncompressed: token refresh reads its SQL to decide if a replay is safe
+            compressed = compress_query_body(data, headers, self.query_compression) if compress_body else None
+            kwargs["body"] = data if compressed is None else compressed
         check_conn_expiration(cast(PoolManager, self.http))
         query_session = final_params.get("session_id")
         while True:
