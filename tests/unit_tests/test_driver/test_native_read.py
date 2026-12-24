@@ -606,3 +606,22 @@ def test_first_item_first_row_non_empty_result():
     row_oriented = QueryResult([[1, "a"], [2, "b"]], column_names=columns, column_oriented=False)
     assert row_oriented.first_item == {"id": 1, "name": "a"}
     assert row_oriented.first_row == [1, "a"]
+
+
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize(
+    "element_type, data, expected",
+    [
+        # The null map of the aggregate comes before the one of the element
+        ("Nullable(UInt8)", "00 01 00  00 00 01  0d 00 00", [13, None, None]),
+        ("Array(UInt8)", "00 01 00  0100000000000000 0100000000000000 0200000000000000  0d 4f", [[13], None, [79]]),
+        ("Map(UInt8, UInt8)", "00 01 00  0100000000000000 0100000000000000 0200000000000000  0d 4f  01 02", [{13: 1}, None, {79: 2}]),
+    ],
+)
+def test_nullable_simple_aggregate_reads_both_null_maps(element_type, data, expected, extended):
+    pd = pytest.importorskip("pandas")
+    ctx = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended)
+    ch_type = registry.get_from_name(f"Nullable(SimpleAggregateFunction(anyLast, {element_type}))")
+    source = bytes_source(data)
+    column = ch_type.read_column_data(source, 3, ctx, ch_type.read_column_prefix(source, ctx))
+    assert [value if isinstance(value, (list, dict)) or pd.notna(value) else None for value in column] == expected

@@ -120,9 +120,14 @@ class SimpleAggregateFunction(ClickHouseType):
         self.byte_size = self.element_type.byte_size
         self.python_type = self.element_type.python_type
         self.nano_divisor = self.element_type.nano_divisor
-        # Nullable(SimpleAggregateFunction(f, T)) has the column bytes of Nullable(T)
+        # Nullable(SimpleAggregateFunction(f, T)) has the column bytes of Nullable(T), unless T is already
+        # Nullable or reads its column without a null map, as Array and Map do
         self.nullable_type: ClickHouseType | None = None
-        if self.nullable and not self.element_type.low_card:
+        reads_null_map = (
+            isinstance(self.element_type, SimpleAggregateFunction)
+            or type(self.element_type).read_column_data is ClickHouseType.read_column_data
+        )
+        if self.nullable and reads_null_map and not (self.element_type.low_card or self.element_type.nullable):
             self.nullable_type = get_from_name(f"Nullable({element_name})")
 
     @property
