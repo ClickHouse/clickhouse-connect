@@ -32,6 +32,8 @@ from clickhouse_connect.driver._backend.httpcommon import (
     auth_failed_ex_code,
     build_http_error,
     columns_only_meta,
+    compress_form_body,
+    compress_query_body,
     decompress_response,
     ex_header,
     ex_tag_header,
@@ -272,6 +274,8 @@ class HttpAsyncBackend:
         self.form_encode_query_params = form_encode_query_params
         self.show_clickhouse_errors: ShowClickHouseErrors = True
         self.compression: str | None = None
+        self.query_compression: str | None = None
+        self.compress_forms = False
         self.send_comp_setting = False
         self.send_progress: bool | None = None
         self.progress_interval: str | None = None
@@ -547,7 +551,15 @@ class HttpAsyncBackend:
     ) -> dict[str, Any]:
         """Send a raw insert payload, returning the response summary."""
         plan = plan_raw_insert_request(table, column_names, insert_block, fmt, compression, runtime, transport_settings)
-        response = await self.request(plan.body, plan.params, plan.headers, server_wait=False, retryable=runtime.retryable, is_insert=True)
+        response = await self.request(
+            plan.body,
+            plan.params,
+            plan.headers,
+            server_wait=False,
+            retryable=runtime.retryable,
+            is_insert=True,
+            compress_body=False,
+        )
         try:
             # close() drops the connection of an unfinished response.
             content = await self._read_body(response)
@@ -627,6 +639,7 @@ class HttpAsyncBackend:
             method=plan.method,
             server_wait=False,
             retryable=_read_request_retryable(runtime.retryable, plan.payload, plan.params, self.client_settings, plan.form_files),
+            compress_body=not data,
         )
         try:
             body = await self._read_body(response)
@@ -653,6 +666,7 @@ class HttpAsyncBackend:
         retry_body: Callable[[], Awaitable[Any]] | None = None,
         retryable: bool | None = None,
         is_insert: bool = False,
+        compress_body: bool = True,
     ) -> aiohttp.ClientResponse:
         lease = self.session_lease
         if lease is None or lease.session.closed:
@@ -686,6 +700,14 @@ class HttpAsyncBackend:
         req_headers = dict_copy(self.headers, headers)
         if self.server_host_name:
             req_headers["Host"] = self.server_host_name
+        # Keep data uncompressed: token refresh reads its SQL to decide if a replay is safe
+        compressed = None
+        if self.query_compression and compress_body:
+            loop = asyncio.get_running_loop()
+            if not files:
+                compressed = await loop.run_in_executor(None, compress_query_body, data, req_headers, self.query_compression)
+            elif self.compress_forms:
+                compressed = await loop.run_in_executor(None, compress_form_body, files, req_headers, self.query_compression)
         query_session = final_params.get("session_id")
         attempts = 0
         auth_retried = False
@@ -727,7 +749,9 @@ class HttpAsyncBackend:
                 if self.proxy_url:
                     request_kwargs["proxy"] = self.proxy_url
                 replayable_form = True
-                if files:
+                if compressed is not None:
+                    request_kwargs["data"] = io.BytesIO(compressed)
+                elif files:
                     # IMPORTANT: Must set content_type on text fields to force multipart/form-data encoding
                     # Without content_type, aiohttp uses application/x-www-form-urlencoded
                     form = aiohttp.FormData()

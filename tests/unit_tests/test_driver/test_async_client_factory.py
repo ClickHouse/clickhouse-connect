@@ -15,6 +15,7 @@ from clickhouse_connect.driver.httpclient import HttpClient
 _BOOL_OPTIONS = (
     "autogenerate_query_id",
     "autogenerate_session_id",
+    "compress_queries",
     "form_encode_query_params",
 )
 _BOOL_CASES = (
@@ -214,8 +215,10 @@ async def test_boolean_options_are_coerced(value, expected, client_kind, source)
 
     if client_kind == "sync":
         assert ("session_id" in client._ch_settings) is expected
+        assert (client._backend.query_compression is not None) is expected
     else:
         assert client._autogenerate_session_id_param is expected
+        assert client._compress_queries_param is expected
     assert client._backend.autogenerate_query_id is expected
     assert client.form_encode_query_params is expected
 
@@ -228,8 +231,10 @@ async def test_native_boolean_options_are_preserved(value, client_kind):
 
     if client_kind == "sync":
         assert ("session_id" in client._ch_settings) is value
+        assert (client._backend.query_compression is not None) is value
     else:
         assert client._autogenerate_session_id_param is value
+        assert client._compress_queries_param is value
     assert client._backend.autogenerate_query_id is value
     assert client.form_encode_query_params is value
 

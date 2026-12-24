@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import threading
 from email import policy
 from email.parser import BytesParser
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from urllib3.response import HTTPResponse
 from yarl import URL
 
 from clickhouse_connect import common
+from clickhouse_connect.driver._backend import http_async
 from clickhouse_connect.driver._backend.contracts import AsyncBackend, SyncBackend
 from clickhouse_connect.driver._backend.http_async import HttpAsyncBackend, _plan_files, _plan_raw_files, release_lease
 from clickhouse_connect.driver._backend.http_sync import HttpSyncBackend, _plan_fields
@@ -30,6 +32,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
 )
 from clickhouse_connect.driver._backend.models import Capabilities, QueryRuntime
 from clickhouse_connect.driver.binding import MAX_FORM_QUERY_BYTES, MAX_URL_BIND_PARAM_LENGTH
+from clickhouse_connect.driver.common import version_at_least
 from clickhouse_connect.driver.exceptions import InternalError, OperationalError, ProgrammingError
 from tests.helpers import run_in_new_loop
 
@@ -610,6 +613,17 @@ def test_fractional_timeout_produces_integer_progress_interval():
     apply_http_server_settings(client, transport, None, 19.25)
 
     assert transport.progress_interval == "14250"
+
+
+@pytest.mark.parametrize(("version", "expected"), [("26.7.37.6", False), ("26.8.1.2041", True)])
+def test_forms_are_compressed_only_if_the_server_can_read_them(version, expected):
+    client = Mock()
+    client._initial_settings = {}
+    client._setting_status.return_value = SimpleNamespace(is_set=True, is_writable=True)
+    client.min_version = lambda required: version_at_least(version, required)
+    transport = make_sync_backend()
+    apply_http_server_settings(client, transport, None, 30)
+    assert transport.compress_forms is expected
 
 
 class TestBackendContracts:
@@ -1246,6 +1260,35 @@ async def assert_async_connections_released(backend):
     while connector._acquired and loop.time() < deadline:
         await asyncio.sleep(0)
     assert not connector._acquired
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files", [None, {"query": (None, "SELECT 13")}])
+async def test_queries_are_compressed_off_the_event_loop(monkeypatch, files):
+    threads = []
+
+    def compress(*_args):
+        threads.append(threading.current_thread())
+        return b"compressed"
+
+    async def handler(request):
+        return web.Response(body=await request.read())
+
+    monkeypatch.setattr(http_async, "compress_query_body", compress)
+    monkeypatch.setattr(http_async, "compress_form_body", compress)
+    runner, url = await start_local_server(handler)
+    backend = make_live_backend("async", url)
+    backend.query_compression = "zstd"
+    backend.compress_forms = True
+    try:
+        response = await backend.request("SELECT 13", {}, files=files)
+        assert await response.read() == b"compressed"
+        release_lease(response)
+        assert len(threads) == 1
+        assert threads[0] is not threading.current_thread()
+    finally:
+        await close_live_backend("async", backend)
+        await runner.cleanup()
 
 
 @pytest.mark.asyncio
