@@ -295,7 +295,7 @@ def _make_bfloat16_convert(as_extended_pandas: bool) -> BlockConverter:
     return convert
 
 
-def _make_bfloat16_alias_convert(as_float: bool = False) -> BlockConverter:
+def _make_bfloat16_alias_convert() -> BlockConverter:
     """Preserve the raw fixed-binary output of nested BFloat16 aliases."""
 
     def convert(_arrow_table: Any, col_batch: Any, index: int) -> Any:
@@ -308,8 +308,7 @@ def _make_bfloat16_alias_convert(as_float: bool = False) -> BlockConverter:
             if column.null_count:
                 values[_buffer_null_mask(column)] = None
             chunks.append(values)
-        values = _join_chunks(chunks, object)
-        return values.astype("float64") if as_float else values
+        return _join_chunks(chunks, object)
 
     return convert
 
@@ -610,6 +609,8 @@ def _decode_string(value: bytes) -> str:
 
 def _make_leaf_policy(ch_type: ClickHouseType, context: QueryContext) -> Callable[[Sequence[Any]], Sequence[Any]]:
     if isinstance(ch_type, SimpleAggregateFunction):
+        if ch_type.nullable_type is not None and context.as_pandas and context.use_extended_dtypes:
+            return _make_leaf_policy(ch_type.nullable_type, context)
         element_policy = _make_leaf_policy(ch_type.element_type, context)
         if not ch_type.nullable:
             return element_policy
@@ -797,6 +798,14 @@ def _temporal_buffer_type(ch_type: ClickHouseType) -> tuple[Date | DateTimeBase,
 
 
 def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Converter:
+    if context.as_pandas and context.use_extended_dtypes:
+        # Read Nullable(SimpleAggregateFunction(f, T)) at any alias depth as Nullable(T), as the Python codec does
+        alias = ch_type
+        while isinstance(alias, SimpleAggregateFunction) and not alias.low_card:
+            if alias.nullable_type is None:
+                alias = alias.element_type
+            else:
+                ch_type = alias = alias.nullable_type
     declared_nullable = ch_type.nullable
     # SimpleAggregateFunction is a name-decoration alias: convert as the element type, matching both the
     # rust core's physical_delegate expansion and the Python codec's delegated read.
@@ -880,10 +889,7 @@ def _build_converter(ch_type: ClickHouseType, context: QueryContext) -> _Convert
         if kind in ("i", "u"):
             return _Converter(False, _make_nullable_int_convert(options.pd.api.types.pandas_dtype(ch_type.base_type)))
         if kind == "f":
-            physical_type = _numeric_buffer_type(ch_type)
-            if isinstance(physical_type, BFloat16):
-                return _Converter(False, _make_bfloat16_alias_convert(as_float=True))
-            if physical_type is not None:
+            if _numeric_buffer_type(ch_type) is not None:
                 return _Converter(False, _nullable_float_buffer_convert)
     return _Converter(False, _make_object_convert(ch_type, context))
 

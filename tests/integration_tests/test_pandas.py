@@ -269,6 +269,34 @@ def test_pandas_nullable_bigint_precision(param_client: Client, call, consume_st
     assert pd.concat(blocks, ignore_index=True)["v"].tolist() == expected
 
 
+@pytest.mark.parametrize(
+    "element_type, value, dtype",
+    [
+        ("Int64", f"{2**53 + 1} + number", "Int64"),
+        ("UInt8", "number", "UInt8"),
+        ("IntervalSecond", "toIntervalSecond(number)", "Int64"),
+        ("String", "toString(number)", "string"),
+    ],
+)
+def test_pandas_nullable_simple_aggregate_dtype(param_client: Client, call, consume_stream, element_type, value, dtype):
+    def query(type_name):
+        # One block with no NULL, one with some, and one with only NULL
+        return f"SELECT if(number IN (5, 8, 9, 10, 11), NULL, CAST({value} AS {type_name})) AS v FROM numbers(12)"
+
+    settings = {"max_block_size": 4, "max_threads": 1}
+    aggregate_query = query(f"SimpleAggregateFunction(anyLast, {element_type})")
+    type_name = call(param_client.query, aggregate_query).column_types[0].name
+    assert type_name == f"Nullable(SimpleAggregateFunction(anyLast, {element_type}))"
+
+    df = call(param_client.query_df, aggregate_query, settings=settings)
+    assert df["v"].dtype == dtype
+    pd.testing.assert_frame_equal(df, call(param_client.query_df, query(element_type), settings=settings))
+
+    blocks = []
+    consume_stream(call(param_client.query_df_stream, aggregate_query, settings=settings), blocks.append)
+    assert [block["v"].dtype for block in blocks] == [dtype] * 3
+
+
 def test_pandas_large_types(param_client: Client, call, table_context: Callable):
     columns = ["key String", "value Int256", "u_value UInt256"]
     key2_value = 30000000000000000000000000000000000
