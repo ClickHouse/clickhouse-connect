@@ -6,6 +6,8 @@ import pytest
 
 from clickhouse_connect.datatypes.base import TypeDef
 from clickhouse_connect.datatypes.network import IPV4_V6_MASK, V6_NULL, IPv6
+from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.driver.query import QueryContext
 
 
 class TestIPv6DataType(unittest.TestCase):
@@ -202,6 +204,25 @@ def test_write_ipv6_address_with_out_of_range_ip():
     address._ip = -1
     with pytest.raises(ValueError, match="^Address negative or too large for IPv6$"):
         IPv6(TypeDef())._write_column_binary([address], bytearray(), Mock(column_name="v"))
+
+
+@pytest.mark.parametrize(
+    ("type_name", "fmt", "expected"),
+    [
+        ("Nullable(IPv4)", "native", IPv4Address("0.0.0.0")),
+        ("Nullable(IPv4)", "string", "0.0.0.0"),
+        ("Nullable(IPv4)", "int", 0),
+        ("Nullable(IPv6)", "native", IPv6Address("::")),
+        ("Nullable(IPv6)", "string", "::"),
+        ("LowCardinality(Nullable(IPv4))", "native", IPv4Address("0.0.0.0")),
+        ("LowCardinality(Nullable(IPv6))", "native", IPv6Address("::")),
+    ],
+)
+def test_nullable_ip_default_value(type_name, fmt, expected):
+    column_type = get_from_name(type_name)
+    ctx = QueryContext(use_none=False, query_formats={"IPv4": fmt, "IPv6": fmt})
+    assert column_type._active_null(ctx) == expected
+    assert column_type._active_null(QueryContext(use_none=True)) is None
 
 
 if __name__ == "__main__":
