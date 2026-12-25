@@ -49,7 +49,7 @@ class IPv4(ClickHouseType):
             return "0.0.0.0"
         if fmt == "int":
             return 0
-        return None
+        return IPv4Address("0.0.0.0")
 
 
 class IPv6(ClickHouseType):
@@ -129,4 +129,4 @@ class IPv6(ClickHouseType):
     def _active_null(self, ctx):
         if ctx.use_none:
             return None
-        return "::" if self.read_format(ctx) == "string" else V6_NULL
+        return "::" if self.read_format(ctx) == "string" else IPv6Address("::")
