@@ -117,6 +117,36 @@ def test_pandas_integer_missing_defaults(param_client, call, table_context, dtyp
     pd.testing.assert_frame_equal(source, original)
 
 
+@pytest.mark.parametrize(
+    "type_name,missing",
+    [
+        ("Nullable(Int128)", None),
+        ("Nullable(UInt256)", None),
+        ("IntervalDay", 0),
+    ],
+)
+def test_pandas_float_to_integer_types(param_client, call, table_context, type_name, missing):
+    source = pd.DataFrame({"id": [0, 1, 2], "value": [13.0, None, 79.0]})
+    with table_context("test_pandas_float_to_integer_types", ["id UInt8", f"value {type_name}"]):
+        call(param_client.insert_df, "test_pandas_float_to_integer_types", source)
+        rows = call(param_client.query, "SELECT value FROM test_pandas_float_to_integer_types ORDER BY id").result_rows
+        assert rows == [(13,), (missing,), (79,)]
+
+
+@pytest.mark.parametrize("dtype", ["object", "boolean"])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_pandas_bool_missing_defaults(param_client, call, table_context, dtype, nullable):
+    # A left merge leaves NaN in a bool column and changes its dtype to object
+    left = pd.DataFrame({"id": [0, 1, 2]})
+    right = pd.DataFrame({"id": [0, 2], "value": [True, False]})
+    source = left.merge(right, on="id", how="left").astype({"value": dtype})
+    type_name = "Nullable(Bool)" if nullable else "Bool"
+    with table_context("test_pandas_bool_missing_defaults", ["id UInt8", f"value {type_name}"]):
+        call(param_client.insert_df, "test_pandas_bool_missing_defaults", source)
+        rows = call(param_client.query, "SELECT value FROM test_pandas_bool_missing_defaults ORDER BY id").result_rows
+        assert rows == [(True,), (None if nullable else False,), (False,)]
+
+
 @pytest.mark.local_only
 @pytest.mark.parametrize("inner_type,dtype", [("Int32", "Int32"), ("UInt64", "UInt64"), ("Float64", "float64"), ("Int32", "float64")])
 def test_pandas_nullable_simple_aggregate(param_client, call, inner_type, dtype):
