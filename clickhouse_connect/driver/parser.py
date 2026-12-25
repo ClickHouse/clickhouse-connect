@@ -77,6 +77,7 @@ def parse_callable(expr) -> tuple[str, tuple[str | int, ...], str]:
     return name, tuple(values), expr[pos:].strip()
 
 
+_ASCII_DIGITS = "0123456789"
 # Escapes the server writes in enum key names (writeQuotedString), other than the quote itself
 _ENUM_KEY_UNESCAPES = {"\\": "\\", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "0": "\0"}
 # A \xHH byte that is not valid UTF-8 is kept as a surrogateescape character, written back as \xHH
@@ -114,6 +115,7 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     pos = expr.find("(") + 1
     in_key = False
     assigned = False
+    number_done = False
     key: list[str] = []
     value: list[str] = []
     hex_escape = False
@@ -150,18 +152,41 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
             else:
                 key.append(char)
         elif char == "=":
+            if assigned or value or number_done:
+                raise ValueError("Enum member has extra '='")
             assigned = True
-        elif char != " ":
-            if char in (",", ")"):
-                values.append(int("".join(value)) if value or assigned else None)
-                value = []
-                assigned = False
-                if char == ")":
-                    break
-            elif char == "'" and not value:
-                in_key = True
+        elif char == " ":
+            if value:
+                number_done = True
+        elif char in (",", ")"):
+            if value:
+                if not assigned:
+                    raise ValueError("Enum value is missing '='")
+                values.append(int("".join(value)))
+            elif assigned:
+                raise ValueError("Enum assignment is missing a value")
             else:
+                values.append(None)
+            value = []
+            assigned = False
+            number_done = False
+            if char == ")":
+                if expr[pos:].strip():
+                    raise ValueError("Unexpected trailing text after Enum definition")
+                break
+        elif char == "'" and not value and not assigned:
+            if len(keys) != len(values):
+                raise ValueError("Enum members must be separated by commas")
+            in_key = True
+        else:
+            if number_done or not assigned:
+                raise ValueError("Invalid Enum value")
+            if char in "+-" and not value:
                 value.append(char)
+            elif char in _ASCII_DIGITS:
+                value.append(char)
+            else:
+                raise ValueError("Enum value must be an ASCII integer")
     if len(keys) != len(values):
         raise ValueError("Enum keys and values must have the same length")
     implicit = [number is None for number in values[1:]]
@@ -174,13 +199,15 @@ def parse_enum(expr) -> tuple[tuple[str, ...], tuple[int, ...]]:
     return tuple(sorted_keys), tuple(sorted_values)
 
 
-def parse_columns(expr: str, preserve_names: bool = False):
+def parse_columns(expr: str, preserve_names: bool = False, allow_equals: bool = True):
     """
     Parse a ClickHouse column list of the form (col1 String, col2 Array(Tuple(String, Int32))).  This also handles
     unnamed columns (such as Tuple definitions).  Mixed named and unnamed columns are not currently supported.
     :param expr: ClickHouse enum expression/arguments
     :param preserve_names: Keep identifier quoting in returned names. JSON parsing
         uses this to distinguish quoted typed paths from unquoted directives.
+    :param allow_equals: Treat `=` as a name/type separator, as JSON and Dynamic settings do.
+        Tuple, Nested, and Variant element lists use a space, not `=`.
     :return: Parallel tuples of column names and column types (strings)
     """
     names = []
@@ -206,7 +233,7 @@ def parse_columns(expr: str, preserve_names: bool = False):
                 quote = None
         else:
             if level == 0:
-                if char.isspace() or char == "=":
+                if char.isspace() or (allow_equals and char == "="):
                     if label and not named:
                         names.append(label if preserve_names else unescape_identifier(label))
                         label = ""
@@ -217,6 +244,8 @@ def parse_columns(expr: str, preserve_names: bool = False):
                             char = "" if not label or label.endswith(" ") else " "
                     else:
                         char = ""
+                elif char == "=" and not allow_equals:
+                    raise ValueError("Unexpected '=' in type arguments")
                 elif char == ",":
                     columns.append(label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label)
                     named = False
@@ -225,6 +254,8 @@ def parse_columns(expr: str, preserve_names: bool = False):
                 elif char == ")":
                     if label or named or columns:
                         columns.append(label.rstrip() if preserve_names and named and names[-1].upper() == "SKIP" else label)
+                    if expr[pos:].strip():
+                        raise ValueError("Unexpected trailing text after type arguments")
                     break
             if char in ("'", '"', "`"):
                 quote = char

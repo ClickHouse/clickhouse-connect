@@ -152,11 +152,138 @@ def test_enum_omitted_values_inside_tuple_and_map():
         "Enum8('a' 'b')",
         "Enum8('a' 'b', 'c')",
         "Enum8('a',, 'b')",
+        "Enum8('a' = 1, 'b' 3)",
+        "Enum8('a' 1, 'b' 3)",
+        "Enum8('a' = 1, 'b' = 3 4)",
+        "Enum8('a' = 1, 'b' = 3 = 4)",
+        "Enum8('a' = 1, 'b' = ３)",
+        "Enum16('a' = 1, 'b' = 1 0 0 0)",
+        "Enum8('a' = 1) Int64",
+        "Enum8('a' = ++1)",
     ],
 )
-def test_parse_enum_rejects_invalid_omitted_values(expr):
+def test_parse_enum_rejects_malformed_members(expr):
     with pytest.raises(ValueError):
         parse_enum(expr)
+
+
+INVALID_TYPE_NAMES = (
+    "Int32 Int64",
+    "Nullable(Int32 String)",
+    "LowCardinality(String Int32)",
+    "Array(Int32 String)",
+    "Map(String Int32, UInt8)",
+    "FixedString(4) Int64",
+    "FixedString(4)x",
+    "FixedString(4))",
+    "Array(Int32)x",
+    "Decimal(9, 2)3",
+    "Array(Int32, String)",
+    "Map(String, Int32, Date)",
+    "Decimal(9, 2, 3)",
+    "Decimal32(2, 3)",
+    "SimpleAggregateFunction(sum, UInt64, String)",
+    "Date(1)",
+    "Int32(1)",
+    "Map(String)",
+    "Enum8('a' = 1, 'b' 3)",
+    "Enum8('a' 1, 'b' 3)",
+    "Enum8('a' = 1, 'b' = 3 4)",
+    "Enum8('a' = 1, 'b' = 3 = 4)",
+    "Enum8('a' = 1, 'b' = ３)",
+    "Enum16('a' = 1, 'b' = 1 0 0 0)",
+    "Enum8('a' = 1) Int64",
+    "Tuple(Int32 = String)",
+    "Tuple(Int32) extra",
+    "Nested(a Int32 = String)",
+    "JSON(max_dynamic_types = 55)x",
+    "Dynamic(max_types=32) extra",
+    "QBit(Float32, 16, 8, 4)",
+    "Enum8('a' = ++1)",
+)
+
+
+# Nested wrappers cover recursive get_from_name. Tuple is separate because a space names elements.
+NESTED_INVALID_NAMES = (
+    "Int32 Int64",
+    "Decimal(9, 2, 3)",
+    "Enum8('a' = 1, 'b' 3)",
+    "Tuple(Int32 = String)",
+)
+
+NESTED_INVALID_WRAPPERS = (
+    "Nullable({})",
+    "Array({})",
+    "LowCardinality({})",
+    "Map(String, {})",
+)
+
+INVALID_TUPLE_ELEMENT_NAMES = (
+    "Decimal(9, 2, 3)",
+    "Enum8('a' = 1, 'b' 3)",
+    "Tuple(Int32 = String)",
+)
+
+
+@pytest.mark.parametrize("type_name", INVALID_TYPE_NAMES)
+def test_get_from_name_rejects_invalid_type_names(type_name):
+    with pytest.raises(InternalError, match="Can not parse ClickHouse data type"):
+        get_from_name(type_name)
+
+
+@pytest.mark.parametrize("type_name", NESTED_INVALID_NAMES)
+@pytest.mark.parametrize("wrapper", NESTED_INVALID_WRAPPERS)
+def test_get_from_name_rejects_invalid_nested_type_names(type_name, wrapper):
+    with pytest.raises(InternalError, match="Can not parse ClickHouse data type"):
+        get_from_name(wrapper.format(type_name))
+
+
+@pytest.mark.parametrize("type_name", INVALID_TUPLE_ELEMENT_NAMES)
+def test_get_from_name_rejects_invalid_tuple_elements(type_name):
+    with pytest.raises(InternalError, match="Can not parse ClickHouse data type"):
+        get_from_name(f"Tuple({type_name})")
+
+
+@pytest.mark.parametrize(
+    "type_name, expected_name",
+    [
+        ("Int32", "Int32"),
+        ("LowCardinality(Nullable(String))", "LowCardinality(Nullable(String))"),
+        ("Map(String, Decimal(9, 2))", "Map(String, Decimal(9, 2))"),
+        ("FixedString(4)", "FixedString(4)"),
+        ("Decimal(9, 2)", "Decimal(9, 2)"),
+        ("Decimal32(2)", "Decimal(9, 2)"),
+        ("DateTime", "DateTime"),
+        ("DateTime('UTC')", "DateTime('UTC')"),
+        ("DateTime64(3)", "DateTime64(3)"),
+        ("DateTime64(3, 'UTC')", "DateTime64(3, 'UTC')"),
+        ("SimpleAggregateFunction(sum, UInt64)", "SimpleAggregateFunction(sum, UInt64)"),
+        ("AggregateFunction(sum, UInt64)", "AggregateFunction(sum, UInt64)"),
+        ("Tuple(Int32, String)", "Tuple(Int32, String)"),
+        ("Tuple(Int32 Int64)", "Tuple(`Int32` Int64)"),
+        ("Tuple(a Int32, b String)", "Tuple(`a` Int32, `b` String)"),
+        ("Tuple(`key` Int64, `value` String)", "Tuple(`key` Int64, `value` String)"),
+        ("Tuple(`a b` Int32, `c` String)", "Tuple(`a b` Int32, `c` String)"),
+        ("Tuple(a Enum8('x' = 1), b String)", "Tuple(`a` Enum8('x' = 1), `b` String)"),
+        ("JSON", "JSON"),
+        ("JSON(max_dynamic_types = 55)", "JSON(max_dynamic_types = 55)"),
+        ("Dynamic", "Dynamic"),
+        ("Dynamic(max_types=32)", "Dynamic(max_types=32)"),
+        ("Point", "Point"),
+        ("QBit(Float32, 8)", "QBit(Float32, 8)"),
+        ("QBit(Float32, 16, 8)", "QBit(Float32, 16)"),
+        ("Enum8('a'=1,'b'=2)", "Enum8('a' = 1, 'b' = 2)"),
+        ("Enum8('a' = +1)", "Enum8('a' = 1)"),
+        ("LowCardinality(Enum8('a' = 1, 'b' = 2))", "LowCardinality(Enum8('a' = 1, 'b' = 2))"),
+    ],
+)
+def test_get_from_name_keeps_valid_type_names(type_name, expected_name):
+    assert get_from_name(type_name).name == expected_name
+
+
+def test_parse_columns_rejects_trailing_text():
+    with pytest.raises(ValueError, match="trailing text"):
+        parse_columns("(Int32) extra")
 
 
 ESCAPED_ENUM = "Enum8('user\\'1' = 1, 'user_2' = 2)"

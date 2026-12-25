@@ -110,6 +110,10 @@ def test_multi_point():
     assert sqla_type_from_name("MULTIPOINT").name == "MultiPoint"
 
 
+def test_fixed_string_default_constructor_does_not_raise():
+    FixedString()
+
+
 def test_nullable():
     nullable = Nullable(Int64)
     assert nullable.__class__ == Int64
@@ -422,6 +426,7 @@ def test_json_typed_path_type_hints(type_hint, expected):
         ("Enum('low' = -32768, 'high' = 32767)", "Enum16('low' = -32768, 'high' = 32767)"),
         ("QBit(Float32, 13)", "QBit(Float32, 13)"),
         ("qBiT(fLoAt32, 13)", "QBit(Float32, 13)"),
+        ("QBit(Float32, 16, 8)", "QBit(Float32, 16)"),
         ("Dynamic()", "Dynamic"),
         ("Dynamic(max_types=0)", "Dynamic(max_types=0)"),
         ("Dynamic(max_types=13)", "Dynamic(max_types=13)"),
@@ -702,7 +707,6 @@ def test_json_constructor_rejects_invalid_paths_and_types():
         "Decimal128(2, 3)",
         "Decimal256(2, 3)",
         "Decimal256(77)",
-        "QBit(Float32, 13, 9)",
         "SimpleAggregateFunction(any, UInt32, String)",
         "AggregateFunction(any, UInt32)",
         "Array(AggregateFunction(any, UInt32))",
