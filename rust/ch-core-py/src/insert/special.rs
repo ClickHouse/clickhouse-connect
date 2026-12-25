@@ -297,7 +297,9 @@ pub(super) fn lc_scalar_column<'py, R: RowAccess<'py>>(
     // Time64 and DateTime64 are rejected by is_low_cardinality_inner.
     let mut time_probe = match value_type {
         ChType::Time => TemporalScalarProbe::new(value_type),
-        ChType::DateTime { .. } if nullable => TemporalScalarProbe::new(value_type),
+        ChType::DateTime { .. } | ChType::Date | ChType::Date32 if nullable => {
+            TemporalScalarProbe::new(value_type)
+        }
         _ => None,
     };
     let mut date_probe = DateScalarProbe::new(value_type);

@@ -26,6 +26,7 @@ from clickhouse_connect.driver.types import ByteSource
 epoch_start_date = date(1970, 1, 1)
 epoch_start_datetime = datetime(1970, 1, 1)
 _EPOCH_ORDINAL = epoch_start_date.toordinal()
+_SECONDS_PER_DAY = 86_400
 _NUMPY_TIME_UNITS = {
     "W": (604_800, 1),
     "D": (86_400, 1),
@@ -56,7 +57,9 @@ def _numpy_datetime64_to_ticks(value: numpy.datetime64, precision: int, column_n
     return raw * int(multiplier) * numerator * precision // denominator
 
 
-def _legacy_days(value: Any, epoch: date) -> int | float:
+def _legacy_days(value: Any, epoch: date, column_name: str | None) -> int | float:
+    if options.np is not None and isinstance(value, options.np.datetime64):
+        return _numpy_datetime64_to_ticks(value, 1, column_name) // _SECONDS_PER_DAY
     toordinal = getattr(value, "toordinal", None)
     if toordinal is not None:
         try:
@@ -80,7 +83,31 @@ def _local_timestamp(value: datetime) -> float:
         return value.replace(tzinfo=tzutil.local_tz).timestamp()
 
 
-class Date(ClickHouseType):
+class NumpyDatetimeInput(ClickHouseType, registered=False):
+    """Base for the date and time types that accept NumPy datetime64 values, where NaT means NULL."""
+
+    __slots__ = ()
+
+    def write_column_data(self, column: Sequence, dest: bytearray, ctx: InsertContext):
+        np = options.np
+        if self.nullable and np is not None:
+            sample = first_value(column, True)
+            if isinstance(sample, date):
+                # NumPy NaT values after a Python date or datetime sample fail the Python object path.
+                start = len(dest)
+                try:
+                    super().write_column_data(column, dest, ctx)
+                    return
+                except (AttributeError, DataError, TypeError):
+                    del dest[start:]
+            elif not isinstance(sample, np.datetime64):
+                super().write_column_data(column, dest, ctx)
+                return
+            column = [None if isinstance(value, np.datetime64) and np.isnat(value) else value for value in column]
+        super().write_column_data(column, dest, ctx)
+
+
+class Date(NumpyDatetimeInput):
     _array_type = "H"
     np_type = "datetime64[D]"
     nano_divisor = 86400 * 1000000000
@@ -114,12 +141,12 @@ class Date(ClickHouseType):
             except (AttributeError, ValueError):
                 pass
             if days is None:
-                # Cold path for invalid values. Raises the previous error for the offending value.
+                # Cold path for NumPy and invalid values. Raises the previous error for an invalid value.
                 epoch = epoch_start_datetime if isinstance(first, datetime) else epoch_start_date
                 if self.nullable:
-                    days = [0 if x is None else _legacy_days(x, epoch) for x in column]
+                    days = [0 if x is None else _legacy_days(x, epoch, ctx.column_name) for x in column]
                 else:
-                    days = [_legacy_days(x, epoch) for x in column]
+                    days = [_legacy_days(x, epoch, ctx.column_name) for x in column]
             column = days
         write_array(self._array_type, column, dest, ctx.column_name)
 
@@ -201,29 +228,11 @@ class Date32(Date):
         return data_conv.read_date32_col(source, num_rows)
 
 
-class DateTimeBase(ClickHouseType, registered=False):
+class DateTimeBase(NumpyDatetimeInput, registered=False):
     __slots__ = ("tzinfo",)
     tzinfo: tzinfo | None
     valid_formats = "native", "int"
     python_type = datetime
-
-    def write_column_data(self, column: Sequence, dest: bytearray, ctx: InsertContext):
-        np = options.np
-        if self.nullable and np is not None:
-            sample = first_value(column, True)
-            if isinstance(sample, datetime):
-                # NumPy NaT values after a Python datetime sample fail the datetime path.
-                start = len(dest)
-                try:
-                    super().write_column_data(column, dest, ctx)
-                    return
-                except (AttributeError, TypeError):
-                    del dest[start:]
-            elif not isinstance(sample, np.datetime64):
-                super().write_column_data(column, dest, ctx)
-                return
-            column = [None if isinstance(value, np.datetime64) and np.isnat(value) else value for value in column]
-        super().write_column_data(column, dest, ctx)
 
     @property
     def pandas_dtype(self):

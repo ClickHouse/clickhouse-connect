@@ -898,7 +898,16 @@ def test_uuid_native_write_unsupported_first_value(type_name, build, value):
 
 @pytest.mark.parametrize(
     "type_name",
-    ["Nullable(DateTime)", "Nullable(DateTime64(3))", "Array(Nullable(DateTime))", "LowCardinality(Nullable(DateTime))"],
+    [
+        "Nullable(Date)",
+        "Nullable(Date32)",
+        "Array(Nullable(Date))",
+        "LowCardinality(Nullable(Date))",
+        "Nullable(DateTime)",
+        "Nullable(DateTime64(3))",
+        "Array(Nullable(DateTime))",
+        "LowCardinality(Nullable(DateTime))",
+    ],
 )
 def test_datetime_sample_then_numpy_nat_writes_null(type_name):
     np = pytest.importorskip("numpy")
@@ -913,3 +922,62 @@ def test_datetime_sample_then_numpy_nat_writes_null(type_name):
     dest = bytearray(b"prefix")
     ch_type.write_column(with_nat, dest, ctx)
     assert dest == expected
+
+
+@pytest.mark.parametrize("base_type", ["Date", "Date32"])
+@pytest.mark.parametrize("unit", ["D", "h", "s", "ms", "us", "ns"])
+@pytest.mark.parametrize(
+    "template,wrap",
+    [
+        ("{}", lambda values: values),
+        ("Array({})", lambda values: [values, []]),
+        ("Tuple({}, Int8)", lambda values: [(value, 13) for value in values]),
+        ("Map(String, {})", lambda values: [{"key_1": value} for value in values]),
+        ("LowCardinality({})", lambda values: values),
+    ],
+)
+def test_date_native_write_numpy_datetime64(base_type, unit, template, wrap):
+    np = pytest.importorskip("numpy")
+    days = ["1970-01-01", "2024-01-02", "2149-06-06"]
+    if base_type == "Date32":
+        days += ["1969-12-31", "1900-01-01"]
+    ch_type = get_from_name(template.format(base_type))
+    ctx = InsertContext("table", ["value"], [ch_type])
+    expected = bytearray()
+    ch_type.write_column(wrap([date.fromisoformat(day) for day in days]), expected, ctx)
+    dest = bytearray()
+    ch_type.write_column(wrap([np.datetime64(day, unit) for day in days]), dest, ctx)
+    assert dest == expected
+    # The first value can also be a Python object
+    dest = bytearray()
+    ch_type.write_column(wrap([date.fromisoformat(days[0])] + [np.datetime64(day, unit) for day in days[1:]]), dest, ctx)
+    assert dest == expected
+
+
+@pytest.mark.parametrize("base_type", ["Date", "Date32"])
+def test_date_native_write_numpy_datetime64_uses_calendar_day(base_type):
+    np = pytest.importorskip("numpy")
+    ch_type = get_from_name(base_type)
+    ctx = InsertContext("table", ["value"], [ch_type])
+    dest = bytearray()
+    ch_type.write_column([np.datetime64("2024-01-02T23:59:59.999999999"), np.datetime64("2024-01", "M")], dest, ctx)
+    expected = bytearray()
+    ch_type.write_column([date(2024, 1, 2), date(2024, 1, 1)], expected, ctx)
+    assert dest == expected
+
+
+@pytest.mark.parametrize("base_type", ["Date", "Date32"])
+@pytest.mark.parametrize("template", ["Nullable({})", "LowCardinality(Nullable({}))"])
+def test_date_native_write_numpy_nat(base_type, template):
+    np = pytest.importorskip("numpy")
+    ch_type = get_from_name(template.format(base_type))
+    ctx = InsertContext("table", ["value"], [ch_type])
+    dest = bytearray()
+    ch_type.write_column([np.datetime64("NaT"), None, np.datetime64("2024-01-02", "ns"), np.datetime64("NaT", "D")], dest, ctx)
+    expected = bytearray()
+    ch_type.write_column([None, None, date(2024, 1, 2), None], expected, ctx)
+    assert dest == expected
+    ch_type = get_from_name(base_type)
+    ctx = InsertContext("table", ["value"], [ch_type])
+    with pytest.raises(DataError, match="NaT"):
+        ch_type.write_column([np.datetime64("NaT")], bytearray(), ctx)

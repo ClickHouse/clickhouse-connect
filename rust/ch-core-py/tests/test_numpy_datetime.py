@@ -82,8 +82,42 @@ class TestNumpyDatetimeScalar:
         assert self._encode(type_name, values) == expected
         assert self._encode(type_name, _NdarrayLikeColumn(values), 1) == expected
 
+    @pytest.mark.parametrize(
+        "unit,raw,days",
+        [
+            ("Y", 54, 19_723),
+            ("M", -1, -31),
+            ("3M", 13, 1_186),
+            ("W", 13, 91),
+            ("D", 19_724, 19_724),
+            ("h", 47, 1),
+            ("s", -1, -1),
+            ("ms", 86_399_999, 0),
+            ("us", 86_400_000_000, 1),
+            ("ns", -13, -1),
+            ("us", -86_400_000_001, -2),
+            ("as", 13, 0),
+            ("D", 65_536, 65_536),
+        ],
+    )
+    @pytest.mark.parametrize("base_type", ["Date", "Date32"])
+    @pytest.mark.parametrize("wrapper", ["{}", "Nullable({})", "LowCardinality({})", "LowCardinality(Nullable({}))"])
+    def test_numpy_date_scalar_units(self, unit, raw, days, base_type, wrapper):
+        np = pytest.importorskip("numpy")
+        type_name = wrapper.format(base_type)
+        values = [np.datetime64(raw, unit)]
+        if base_type == "Date" and not 0 <= days < 2**16:
+            with pytest.raises(ValueError, match="outside UInt16 range"):
+                self._encode(type_name, values)
+            return
+        expected = build_native_block([("t", type_name, [days])])
+        assert self._encode(type_name, values) == expected
+        assert self._encode(type_name, _NdarrayLikeColumn(values), 1) == expected
+
     @pytest.mark.parametrize("unit", ["generic", "Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns", "ps", "fs", "as"])
-    @pytest.mark.parametrize("type_name", ["DateTime", "DateTime64(0)", "DateTime64(2)", "DateTime64(3)", "DateTime64(6)", "DateTime64(9)"])
+    @pytest.mark.parametrize(
+        "type_name", ["Date", "Date32", "DateTime", "DateTime64(0)", "DateTime64(2)", "DateTime64(3)", "DateTime64(6)", "DateTime64(9)"]
+    )
     @pytest.mark.parametrize("nullable", [False, True])
     def test_numpy_datetime_nat_rejected(self, unit, type_name, nullable):
         np = pytest.importorskip("numpy")
@@ -100,7 +134,7 @@ class TestNumpyDatetimeScalar:
 
     @pytest.mark.parametrize(
         "type_name",
-        ["DateTime", "DateTime64(0)", "DateTime64(2)", "DateTime64(3)", "DateTime64(6)", "DateTime64(9)"],
+        ["Date", "Date32", "DateTime", "DateTime64(0)", "DateTime64(2)", "DateTime64(3)", "DateTime64(6)", "DateTime64(9)"],
     )
     @pytest.mark.parametrize(
         "template,wrap",
@@ -121,10 +155,12 @@ class TestNumpyDatetimeScalar:
         assert self._encode(type_name, values) == expected
         assert self._encode(type_name, _NdarrayLikeColumn(values), len(values)) == expected
 
-    def test_numpy_datetime_nat_low_cardinality_nullable(self):
+    @pytest.mark.parametrize("base_type", ["Date", "Date32", "DateTime"])
+    def test_numpy_datetime_nat_low_cardinality_nullable(self, base_type):
         np = pytest.importorskip("numpy")
-        type_name = "LowCardinality(Nullable(DateTime))"
-        values = [None, np.datetime64("NaT"), np.datetime64(13, "s"), np.datetime64("NaT", "ns")]
+        type_name = f"LowCardinality(Nullable({base_type}))"
+        unit = "s" if base_type == "DateTime" else "D"
+        values = [None, np.datetime64("NaT"), np.datetime64(13, unit), np.datetime64("NaT", "ns")]
         expected = build_native_block([("t", type_name, [None, None, 13, None])])
         assert self._encode(type_name, values) == expected
         assert self._encode(type_name, _NdarrayLikeColumn(values), len(values)) == expected

@@ -16,13 +16,6 @@ from helpers import (
     sys,
 )
 
-try:
-    import numpy as np
-except ImportError:
-    np = None
-
-NUMPY_SCALAR_DATE_SUB = np is not None and np.lib.NumpyVersion(np.__version__) >= "2.1.0"
-
 
 class TestTemporalInsertFastPath:
     def _encode(self, type_name, vals, n=None):
@@ -180,52 +173,26 @@ class TestTemporalInsertFastPath:
             values = [[], values]
             expected = [[], expected]
         type_name = wrapper.format(base_type)
-        if not NUMPY_SCALAR_DATE_SUB:
-            if (base_type, wrapper, container) != ("Date", "{}", list):
-                pytest.skip("NumPy 2.1 or later is required for date subtraction")
-            with pytest.raises(ValueError, match="cannot be converted to Date"):
-                self._encode(type_name, container(values), len(values))
-            return
         assert self._encode(type_name, container(values), len(values)) == build_native_block([("t", type_name, expected)])
 
     def test_numpy_datetime64_day_scalars_after_null_tuple(self):
         np = pytest.importorskip("numpy")
-        if not NUMPY_SCALAR_DATE_SUB:
-            pytest.skip("NumPy 2.1 or later is required for date subtraction")
         day = np.datetime64("2024-01-02", "D")
         type_name = "Nullable(Tuple(Date, Date32))"
         assert self._encode(type_name, [None, (day, day)]) == build_native_block([("t", type_name, [None, (19724, 19724)])])
 
     @pytest.mark.parametrize("base_type", ["Date", "Date32"])
     @pytest.mark.parametrize("nullable", [False, True])
-    @pytest.mark.parametrize(
-        "unit,aware,accepted",
-        [
-            ("D", False, False),
-            ("s", False, True),
-            ("ms", False, True),
-            ("us", False, True),
-            ("ns", False, False),
-            ("D", True, True),
-            ("s", True, False),
-        ],
-    )
-    def test_low_cardinality_numpy_date_after_datetime(self, base_type, nullable, unit, aware, accepted):
+    @pytest.mark.parametrize("unit", ["D", "s", "ms", "us", "ns"])
+    @pytest.mark.parametrize("aware", [False, True])
+    def test_low_cardinality_numpy_date_after_datetime(self, base_type, nullable, unit, aware):
         np = pytest.importorskip("numpy")
-        if not NUMPY_SCALAR_DATE_SUB:
-            if (base_type, nullable, unit, aware) != ("Date", False, "D", True):
-                pytest.skip("NumPy 2.1 or later is required for date subtraction")
-            accepted = False
         inner = f"Nullable({base_type})" if nullable else base_type
         type_name = f"LowCardinality({inner})"
         tz = dt.timezone(dt.timedelta(hours=5, minutes=30)) if aware else None
         values = [dt.datetime(2024, 1, 2, tzinfo=tz), np.datetime64("2024-01-04", unit)]
         if nullable:
             values.insert(0, None)
-        if not accepted:
-            with pytest.raises(ValueError, match="cannot be converted to Date"):
-                self._encode(type_name, values)
-            return
         expected = [dt.date(2024, 1, 2), dt.date(2024, 1, 4)]
         if nullable:
             expected.insert(0, None)
@@ -252,12 +219,6 @@ class TestTemporalInsertFastPath:
         if "Nullable" in wrapper:
             values.insert(0, None)
             expected.insert(0, None)
-        if not NUMPY_SCALAR_DATE_SUB:
-            if (base_type, wrapper, container) != ("Date", "{}", list):
-                pytest.skip("NumPy 2.1 or later is required for date subtraction")
-            with pytest.raises(ValueError, match="cannot be converted to Date"):
-                self._encode(type_name, container(values), len(values))
-            return
         assert self._encode(type_name, container(values), len(values)) == build_native_block([("t", type_name, expected)])
 
     @pytest.mark.parametrize("type_name", ["Date", "Date32"])

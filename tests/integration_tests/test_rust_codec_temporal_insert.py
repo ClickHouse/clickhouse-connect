@@ -8,7 +8,6 @@ from clickhouse_connect.driver.options import np
 pytest.importorskip("_ch_core")
 
 pytestmark = pytest.mark.local_only
-NUMPY_SCALAR_DATE_SUB = np is not None and np.lib.NumpyVersion(np.__version__) >= "2.1.0"
 
 
 @pytest.mark.parametrize("insert_method", ["insert", "insert_df"])
@@ -102,32 +101,18 @@ def test_rust_datetime64_insert_precision(client_factory, call, client_mode, ins
 
 
 @pytest.mark.parametrize(
-    "type_name,period,unit,first,accepted",
+    "type_name,period,unit,first",
     [
-        (type_name, period, unit, first, accepted)
+        (type_name, period, unit, first)
         for type_name, period in [("Date", "nonnegative"), ("Date32", "range")]
-        for unit, first, accepted in [
-            ("D", "numpy", True),
-            ("s", "numpy", False),
-            ("ms", "numpy", False),
-            ("us", "numpy", False),
-            ("ns", "numpy", False),
-            ("D", "date", True),
-            ("D", "datetime", False),
-            ("s", "datetime", True),
-            ("ms", "datetime", True),
-            ("us", "datetime", True),
-            ("ns", "datetime", False),
-        ]
+        for first in ["numpy", "date", "datetime"]
+        for unit in ["D", "s", "ms", "us", "ns"]
     ]
-    + [("Date", "negative", "D", "numpy", False)],
+    + [("Date", "negative", "D", "numpy")],
 )
-def test_rust_numpy_datetime64_date_insert(client_factory, call, client_mode, unit, type_name, period, first, accepted):
+def test_rust_numpy_datetime64_date_insert(client_factory, call, client_mode, unit, type_name, period, first):
     pytest.importorskip("numpy")
-    if not NUMPY_SCALAR_DATE_SUB:
-        if (type_name, period, unit, first) != ("Date", "nonnegative", "D", "numpy"):
-            pytest.skip("NumPy 2.1 or later is required for date subtraction")
-        accepted = False
+    accepted = period != "negative"
     python_client = client_factory(native_codec="python")
     client = client_factory(native_codec="rust_strict")
     if period == "nonnegative":
@@ -160,13 +145,8 @@ def test_rust_numpy_datetime64_date_insert(client_factory, call, client_mode, un
                 results.append(call(python_client.query, f"SELECT * FROM {table} ORDER BY id").result_rows)
                 assert call(python_client.query, f"SELECT toString(v) FROM {table} ORDER BY id").result_rows == [(day,) for day in dates]
             else:
-                if period == "negative":
-                    error, match = (DataError, "value out of range") if writer is python_client else (DataError, "outside UInt16 range")
-                elif writer is python_client:
-                    error, match = TypeError, "unsupported operand type|ufunc 'subtract'"
-                else:
-                    error, match = DataError, "cannot be converted to Date"
-                with pytest.raises(error, match=match):
+                match = "value out of range" if writer is python_client else "outside UInt16 range"
+                with pytest.raises(DataError, match=match):
                     call(writer.insert, table, rows, column_names=columns)
                 assert call(python_client.command, f"SELECT count() FROM {table}") == 0
         if accepted:
@@ -176,13 +156,10 @@ def test_rust_numpy_datetime64_date_insert(client_factory, call, client_mode, un
             call(python_client.command, f"DROP TABLE IF EXISTS {table}")
 
 
-@pytest.mark.parametrize("unit,aware,accepted", [("D", False, False), ("s", False, True), ("D", True, True), ("s", True, False)])
-def test_rust_low_cardinality_numpy_date_after_datetime(client_factory, call, client_mode, unit, aware, accepted):
+@pytest.mark.parametrize("unit", ["D", "s", "ns"])
+@pytest.mark.parametrize("aware", [False, True])
+def test_rust_low_cardinality_numpy_date_after_datetime(client_factory, call, client_mode, unit, aware):
     pytest.importorskip("numpy")
-    if not NUMPY_SCALAR_DATE_SUB:
-        if (unit, aware) != ("D", True):
-            pytest.skip("NumPy 2.1 or later is required for date subtraction")
-        accepted = False
     python_client = client_factory(native_codec="python", settings={"allow_suspicious_low_cardinality_types": 1})
     client = client_factory(native_codec="rust_strict")
     leading = datetime(2024, 1, 2, tzinfo=timezone(timedelta(hours=5, minutes=30)) if aware else None)
@@ -193,20 +170,9 @@ def test_rust_low_cardinality_numpy_date_after_datetime(client_factory, call, cl
     try:
         for writer, table in zip([python_client, client], tables):
             call(python_client.command, f"CREATE TABLE {table} (id UInt8, v LowCardinality(Date)) ENGINE MergeTree ORDER BY id")
-            if accepted:
-                call(writer.insert, table, rows, column_names=["id", "v"])
-                results.append(call(python_client.query, f"SELECT toString(v) FROM {table} ORDER BY id").result_rows)
-            else:
-                error, match = (
-                    (TypeError, "unsupported operand type|ufunc 'subtract'")
-                    if writer is python_client
-                    else (DataError, "cannot be converted to Date")
-                )
-                with pytest.raises(error, match=match):
-                    call(writer.insert, table, rows, column_names=["id", "v"])
-                assert call(python_client.command, f"SELECT count() FROM {table}") == 0
-        if accepted:
-            assert results[1] == results[0] == [("2024-01-02",), ("2024-01-04",)]
+            call(writer.insert, table, rows, column_names=["id", "v"])
+            results.append(call(python_client.query, f"SELECT toString(v) FROM {table} ORDER BY id").result_rows)
+        assert results[1] == results[0] == [("2024-01-02",), ("2024-01-04",)]
     finally:
         for table in tables:
             call(python_client.command, f"DROP TABLE IF EXISTS {table}")
@@ -234,8 +200,6 @@ def test_rust_temporal_numpy_output_insert(client_factory, call, client_mode, ty
     pytest.importorskip("numpy")
     if read_method == "query_df":
         pytest.importorskip("pandas")
-    elif not NUMPY_SCALAR_DATE_SUB and (type_name, container) != ("Date", "Nullable({})"):
-        pytest.skip("NumPy 2.1 or later is required for date subtraction")
     python_client = client_factory(native_codec="python", settings={"allow_suspicious_low_cardinality_types": 1})
     client = client_factory(native_codec="rust_strict")
     ch_type = container.format(type_name)
@@ -255,12 +219,7 @@ def test_rust_temporal_numpy_output_insert(client_factory, call, client_mode, ty
     try:
         call(python_client.command, f"CREATE TABLE {table} (v {ch_type}) ENGINE Memory")
         method = getattr(client, insert_method)
-        if read_method == "query_df" or NUMPY_SCALAR_DATE_SUB:
-            call(method, table, data)
-            assert call(python_client.query, f"SELECT * FROM {table}", query_formats=query_formats).result_rows == expected
-        else:
-            with pytest.raises(DataError, match="cannot be converted to Date"):
-                call(method, table, data)
-            assert call(python_client.command, f"SELECT count() FROM {table}") == 0
+        call(method, table, data)
+        assert call(python_client.query, f"SELECT * FROM {table}", query_formats=query_formats).result_rows == expected
     finally:
         call(python_client.command, f"DROP TABLE IF EXISTS {table}")

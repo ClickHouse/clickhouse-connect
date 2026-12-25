@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import numpy as np
 import pytest
@@ -68,7 +68,16 @@ def test_numpy_json_insert(param_client, call, table_context, type_name):
             assert result[2][0] is None
 
 
-DATETIME_TYPES = ["DateTime", "DateTime('Asia/Tokyo')", "DateTime64(3)", "DateTime64(6, 'UTC')", "DateTime64(9)", "DateTime64(2)"]
+DATETIME_TYPES = [
+    "Date",
+    "Date32",
+    "DateTime",
+    "DateTime('Asia/Tokyo')",
+    "DateTime64(3)",
+    "DateTime64(6, 'UTC')",
+    "DateTime64(9)",
+    "DateTime64(2)",
+]
 DATETIME_UNITS = ["Y", "M", "W", "D", "h", "m", "s", "ms", "us", "ns", "ps", "fs", "as", "3ms"]
 SHAPE_CLOUD_CASES = {("DateTime", "s"), ("DateTime64(3)", "ms")}
 
@@ -109,6 +118,8 @@ def test_numpy_datetime_scalar_shapes(param_client, call, table_context, type_na
     scale = int(type_name.split("(")[1].split(",")[0].rstrip(")")) if type_name.startswith("DateTime64") else 0
     value = np.datetime64(13, unit)
     expected = _ticks(unit, scale)
+    if type_name in ("Date", "Date32"):
+        expected //= 86_400
     columns = [
         "id UInt8",
         f"v {type_name}",
@@ -178,7 +189,7 @@ def test_numpy_datetime64_floor_and_range(param_client, call, table_context, sca
 
 
 @pytest.mark.local_only
-@pytest.mark.parametrize("type_name", ["DateTime", "DateTime64(3)"])
+@pytest.mark.parametrize("type_name", ["Date", "Date32", "DateTime", "DateTime64(3)"])
 @pytest.mark.parametrize("nullable", [False, True])
 def test_numpy_datetime_nat(param_client, call, table_context, type_name, nullable):
     if nullable:
@@ -229,10 +240,11 @@ def test_numpy_datetime_nullable_df_roundtrip(param_client, call, table_context,
 
 
 @pytest.mark.local_only
-def test_numpy_datetime_array_roundtrip(param_client, call, table_context):
+@pytest.mark.parametrize("type_name", ["Date", "Date32", "DateTime"])
+def test_numpy_datetime_array_roundtrip(param_client, call, table_context, type_name):
     with (
-        table_context("numpy_datetime_source", ["id UInt8", "v Array(DateTime)"]),
-        table_context("numpy_datetime_copy", ["id UInt8", "v Array(DateTime)"]),
+        table_context("numpy_datetime_source", ["id UInt8", f"v Array({type_name})"]),
+        table_context("numpy_datetime_copy", ["id UInt8", f"v Array({type_name})"]),
     ):
         call(param_client.insert, "numpy_datetime_source", [[1, [13, 79]], [2, []]])
         values = call(param_client.query_np, "SELECT v FROM numpy_datetime_source ORDER BY id")
@@ -274,6 +286,26 @@ def test_numpy_datetime_low_cardinality(param_client, call, table_context, nulla
         assert result == ([(0, None)] if nullable else []) + [(1, 1), (2, 1)] + ([(3, None)] if nullable else [])
 
 
+@pytest.mark.local_only
+@pytest.mark.parametrize("type_name", ["Date", "Date32"])
+def test_numpy_date_low_cardinality(param_client, call, table_context, type_name):
+    # Two times on the same day and a Python date are one value
+    values = [None, np.datetime64("2024-01-02T03", "ns"), np.datetime64("2024-01-02T23", "s"), date(2024, 1, 2), np.datetime64("NaT")]
+    with table_context("numpy_date_lc", ["id UInt8", f"v LowCardinality(Nullable({type_name}))"]):
+        call(param_client.insert, "numpy_date_lc", list(enumerate(values)))
+        result = call(param_client.query, "SELECT v FROM numpy_date_lc ORDER BY id").result_rows
+        assert result == [(None,), (date(2024, 1, 2),), (date(2024, 1, 2),), (date(2024, 1, 2),), (None,)]
+        assert call(param_client.command, "SELECT uniqExact(v) FROM numpy_date_lc") == 1
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize("value", ["1969-12-31", "2149-06-07"])
+def test_numpy_date_out_of_range(param_client, call, table_context, value):
+    with table_context("numpy_date_range", ["id UInt8", "v Date"]):
+        with pytest.raises(DataError):
+            call(param_client.insert, "numpy_date_range", [[1, np.datetime64(value, "ns")]])
+
+
 @pytest.mark.parametrize("setting", ["local", pytest.param("server", marks=pytest.mark.local_only)])
 def test_numpy_datetime_utc_epoch(param_client, call, table_context, test_config, setting):
     if setting == "server" and test_config.native_codec == "rust_strict":
@@ -299,7 +331,7 @@ def test_numpy_datetime_out_of_range(param_client, call, table_context, ticks):
 
 
 @pytest.mark.local_only
-@pytest.mark.parametrize("type_name", ["DateTime", "DateTime64(0)", "DateTime64(9)"])
+@pytest.mark.parametrize("type_name", ["Date", "Date32", "DateTime", "DateTime64(0)", "DateTime64(9)"])
 def test_numpy_datetime_calendar_overflow(param_client, call, table_context, type_name):
     with table_context("numpy_datetime_calendar_overflow", ["id UInt8", f"v {type_name}"]):
         with pytest.raises(DataError, match="column.*v.*out.*range"):
