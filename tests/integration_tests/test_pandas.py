@@ -411,6 +411,22 @@ def test_pandas_date32(param_client: Client, call, table_context: Callable):
         assert _dtype_unit(result_df["dt"].dtype) == "s"
 
 
+@pytest.mark.parametrize("arrow_type", ["date32", "date64"])
+def test_pandas_pyarrow_date_missing_values(param_client: Client, call, table_context: Callable, arrow_type):
+    pa = pytest.importorskip("pyarrow")
+    dates = [date(2023, 5, 4), None, date(2101, 12, 31)]
+    df = pd.DataFrame({"key": [1, 2, 3], "days": [[date(2023, 5, 4)], [], [date(1992, 10, 15), date(2101, 12, 31)]]})
+    df["days"] = df["days"].astype(pd.ArrowDtype(pa.list_(getattr(pa, arrow_type)())))
+    schema = ["key UInt32", "days Array(Date)"]
+    for name, ch_type in [("d", "Date"), ("d32", "Date32"), ("dt", "DateTime('UTC')")]:
+        df[name] = pd.Series(dates, dtype=pd.ArrowDtype(getattr(pa, arrow_type)()))
+        schema.append(f"{name} Nullable({ch_type})")
+    with table_context("test_pandas_pyarrow_date", schema):
+        call(param_client.insert_df, "test_pandas_pyarrow_date", df)
+        rows = call(param_client.query, "SELECT days, d, d32, toDate(dt) FROM test_pandas_pyarrow_date ORDER BY key").result_rows
+        assert rows == [(days, day, day, day) for days, day in zip([[dates[0]], [], [date(1992, 10, 15), dates[2]]], dates)]
+
+
 @pytest.mark.parametrize("date_type, value", [("Date", "2023-05-04"), ("Date32", "1968-04-15")])
 @pytest.mark.parametrize("nulls, row_count", [("mixed", 13), ("none", 13), ("all", 13), ("mixed", 0)])
 def test_pandas_nullable_date_use_none_false(param_client: Client, call, consume_stream, date_type, value, nulls, row_count):

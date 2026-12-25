@@ -295,6 +295,13 @@ impl TemporalScalarProbe {
                 type_name: "DateTime64",
                 cache: None,
             }),
+            ChType::Date | ChType::Date32 => Some(Self {
+                precision: 0,
+                fractional: false,
+                datetime: true,
+                type_name: "Date",
+                cache: None,
+            }),
             _ => None,
         }
     }
@@ -306,7 +313,8 @@ impl TemporalScalarProbe {
         column: &str,
         row: usize,
     ) -> PyResult<Option<TimeProbe>> {
-        if self.datetime && value.is_instance_of::<PyDateTime>() {
+        // PyDate_Check also matches datetime.
+        if self.datetime && value.is_instance_of::<PyDate>() {
             return Ok(None);
         }
         if !should_probe_numpy_timedelta(value) {
@@ -384,6 +392,9 @@ pub(super) fn temporal_ticks_scalar(
             ))
         })?)),
         ChType::DateTime64 { .. } => Ok(Scalar::DateTime64(ticks)),
+        ChType::Date | ChType::Date32 => {
+            date_scalar(ch_type, ticks.div_euclid(SECONDS_PER_DAY), column, row)
+        }
         ChType::Time => {
             Ok(Scalar::Time(i32::try_from(ticks).map_err(|_| {
                 time_range_error(column, row, "Time", ticks)
@@ -829,8 +840,8 @@ fn date_days(
     column: &str,
     row: usize,
 ) -> PyResult<i64> {
-    // Precedence: int (incl. subclasses) -> date/datetime instance -> duck
-    // tail (__index__, then toordinal, then value - epoch). Cheap type checks avoid constructing
+    // Precedence: int (incl. subclasses) -> date/datetime instance -> duck tail (__index__, then
+    // numpy.datetime64, then toordinal, then value - epoch). Cheap type checks avoid constructing
     // a TypeError per value; an object that is both a date instance and
     // int-convertible resolves as a date here. PyDate_Check also matches
     // datetime, a date subclass, like the tail's toordinal call.
@@ -863,6 +874,14 @@ fn date_days(
         if let Ok(days) = value.extract::<i64>() {
             return Ok(days);
         }
+    }
+    if let Some(probe) = numpy_datetime_ticks(value, 0, column, row, "Date")? {
+        return match probe {
+            TimeProbe::Ticks(secs) => Ok(secs.div_euclid(SECONDS_PER_DAY)),
+            TimeProbe::Nat => Err(PyValueError::new_err(format!(
+                "column {column:?} row {row} cannot insert NumPy datetime64 NaT into Date"
+            ))),
+        };
     }
     let mode = mode.get_or_insert(DateInputMode::Date);
     let method = value

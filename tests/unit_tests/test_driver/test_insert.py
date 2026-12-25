@@ -191,6 +191,35 @@ def test_convert_pandas_object_integer_keeps_rejected_missing(values):
         ch_type.write_column(ctx._block_columns[0], bytearray(), ctx)
 
 
+@pytest.mark.parametrize("arrow_type", ["date32", "date64"])
+@pytest.mark.parametrize("type_name", ["Date", "Date32", "DateTime", "DateTime64(3)", "DateTime64(9)"])
+@pytest.mark.parametrize("template", ["Nullable({})", "LowCardinality(Nullable({}))"])
+def test_convert_pandas_pyarrow_date_missing_values(arrow_type, type_name, template):
+    pd = pytest.importorskip("pandas")
+    pa = pytest.importorskip("pyarrow")
+    if "LowCardinality" in template and type_name.startswith("DateTime64"):
+        pytest.skip("LowCardinality does not support DateTime64")
+    dates = [datetime.date(2024, 1, 2), None, datetime.date(1970, 1, 1), datetime.date(2099, 12, 31)]
+    source = pd.DataFrame({"value": pd.Series(dates, dtype=pd.ArrowDtype(getattr(pa, arrow_type)()), index=[13, 79, 5, 6])})
+    original = source.copy(deep=True)
+    native = pd.DataFrame({"value": pd.Series(dates, dtype="datetime64[ns]")})
+    ch_type = get_from_name(template.format(type_name))
+    written = []
+    for frame in (source, native):
+        ctx = InsertContext("fake_table", ["value"], [ch_type], frame)
+        dest = bytearray()
+        ch_type.write_column(next(ctx.next_block()).column_data[0], dest, ctx)
+        written.append(dest)
+    assert written[0] == written[1]
+    pd.testing.assert_frame_equal(source, original)
+
+    # A column that is not nullable still refuses the missing value
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("fake_table", ["value"], [ch_type], source)
+    with pytest.raises(DataError, match="None in non-Nullable column"):
+        ch_type.write_column(next(ctx.next_block()).column_data[0], bytearray(), ctx)
+
+
 @pytest.mark.parametrize("column_oriented", [False, True])
 def test_convert_numpy_datetime64_2d_keeps_orientation(column_oriented):
     np = pytest.importorskip("numpy")

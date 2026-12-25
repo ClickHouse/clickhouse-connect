@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Generator, Iterable, Sequence
-from datetime import timedelta, timezone, tzinfo
+from datetime import date, timedelta, timezone, tzinfo
 from math import log
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -224,6 +224,9 @@ class InsertContext(BaseQueryContext):
                 data.append([None if nat_mask[i] else obj_col[i] for i in range(len(obj_col))])
                 continue
             elif "datetime" in np_type and (options.pd_time_test(df_col) or "datetime64" in str(df_col.dtype)):
+                if getattr(df_col.dtype, "type", None) is date:
+                    # pandas can't convert a PyArrow date column with missing values to NumPy directly
+                    df_col = df_col.astype("datetime64[s]")
                 np_col = df_col.to_numpy(dtype=np_type)
                 int_col = np_col.astype("int64")
                 if df_col.hasnans:

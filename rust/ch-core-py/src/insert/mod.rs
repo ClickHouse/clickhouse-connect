@@ -49,6 +49,7 @@ use temporal::*;
 use variant::*;
 
 const EPOCH_DATE_ORDINAL: i64 = 719_163;
+const SECONDS_PER_DAY: i64 = 86_400;
 const IPV4_V6_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 const MAX_TIME_SECONDS: i64 = 999 * 3_600 + 59 * 60 + 59;
 
