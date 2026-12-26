@@ -88,6 +88,49 @@ class TestHttpClientHeaders:
         assert request_headers["Authorization"] == client.headers["Authorization"]
         assert request_headers["User-Agent"] == client.headers["User-Agent"]
 
+    def test_custom_header_matching_case_insensitively_overrides_client_header(self):
+        """A custom header whose name differs only in case replaces the client's own
+        header instead of being sent as a duplicate line (fixes #1523)."""
+        with patch.object(Client, "_init_common_settings", autospec=True):
+            client = HttpClient(
+                interface="http",
+                host="localhost",
+                port=8123,
+                username="default",
+                password="",
+                database="default",
+                headers={"user-agent": "custom-agent"},
+            )
+        # The custom lowercase name must displace the client's User-Agent, keeping the
+        # client's canonical casing and a single header line.
+        assert client.headers["User-Agent"] == "custom-agent"
+        assert sum(1 for k in client.headers if k.lower() == "user-agent") == 1
+
+    def test_request_header_matching_case_insensitively_overrides_client_header(self):
+        """A per-call header whose name differs only in case replaces the client's own
+        header instead of being sent as a duplicate line (fixes #1523)."""
+        response = create_mock_response(status=200, headers={"Content-Length": "0"})
+        pool_mgr = Mock()
+        pool_mgr.request.return_value = response
+
+        with patch.object(Client, "_init_common_settings", autospec=True):
+            client = HttpClient(
+                interface="http",
+                host="localhost",
+                port=8123,
+                username="default",
+                password="",
+                database="default",
+                pool_mgr=pool_mgr,
+                headers={"X-Trace": "client"},
+            )
+
+        client._raw_request(b"", {}, headers={"x-trace": "request"})
+
+        request_headers = pool_mgr.request.call_args.kwargs["headers"]
+        assert request_headers["X-Trace"] == "request"
+        assert sum(1 for k in request_headers if k.lower() == "x-trace") == 1
+
     def test_ping_uses_client_headers(self):
         response = create_mock_response(status=200)
         pool_mgr = Mock()

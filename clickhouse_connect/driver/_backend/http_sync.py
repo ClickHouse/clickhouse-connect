@@ -41,7 +41,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     summary_from_headers,
 )
 from clickhouse_connect.driver._backend.models import Capabilities, CommandExecution, QueryExecution, QueryRuntime
-from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy
+from clickhouse_connect.driver.common import ShowClickHouseErrors, dict_copy, dict_copy_ci
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 from clickhouse_connect.driver.httputil import ResponseSource, _close_pool_manager, check_conn_expiration, get_response_data
 
@@ -320,7 +320,7 @@ class HttpSyncBackend:
     ) -> HTTPResponse:
         if isinstance(data, str):
             data = data.encode()
-        headers = dict_copy(self.headers, headers)
+        headers = dict_copy_ci(self.headers, headers)
         attempts = 0
         auth_retried = False
         final_params = dict_copy(self.params)

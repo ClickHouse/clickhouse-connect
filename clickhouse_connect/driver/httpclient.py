@@ -32,6 +32,7 @@ from clickhouse_connect.driver.common import (
     coerce_show_clickhouse_errors,
     dict_add,
     dict_copy,
+    dict_copy_ci,
     format_uri_host,
 )
 from clickhouse_connect.driver.exceptions import ProgrammingError
@@ -175,7 +176,7 @@ class HttpClient(SyncBackendClient):
             self._reported_libs: set[str] = set()
             client_headers["User-Agent"] = common.build_client_name(client_name)
             if headers:
-                client_headers.update(headers)
+                client_headers = dict_copy_ci(client_headers, headers)
             self._write_format = "Native"
             self._transform = _make_native_transform(native_codec)
             if not isinstance(self._transform, NativeTransform):
