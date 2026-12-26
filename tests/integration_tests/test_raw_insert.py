@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from clickhouse_connect.driver import Client
+from clickhouse_connect.driver.exceptions import DatabaseError
 
 pytestmark = pytest.mark.http_only("Raw inserts are unavailable over TCP")
 
@@ -40,3 +41,18 @@ def test_raw_insert_compression(param_client: Client, call, table_context: Calla
         res = call(param_client.query, "SELECT count() as count, sum(rating) as rating, max(year) as year FROM test_gzip_movies").first_item
         assert res["count"] == 248
         assert res["year"] == 2022
+
+
+def test_raw_insert_generator_raises_server_error(param_client: Client, call, client_mode):
+    def chunks():
+        for start in range(0, 400000, 10000):
+            yield "".join(f"{value}\n" for value in range(start, start + 10000)).encode()
+
+    async def async_chunks():
+        for chunk in chunks():
+            yield chunk
+
+    body = async_chunks() if client_mode == "async" else chunks()
+    # The server answers before it has read the whole body only when it will close the connection.
+    with pytest.raises(DatabaseError, match="UNKNOWN_TABLE"):
+        call(param_client.raw_insert, "missing_table", ["x"], body, fmt="CSV", transport_settings={"Connection": "close"})

@@ -1,5 +1,7 @@
 import asyncio
 import contextlib
+import socket
+import threading
 from email import policy
 from email.parser import BytesParser
 from types import SimpleNamespace
@@ -30,7 +32,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
 )
 from clickhouse_connect.driver._backend.models import Capabilities, QueryRuntime
 from clickhouse_connect.driver.binding import MAX_FORM_QUERY_BYTES, MAX_URL_BIND_PARAM_LENGTH
-from clickhouse_connect.driver.exceptions import InternalError, OperationalError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DatabaseError, InternalError, OperationalError, ProgrammingError
 from tests.helpers import run_in_new_loop
 
 
@@ -1298,6 +1300,39 @@ async def test_insert_disconnect_during_response_body_raises(transport, path):
     finally:
         await close_live_backend(transport, backend)
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_async_raw_insert_raises_server_error_sent_before_body_end():
+    error = b"Code: 60. DB::Exception: Table default.target does not exist. (UNKNOWN_TABLE)"
+    answered = threading.Event()
+
+    def reject_insert(listener):
+        connection, _ = listener.accept()
+        with connection:
+            connection.recv(65536)
+            headers = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nX-ClickHouse-Exception-Code: 60\r\nContent-Length: %d\r\n\r\n"
+            connection.sendall(headers % len(error) + error)
+        answered.set()
+
+    async def chunks():
+        yield b"13\n"
+        # Block the event loop like a CPU-bound producer until the server has answered and closed.
+        assert answered.wait(5)
+        for _ in range(10):
+            yield b"79\n" * 10000
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        server = threading.Thread(target=reject_insert, args=(listener,), daemon=True)
+        server.start()
+        backend = make_live_backend("async", f"http://127.0.0.1:{listener.getsockname()[1]}")
+        try:
+            with pytest.raises(DatabaseError, match="UNKNOWN_TABLE"):
+                await backend.execute_raw_insert("target", None, chunks(), "TSV", None, QueryRuntime(), None)
+            await assert_async_connections_released(backend)
+        finally:
+            await close_live_backend("async", backend)
+            server.join(5)
 
 
 @pytest.mark.asyncio

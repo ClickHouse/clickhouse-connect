@@ -237,6 +237,17 @@ class _TCPConnector(aiohttp.TCPConnector):
             return await super()._create_connection(req, traces, timeout)
 
 
+async def _read_before_write(*_args: Any) -> None:
+    """Read any response that is already waiting before aiohttp writes the next body chunk.
+
+    A body that never suspends keeps the event loop from reading. If the server has answered and
+    closed the connection, the next write fails and aiohttp drops the unread response.
+    """
+    # asyncio resumes this coroutine before it runs the read callback of the same loop iteration.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+
 class HttpAsyncBackend:
     capabilities = Capabilities(native_async=True, sessions=True)
 
@@ -294,8 +305,11 @@ class HttpAsyncBackend:
 
     def _new_session(self) -> aiohttp.ClientSession:
         connector = _TCPConnector(**self.connector_kwargs)
+        trace_config = aiohttp.TraceConfig()
+        trace_config.on_request_chunk_sent.append(_read_before_write)
         return aiohttp.ClientSession(
             connector=connector,
+            trace_configs=[trace_config],
             timeout=self.timeout,
             headers=self.headers,
             trust_env=False,
