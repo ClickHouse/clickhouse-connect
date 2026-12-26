@@ -20,7 +20,7 @@ from clickhouse_connect.driver.binding import (
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, _close_async, dict_copy, empty_gen, get_rename_method
 from clickhouse_connect.driver.context import BaseQueryContext
 from clickhouse_connect.driver.ctypes import sql_scan as _c_sqlscan
-from clickhouse_connect.driver.exceptions import ProgrammingError, StreamClosedError
+from clickhouse_connect.driver.exceptions import ProgrammingError, StreamClosedError, StreamFailureError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.options import check_arrow
 from clickhouse_connect.driver.types import Closable, Matrix
@@ -558,10 +558,49 @@ def to_arrow(content: bytes):
     return reader.read_all()
 
 
-def to_arrow_batches(buffer: IOBase) -> StreamContext:
+# The server ends every ArrowStream response with this end-of-stream marker, also a response with no rows.
+ARROW_STREAM_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+
+
+class ArrowStreamTail:
+    """
+    File-like wrapper for an ArrowStream response that remembers its last two reads.
+
+    The pyarrow stream reader ends with no error when the input stops after a complete message, so a response that
+    is cut at a record batch boundary looks like a complete result. `check_end` tells those apart by looking for the
+    end-of-stream marker. pyarrow reads the marker as its own two 4 byte reads, so comparing the last two reads, and not
+    just the last 8 bytes, keeps a record batch that happens to end with the same 8 bytes from passing as the marker.
+    """
+
+    def __init__(self, source):
+        self.source = source
+        self.last_reads: tuple[bytes, ...] = ()
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.source.read(size)
+        if data:
+            self.last_reads = (self.last_reads + (data,))[-2:]
+        return data
+
+    def check_end(self) -> None:
+        """Raise StreamFailureError if the response ended without the end-of-stream marker."""
+        if self.last_reads != (ARROW_STREAM_END[:4], ARROW_STREAM_END[4:]):
+            raise StreamFailureError("Arrow stream ended unexpectedly: the end-of-stream marker is missing")
+
+    def __getattr__(self, name: str):
+        return getattr(self.source, name)
+
+
+def arrow_stream_batches(source) -> Generator:
+    """Yield the record batches of an ArrowStream response and raise if the response was cut short."""
     pyarrow = check_arrow()
-    reader = pyarrow.ipc.open_stream(buffer)
-    return StreamContext(buffer, reader)
+    tracked = ArrowStreamTail(source)
+    yield from pyarrow.ipc.open_stream(tracked)
+    tracked.check_end()
+
+
+def to_arrow_batches(buffer: IOBase) -> StreamContext:
+    return StreamContext(buffer, arrow_stream_batches(buffer))
 
 
 def arrow_buffer(table, compression: str | None = None) -> tuple[Sequence[str], bytes | BinaryIO]:
