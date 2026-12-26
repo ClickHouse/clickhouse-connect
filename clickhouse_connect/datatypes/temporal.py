@@ -651,7 +651,13 @@ class TimeBase(ClickHouseType, registered=False):
         if fmt == "string":
             return "00:00:00"
         if ctx.use_numpy:
-            return options.np.array(["NaT"], dtype=self.np_type)[0]
+            try:
+                np_type = self.np_type
+            except ProgrammingError:
+                # Time64 with a scale NumPy has no unit for. The generic
+                # NaT is deprecated, so fall back to the seconds unit Time uses.
+                return options.np.timedelta64("NaT", "s")
+            return options.np.array(["NaT"], dtype=np_type)[0]
 
         return timedelta(0)
 

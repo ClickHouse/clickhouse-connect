@@ -542,3 +542,15 @@ def test_time_numpy_null_keeps_column_unit(type_name, unit):
 
     assert np.isnat(null)
     assert null.dtype == np.dtype(f"timedelta64[{unit}]")
+
+@pytest.mark.parametrize("scale", [1, 2, 4, 5, 7, 8])
+def test_time64_numpy_null_with_scale_numpy_lacks(scale):
+    ch_type = get_from_name(f"Time64({scale})")
+    ctx = QueryContext(use_numpy=True, use_none=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        null = ch_type._active_null(ctx)  # pylint: disable=protected-access
+
+    assert np.isnat(null)
+    assert null.dtype == np.dtype("timedelta64[s]")
