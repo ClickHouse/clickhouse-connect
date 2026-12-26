@@ -70,3 +70,24 @@ def test_values_cte_wraps_table_function_in_select():
 
     assert "WITH `input_rows`(`id`) AS" in sql
     assert "(SELECT * FROM VALUES('id Int32', (17), (29)))" in sql
+
+
+@pytest.mark.parametrize(
+    "column_name, structure",
+    [
+        ("test id", "`test id` Int32"),
+        ("a,b", "`a,b` Int32"),
+        ("f(x)", "`f(x)` Int32"),
+        ("\u00e9", "`\u00e9` Int32"),
+        ("a`b", "`a\\\\`b` Int32"),
+        ("1st", "`1st` Int32"),
+        ("id", "id Int32"),
+        ("_id2", "_id2 Int32"),
+    ],
+)
+def test_values_back_quotes_column_names_that_need_it(column_name, structure):
+    values_clause = db.values(db.column(column_name, db.Integer), name="v").data([(42,)])
+
+    sql = compile_query(db.select(values_clause))
+
+    assert f"FROM VALUES('{structure}', (42)) AS `v`" in sql
