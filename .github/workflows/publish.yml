@@ -93,6 +93,36 @@ jobs:
           name: build-aarch64-pypy
           path: ./wheelhouse/*.whl
 
+  build_riscv64_manylinux_wheels:
+    name: Build riscv64 manylinux wheels
+    runs-on: ubuntu-24.04-riscv
+    env:
+      CIBW_ARCHS_LINUX: riscv64
+      CIBW_SKIP: '*-musllinux* cp39-*'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build wheels
+        uses: pypa/cibuildwheel@b3395e271a35f73dad77f21802abe9b986dfe299 # v4.3.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-riscv64-manylinux
+          path: ./wheelhouse/*.whl
+
+  build_riscv64_musllinux_wheels:
+    name: Build riscv64 musllinux wheels
+    runs-on: ubuntu-24.04-riscv
+    env:
+      CIBW_ARCHS_LINUX: riscv64
+      CIBW_SKIP: '*-manylinux* cp39-*'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build wheels
+        uses: pypa/cibuildwheel@b3395e271a35f73dad77f21802abe9b986dfe299 # v4.3.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-riscv64-musllinux
+          path: ./wheelhouse/*.whl
+
   build_macos_wheels:
     name: Build wheels on macos
     runs-on: macos-15
@@ -153,6 +183,8 @@ jobs:
       - build_aarch64_musllinux_wheels
       - build_aarch64_manylinux_wheels
       - build_aarch64_pypy_wheels
+      - build_riscv64_musllinux_wheels
+      - build_riscv64_manylinux_wheels
     name: Assemble sdist and wheels
     runs-on: ubuntu-26.04
     if: ${{ inputs.publish_type != 'build' }}
