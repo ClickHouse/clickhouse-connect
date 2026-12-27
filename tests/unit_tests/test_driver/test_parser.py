@@ -21,6 +21,8 @@ def test_parse_callable():
     )
     assert parse_callable("JSON(`a)b` UInt32)") == ("JSON", ("`a)b` UInt32",), "")
     assert parse_callable("JSON(`a``(b` UInt32)") == ("JSON", ("`a``(b` UInt32",), "")
+    assert parse_callable("Tuple(col 0, other 1)") == ("Tuple", ("col 0", "other 1"), "")
+    assert parse_callable("Enum8('a' = 0, 'b' = 1)") == ("Enum8", ("'a'= 0", "'b'= 1"), "")
 
 
 @pytest.mark.parametrize("separator", ["\t", "\n", "\r\n"])
