@@ -245,6 +245,30 @@ def dict_copy(source: dict | None = None, update: dict | None = None) -> dict:
     return copy
 
 
+def dict_copy_ci(source: dict | None = None, update: dict | None = None) -> dict:
+    """Case-insensitive copy/update merge for HTTP headers.
+
+    HTTP header names are case-insensitive, so a custom header such as ``user-agent`` must
+    replace ``User-Agent`` rather than being sent as a second, duplicate header line (the
+    server uses the first line it sees). ``update`` keys therefore displace any ``source``
+    key that matches case-insensitively.
+    """
+    copy = source.copy() if source else {}
+    if update:
+        lower_to_key = {str(k).lower(): k for k in copy}
+        for key, value in update.items():
+            low = str(key).lower()
+            existing = lower_to_key.get(low)
+            if existing is not None:
+                # Preserve the source's key casing; only the value is overridden.
+                copy[existing] = value
+                lower_to_key[low] = existing
+            else:
+                copy[key] = value
+                lower_to_key[low] = key
+    return copy
+
+
 def dict_add(source: dict, key: str, value: Any) -> dict:
     if value is not None:
         source[key] = value
