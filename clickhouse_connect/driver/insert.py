@@ -200,6 +200,10 @@ class InsertContext(BaseQueryContext):
                     raise
                 # Time64 scales with no NumPy equivalent insert through the object path
                 np_type = "O"
+            if ch_type.python_type is bool and not ch_type.nullable and df_col.hasnans:
+                # NaN is truthy and pd.NA has no truth value, so replace missing values here
+                data.append(df_col.to_numpy(dtype=object, na_value=False))
+                continue
             if ch_type.python_type is int:
                 if not ch_type.nullable and ch_type.byte_size <= 8 and d_type_kind in ("f", "i", "u") and df_col.hasnans:
                     df_col = df_col.fillna(0)
@@ -213,7 +217,14 @@ class InsertContext(BaseQueryContext):
                     data.append([0.0 if value is None or value != value else value for value in df_col])
                     continue
                 if d_type_kind == "f":
-                    df_col = df_col.round().astype(ch_type.base_type)
+                    df_col = df_col.round()
+                    if ch_type.byte_size > 8:
+                        # pandas has no 128-bit or 256-bit integer dtype
+                        data.append([None if options.pd.isna(value) else int(value) for value in df_col])
+                        continue
+                    # base_type is not a pandas dtype name for Interval columns
+                    int_kind = "UInt" if options.np.dtype(np_type).kind == "u" else "Int"
+                    df_col = df_col.astype(f"{int_kind}{ch_type.byte_size * 8}")
                 elif d_type_kind in ("i", "u") and not df_col.hasnans:
                     data.append(df_col.to_list())
                     continue

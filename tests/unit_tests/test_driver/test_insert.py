@@ -101,6 +101,57 @@ def test_convert_pandas_nullable_simple_aggregate(type_name, dtype):
     assert type(column[0]) is (float if "Float64" in type_name else int)
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64", "Float64"])
+@pytest.mark.parametrize(
+    "type_name,missing",
+    [
+        ("IntervalDay", 0),
+        ("Nullable(IntervalDay)", None),
+        ("Int128", None),
+        ("Nullable(Int128)", None),
+        ("Nullable(UInt128)", None),
+        ("Nullable(Int256)", None),
+        ("Nullable(UInt256)", None),
+    ],
+)
+def test_convert_pandas_float_to_integer_types(dtype, type_name, missing):
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"value": pd.Series([13, None, 78.6], dtype=dtype)})
+    original = source.copy(deep=True)
+    ctx = InsertContext("fake_table", ["value"], [get_from_name(type_name)], source)
+
+    column = list(ctx._block_columns[0])
+    assert column == [13, missing, 79]
+    assert not any(isinstance(value, float) for value in column)
+    pd.testing.assert_frame_equal(source, original)
+
+
+@pytest.mark.parametrize("type_name", ["Bool", "SimpleAggregateFunction(max, Bool)", "Nullable(Bool)"])
+@pytest.mark.parametrize(
+    "values,dtype",
+    [
+        ([True, None, False], "object"),
+        ([True, float("nan"), False], "object"),
+        ([True, None, False], "boolean"),
+        ([True, None, False], "category"),
+        ([1, None, 0], "float64"),
+        ([1, None, 0], "Int64"),
+    ],
+)
+def test_convert_pandas_bool_missing_values(type_name, values, dtype):
+    pd = pytest.importorskip("pandas")
+    source = pd.DataFrame({"value": pd.Series(values, dtype=dtype)})
+    original = source.copy(deep=True)
+    ch_type = get_from_name(type_name)
+    ctx = InsertContext("fake_table", ["value"], [ch_type], source)
+
+    dest = bytearray()
+    ch_type.write_column(ctx._block_columns[0], dest, ctx)
+    null_map = b"\x00\x01\x00" if ch_type.nullable else b""
+    assert bytes(dest) == null_map + b"\x01\x00\x00"
+    pd.testing.assert_frame_equal(source, original)
+
+
 @pytest.mark.parametrize("type_name", ["Int128", "UInt128", "Int256", "UInt256"])
 def test_convert_pandas_wide_integer_keeps_missing(type_name):
     pd = pytest.importorskip("pandas")
