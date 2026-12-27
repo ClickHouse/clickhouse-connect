@@ -118,19 +118,19 @@ def test_pandas_integer_missing_defaults(param_client, call, table_context, dtyp
 
 
 @pytest.mark.parametrize(
-    "type_name,missing",
+    "type_name,first,missing",
     [
-        ("Nullable(Int128)", None),
-        ("Nullable(UInt256)", None),
-        ("IntervalDay", 0),
+        ("Nullable(Int128)", 2**80, None),
+        ("Nullable(UInt256)", 2**80, None),
+        ("IntervalDay", 13, 0),
     ],
 )
-def test_pandas_float_to_integer_types(param_client, call, table_context, type_name, missing):
-    source = pd.DataFrame({"id": [0, 1, 2], "value": [13.0, None, 79.0]})
+def test_pandas_float_to_integer_types(param_client, call, table_context, type_name, first, missing):
+    source = pd.DataFrame({"id": [0, 1, 2], "value": [float(first), None, 79.0]})
     with table_context("test_pandas_float_to_integer_types", ["id UInt8", f"value {type_name}"]):
         call(param_client.insert_df, "test_pandas_float_to_integer_types", source)
         rows = call(param_client.query, "SELECT value FROM test_pandas_float_to_integer_types ORDER BY id").result_rows
-        assert rows == [(13,), (missing,), (79,)]
+        assert rows == [(first,), (missing,), (79,)]
 
 
 @pytest.mark.parametrize("dtype", ["object", "boolean"])
