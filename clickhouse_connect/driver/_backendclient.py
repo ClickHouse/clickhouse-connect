@@ -88,12 +88,6 @@ class SyncBackendClient(Client):
         runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         threaded = self._transform.threaded_insert
         active_source = None
-        # Build synchronously so codec refusals and probe failures raise before sending the insert request.
-        block_gen: Iterator[bytes] = self._transform.build_insert(context)
-        if threaded:
-            active_source = _SyncStreamingInsertSource(transform=self._transform, context=context, block_gen=block_gen)
-            active_source.start_producer()
-            block_gen = active_source.gen
 
         def rebuild_block_gen():
             nonlocal active_source
@@ -106,8 +100,10 @@ class SyncBackendClient(Client):
             context.insert_exception = None
             if active_source is not None:
                 active_source.close(timeout=None)
-                if active_source.abort is not None:
-                    raise active_source.abort
+                abort = active_source.abort
+                active_source = None
+                if abort is not None:
+                    raise abort
             context.current_row = 0
             context.current_block = 0
             rebuilt = self._transform.build_insert(context)
@@ -118,6 +114,12 @@ class SyncBackendClient(Client):
             return rebuilt
 
         try:
+            # Build synchronously so codec refusals and probe failures raise before sending the insert request.
+            block_gen: Iterator[bytes] = self._transform.build_insert(context)
+            if threaded:
+                active_source = _SyncStreamingInsertSource(transform=self._transform, context=context, block_gen=block_gen)
+                active_source.start_producer()
+                block_gen = active_source.gen
             summary = self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen)
         finally:
             if active_source is not None:

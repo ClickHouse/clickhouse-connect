@@ -548,12 +548,15 @@ class TestHttpClientInsert:
                 common.set_setting("naive_datetime_insert", prev_setting)
 
         assert requests_sent == []
+        assert context.empty
+        assert context.data is None
         assert context.insert_exception is None
         assert probe_calls == ([0] if probe_error is not None else [])
 
     def test_rust_codec_retry_refusal_does_not_start_producer(self):
         builds = []
         started = []
+        closes = []
 
         class FailOnRetryTransform:
             threaded_insert = True
@@ -568,14 +571,17 @@ class TestHttpClientInsert:
         class RetryBackend:
             def execute_data_insert(self, context, runtime, body, retry_body):
                 assert next(body) == b"first"
-                with pytest.raises(ValueError, match="retry probe failure"):
-                    retry_body()
+                retry_body()
                 return {}
 
         class CountingSource(_SyncStreamingInsertSource):
             def start_producer(self):
                 started.append(1)
                 super().start_producer()
+
+            def close(self, timeout=1.0):
+                closes.append(timeout)
+                super().close(timeout=timeout)
 
         client = object.__new__(HttpClient)
         client.database = None
@@ -584,11 +590,60 @@ class TestHttpClientInsert:
         client._validate_settings = Mock(return_value={})
         client._backend = RetryBackend()
 
+        context = _MockInsertContext({})
         with patch("clickhouse_connect.driver._backendclient._SyncStreamingInsertSource", CountingSource):
-            client.data_insert(_MockInsertContext({}))
+            with pytest.raises(ValueError, match="retry probe failure"):
+                client.data_insert(context)
 
         assert builds == [1, 1]
         assert started == [1]
+        assert closes.count(None) == 1
+        assert context.data is None
+        assert context.insert_exception is None
+
+    def test_rust_codec_refusal_clears_reusable_context(self, monkeypatch):
+        should_fail = True
+
+        class FakeCore:
+            @staticmethod
+            def encode_native_block(_names, _types, _cols, _row_count, _prefix, **_kwargs):
+                if should_fail:
+                    raise ValueError("bad probe type")
+                return b"rust_block"
+
+        monkeypatch.setitem(sys.modules, "_ch_core", FakeCore)
+        requests_sent = []
+
+        def execute_data_insert(_context, _runtime, body, _retry_body):
+            requests_sent.append(list(body))
+            return {}
+
+        client = object.__new__(HttpClient)
+        client.database = "default"
+        client.write_compression = None
+        client._transform = _RustNativeTransform(strict=False)
+        client._validate_settings = Mock(return_value={})
+        client._validate_insert_variant_order = Mock()
+        client._backend = Mock()
+        client._backend.execute_data_insert.side_effect = execute_data_insert
+
+        context = InsertContext("t", ["col"], [get_from_name("UInt64")], [(13,)])
+        with pytest.raises(ValueError, match="bad probe type"):
+            client.insert(context=context)
+
+        assert requests_sent == []
+        assert context.empty
+        assert context.data is None
+        assert context.insert_exception is None
+
+        should_fail = False
+        result = client.insert(data=[(79,)], context=context)
+
+        assert isinstance(result, QuerySummary)
+        assert requests_sent == [[b"rust_block"]]
+        assert context.empty
+        assert context.data is None
+        assert context.insert_exception is None
 
 
 class TestAsyncClientInsert:
