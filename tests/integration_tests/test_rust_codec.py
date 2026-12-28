@@ -2697,7 +2697,7 @@ def test_rust_codec_multi_point_round_trip_parity(client_factory, call, client_m
         call(python_client.command, f"DROP TABLE IF EXISTS {python_table}")
 
 
-def test_rust_codec_geometry_round_trip_parity(client_factory, call, client_mode):
+def test_rust_codec_geometry_round_trip_parity(client_factory, call, client_mode, test_config):
     probe = client_factory(native_codec="python")
     try:
         resolved_type = call(probe.command, "SELECT toTypeName(defaultValueOfTypeName('Geometry'))")
@@ -2749,6 +2749,17 @@ def test_rust_codec_geometry_round_trip_parity(client_factory, call, client_mode
         call(client.insert, table, rows, column_names=["id", "g"])
 
     try:
+        if test_config.interface in ("tcp", "tcps") and python_client.min_version("27.1"):
+            with pytest.raises(NotSupportedError, match="TCP interface does not support Geometry inserts on ClickHouse 27.1 or later"):
+                create_and_insert(rust_client, rust_table)
+            return
+        if python_client.min_version("27.1"):
+            with pytest.raises(
+                NotSupportedError,
+                match=r'native_codec="rust_strict" does not support Geometry on ClickHouse 27\.1 or later',
+            ):
+                create_and_insert(rust_client, rust_table)
+            return
         create_and_insert(rust_client, rust_table)
         assert call(rust_client.query, f"SELECT * FROM {rust_table} ORDER BY id").result_rows == expected
         assert call(python_client.query, f"SELECT * FROM {rust_table} ORDER BY id").result_rows == expected

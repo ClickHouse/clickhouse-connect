@@ -2,8 +2,9 @@ from collections.abc import Collection, Sequence
 from typing import Any
 
 from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs, _writing_geometry_collection
+from clickhouse_connect.datatypes.container import Array
 from clickhouse_connect.datatypes.dynamic import Variant, VariantState, read_variant_column
-from clickhouse_connect.datatypes.registry import _get_client_type, get_from_name
+from clickhouse_connect.datatypes.registry import _building_server_type_name, get_from_name
 from clickhouse_connect.driver.common import write_uint64
 from clickhouse_connect.driver.context import BaseQueryContext
 from clickhouse_connect.driver.insert import InsertContext
@@ -138,6 +139,36 @@ class MultiPoint(Ring):
     pass
 
 
+class _GeometryCollectionVariant(Variant, registered=False):
+    @classmethod
+    def read_format(cls, ctx: BaseQueryContext) -> str:
+        return Geometry.read_format(ctx)
+
+
+class _GeometryCollection(ClickHouseType, registered=False):
+    base_type = "GeometryCollection"
+    python_type = None
+
+    def __init__(self, type_def: TypeDef, physical_type: ClickHouseType):
+        super().__init__(type_def)
+        self._physical_type = physical_type
+
+    def read_column_prefix(self, source: ByteSource, ctx: QueryContext):
+        return self._physical_type.read_column_prefix(source, ctx)
+
+    def read_column_data(self, source: ByteSource, num_rows: int, ctx: QueryContext, read_state: Any) -> Sequence:
+        return self._physical_type.read_column_data(source, num_rows, ctx, read_state)
+
+    def write_column_prefix(self, dest: bytearray):
+        self._physical_type.write_column_prefix(dest)
+
+    def write_column_data(self, column: Sequence, dest: bytearray, ctx: InsertContext):
+        self._physical_type.write_column_data(column, dest, ctx)
+
+    def _data_size(self, sample: Collection) -> int:
+        return self._physical_type._data_size(sample)
+
+
 class Geometry(Variant):
     """ClickHouse Geometry with its fixed Native discriminator order."""
 
@@ -153,13 +184,30 @@ class Geometry(Variant):
         "Ring",
         "MultiPoint",
     )
-    _collection_type_name = "Array(Variant(LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon))"
+    _collection_member_names = (
+        "LineString",
+        "MultiLineString",
+        "MultiPoint",
+        "MultiPolygon",
+        "Point",
+        "Polygon",
+    )
 
     def __init__(self, type_def: TypeDef):
         ClickHouseType.__init__(self, type_def)
         self._insert_name = self.name
         self.element_types = [get_from_name(name) for name in self._alternative_names]
-        self._collection_element = _get_client_type(self._collection_type_name)
+        token = _building_server_type_name.set(None)
+        try:
+            inner_variant = _GeometryCollectionVariant(TypeDef((), (), self._collection_member_names))
+        finally:
+            _building_server_type_name.reset(token)
+        collection_array = Array.__new__(Array)
+        ClickHouseType.__init__(collection_array, TypeDef((), (), (inner_variant.name,)))
+        collection_array.element_type = inner_variant
+        collection_array._name_suffix = f"({inner_variant.name})"
+        collection_array._insert_name = f"Array({inner_variant.insert_name})"
+        self._collection_element = _GeometryCollection(TypeDef(), collection_array)
         self._element_types_with_collection = [*self.element_types, self._collection_element]
         self._build_dispatch()
 

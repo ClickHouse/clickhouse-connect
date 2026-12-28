@@ -2,6 +2,7 @@ import decimal
 import struct
 from datetime import date, datetime, timezone
 from ipaddress import IPv4Address
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import numpy as np
@@ -9,15 +10,20 @@ import pytest
 from clickhouse_connect.driverc.buffer import ResponseBuffer as CResponseBuffer
 
 from clickhouse_connect.datatypes import registry
-from clickhouse_connect.datatypes.dynamic import typed_variant
+from clickhouse_connect.datatypes.base import ch_read_formats, type_map
+from clickhouse_connect.datatypes.dynamic import TypedVariant, typed_variant
+from clickhouse_connect.datatypes.format import set_read_format
 from clickhouse_connect.driver import ctypes
 from clickhouse_connect.driver._backend.models import ServerInfo
 from clickhouse_connect.driver._backend.orchestration import InitializationResult
+from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
+from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import DataError, InternalError, NotSupportedError
 from clickhouse_connect.driver.httpclient import HttpClient
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
+from clickhouse_connect.driver.summary import QuerySummary
 from clickhouse_connect.driver.transform import NativeTransform
 from tests.helpers import bytes_source, native_insert_block
 from tests.unit_tests.test_driver.binary import NESTED_BINARY
@@ -277,7 +283,6 @@ def test_geometry_unknown_discriminator_is_data_error(buffer_cls):
 
 @pytest.mark.parametrize("buffer_cls", [CResponseBuffer, PyResponseBuffer], ids=["cython", "python"])
 def test_geometry_ch_27_1_prefix_and_collection(buffer_cls):
-    collection_type_name = "Array(Variant(LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon))"
     point_body = b"".join(
         [
             struct.pack("<QQ", 0, 0),
@@ -286,6 +291,11 @@ def test_geometry_ch_27_1_prefix_and_collection(buffer_cls):
         ]
     )
     geometry_type = registry.get_from_name("Geometry")
+    assert len(geometry_type._alternative_names) == 7
+    assert "GeometryCollection" not in type_map
+    assert "_GeometryCollection" not in type_map
+    assert "_GeometryCollectionVariant" not in type_map
+
     ctx_27_1 = QueryContext()
     ctx_27_1._has_geometry_collection = True
     assert geometry_type.read_column(bytes_source(point_body, cls=buffer_cls), 1, ctx_27_1) == [(13.0, 79.0)]
@@ -295,24 +305,62 @@ def test_geometry_ch_27_1_prefix_and_collection(buffer_cls):
     collection_body = b"".join(
         [
             struct.pack("<QQ", 0, 0),  # outer Geometry prefix + inner GeometryCollection Variant prefix
-            bytes([3, 7, 255]),  # Point, GeometryCollection, NULL
+            bytes([3, 7, 7, 255]),  # Point, mixed GeometryCollection, empty GeometryCollection, NULL
             struct.pack("<dd", 13.0, 79.0),  # outer Point
-            struct.pack("<Q", 3),  # Array offset: 3 elements in the collection
+            struct.pack("<QQ", 3, 3),  # Array offsets: 3 elements, then 0 elements
             bytes([4, 0, 255]),  # inner discriminators: Point, LineString, NULL
             struct.pack("<Q2d2d", 2, 17.0, 18.0, 27.0, 28.0),  # inner LineString (disc 0)
             struct.pack("<dd", 31.0, 41.0),  # inner Point (disc 4)
         ]
     )
-    expected = [(13.0, 79.0), [(31.0, 41.0), [(17.0, 27.0), (18.0, 28.0)], None], None]
-    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 3, ctx_27_1) == expected
+    expected = [(13.0, 79.0), [(31.0, 41.0), [(17.0, 27.0), (18.0, 28.0)], None], [], None]
+    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, ctx_27_1) == expected
 
-    typed_ctx = QueryContext(query_formats={"Geometry": "typed"})
-    typed_ctx._has_geometry_collection = True
-    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 3, typed_ctx) == [
+    # Variant format settings must not affect Geometry or GeometryCollection contents.
+    variant_typed_ctx = QueryContext(query_formats={"Variant": "typed"})
+    variant_typed_ctx._has_geometry_collection = True
+    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, variant_typed_ctx) == expected
+
+    variant_col_typed_ctx = QueryContext(column_formats={"g": {"Variant": "typed"}})
+    variant_col_typed_ctx.start_column("g")
+    variant_col_typed_ctx._has_geometry_collection = True
+    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, variant_col_typed_ctx) == expected
+
+    expected_typed = [
         typed_variant((13.0, 79.0), "Point"),
-        typed_variant([(31.0, 41.0), [(17.0, 27.0), (18.0, 28.0)], None], collection_type_name),
+        TypedVariant(
+            [
+                typed_variant((31.0, 41.0), "Point"),
+                typed_variant([(17.0, 27.0), (18.0, 28.0)], "LineString"),
+                None,
+            ],
+            "GeometryCollection",
+        ),
+        TypedVariant([], "GeometryCollection"),
         None,
     ]
+    typed_ctx = QueryContext(query_formats={"Geometry": "typed"})
+    typed_ctx._has_geometry_collection = True
+    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, typed_ctx) == expected_typed
+
+    geom_col_typed_ctx = QueryContext(column_formats={"g": {"Geometry": "typed"}})
+    geom_col_typed_ctx.start_column("g")
+    geom_col_typed_ctx._has_geometry_collection = True
+    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, geom_col_typed_ctx) == expected_typed
+
+    # Global read formats must also stay isolated under the Geometry key.
+    read_snapshot = dict(ch_read_formats)
+    try:
+        set_read_format("Variant", "typed")
+        assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, ctx_27_1) == expected
+        set_read_format("Geometry", "typed")
+        assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, ctx_27_1) == expected_typed
+        native_override_ctx = QueryContext(query_formats={"Geometry": "native"})
+        native_override_ctx._has_geometry_collection = True
+        assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 4, native_override_ctx) == expected
+    finally:
+        ch_read_formats.clear()
+        ch_read_formats.update(read_snapshot)
 
     # Write with 27.1 emits the 16-byte prefix (outer + inner Variant) for Point.
     insert_ctx_27_1 = InsertContext("", [], [])
@@ -329,6 +377,15 @@ def test_geometry_ch_27_1_prefix_and_collection(buffer_cls):
     # Plain Python lists must not auto-dispatch to GeometryCollection.
     with pytest.raises(DataError, match="Cannot map Python type list"):
         geometry_type.write_column([[(13.0, 79.0)]], bytearray(), insert_ctx_27_1)
+
+    # Constructing Geometry while _building_server_type_name is active must keep the inner Variant order.
+    token = registry._building_server_type_name.set("Geometry")
+    try:
+        server_geometry = type(geometry_type)(geometry_type.type_def)
+    finally:
+        registry._building_server_type_name.reset(token)
+    assert server_geometry._collection_element.name == "GeometryCollection"
+    assert server_geometry.read_column(bytes_source(collection_body, cls=buffer_cls), 4, typed_ctx) == expected_typed
 
 
 @pytest.mark.parametrize(
@@ -365,6 +422,32 @@ def test_geometry_ch_27_1_containers(type_name, value, expected_body_suffix):
     assert ch_type.read_column(bytes_source(dest), len(value), query_ctx) == expected
 
 
+def _init_result(version: str) -> InitializationResult:
+    return InitializationResult(
+        server_info=ServerInfo(version, timezone.utc, {}),
+        client_setting_writes=(),
+        protocol_version=0,
+        timezone_dst_safe=True,
+        apply_server_timezone=False,
+        builtin_settings=frozenset(),
+    )
+
+
+def _geometry_insert_context() -> InsertContext:
+    return InsertContext(
+        "geo_test",
+        ["g"],
+        [registry.get_from_name("Geometry")],
+        data=[[typed_variant((13.0, 79.0), "Point")]],
+    )
+
+
+def _expected_geometry_block(has_collection: bool) -> bytes:
+    prefix = struct.pack("<QQ", 0, 0) if has_collection else struct.pack("<Q", 0)
+    # INSERT header + 1 col, 1 row, name "g", type "Geometry", prefix, disc 3 (Point), (13.0, 79.0)
+    return b"INSERT INTO geo_test (`g`) FORMAT Native\n\x01\x01\x01g\x08Geometry" + prefix + bytes([3]) + struct.pack("<dd", 13.0, 79.0)
+
+
 @pytest.mark.parametrize(
     "version, has_collection",
     [
@@ -376,15 +459,7 @@ def test_geometry_ch_27_1_containers(type_name, value, expected_body_suffix):
 )
 def test_geometry_collection_version_cutoff(version, has_collection):
     client = HttpClient.__new__(HttpClient)
-    init_result = InitializationResult(
-        server_info=ServerInfo(version, timezone.utc, {}),
-        client_setting_writes=(),
-        protocol_version=0,
-        timezone_dst_safe=True,
-        apply_server_timezone=False,
-        builtin_settings=frozenset(),
-    )
-    client._apply_init_result(init_result)
+    client._apply_init_result(_init_result(version))
     assert client._geometry_collection is has_collection
 
     ctx = client.create_query_context("SELECT 1")
@@ -395,6 +470,130 @@ def test_geometry_collection_version_cutoff(version, has_collection):
     other._has_geometry_collection = not has_collection
     copied = client.create_query_context("SELECT 1", context=other)
     assert copied._has_geometry_collection is has_collection
+
+
+@pytest.mark.parametrize(
+    "version, initial_flag, has_collection",
+    [
+        ("26.12.1.100", True, False),
+        ("27.1.1.2264", False, True),
+    ],
+)
+def test_http_data_insert_propagates_geometry_collection_flag(version, initial_flag, has_collection):
+    captured: dict[str, object] = {}
+    base_transform = NativeTransform()
+
+    class CapturingTransform(NativeTransform):
+        def build_insert(self, context, error_handler=None):
+            captured["transform_flag"] = context._has_geometry_collection
+            return base_transform.build_insert(context, error_handler)
+
+    def execute_data_insert(context, _runtime, block_gen, _rebuild_block_gen):
+        captured["backend_flag"] = context._has_geometry_collection
+        captured["payload"] = b"".join(block_gen)
+        return QuerySummary()
+
+    with patch.object(Client, "_init_common_settings", autospec=True):
+        client = HttpClient(
+            interface="http",
+            host="localhost",
+            port=8123,
+            username="default",
+            password="",
+            database="default",
+            compress=False,
+        )
+    client._apply_init_result(_init_result(version))
+    client._transform = CapturingTransform()
+    client._backend = Mock()
+    client._backend.execute_data_insert.side_effect = execute_data_insert
+
+    context = _geometry_insert_context()
+    context._has_geometry_collection = initial_flag
+    client.data_insert(context)
+
+    assert captured["transform_flag"] is has_collection
+    assert captured["backend_flag"] is has_collection
+    assert captured["payload"] == _expected_geometry_block(has_collection)
+
+    # Reuse the same InsertContext against a client with the opposite capability.
+    other_version = "26.12.1.100" if has_collection else "27.1.1.2264"
+    other_expected = not has_collection
+    with patch.object(Client, "_init_common_settings", autospec=True):
+        other_client = HttpClient(
+            interface="http",
+            host="localhost",
+            port=8123,
+            username="default",
+            password="",
+            database="default",
+            compress=False,
+        )
+    other_client._apply_init_result(_init_result(other_version))
+    other_client._transform = CapturingTransform()
+    other_client._backend = Mock()
+    other_client._backend.execute_data_insert.side_effect = execute_data_insert
+
+    captured.clear()
+    context.data = [[typed_variant((13.0, 79.0), "Point")]]
+    other_client.data_insert(context)
+
+    assert captured["transform_flag"] is other_expected
+    assert captured["backend_flag"] is other_expected
+    assert captured["payload"] == _expected_geometry_block(other_expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version, initial_flag, has_collection",
+    [
+        ("26.12.1.100", True, False),
+        ("27.1.1.2264", False, True),
+    ],
+)
+async def test_async_http_data_insert_propagates_geometry_collection_flag(version, initial_flag, has_collection):
+    captured: dict[str, object] = {}
+    base_transform = NativeTransform()
+
+    class CapturingTransform(NativeTransform):
+        def build_insert(self, context, error_handler=None):
+            captured["transform_flag"] = context._has_geometry_collection
+            return base_transform.build_insert(context, error_handler)
+
+    async def execute_data_insert(context, _runtime, block_gen, _rebuild_block_gen):
+        captured["backend_flag"] = context._has_geometry_collection
+        chunks = [chunk async for chunk in block_gen]
+        captured["payload"] = b"".join(chunks)
+        return QuerySummary()
+
+    client = AsyncClient(interface="http", host="localhost", port=8123)
+    client._apply_init_result(_init_result(version))
+    client._transform = CapturingTransform()
+    client._backend.execute_data_insert = AsyncMock(side_effect=execute_data_insert)
+
+    context = _geometry_insert_context()
+    context._has_geometry_collection = initial_flag
+    await client.data_insert(context)
+
+    assert captured["transform_flag"] is has_collection
+    assert captured["backend_flag"] is has_collection
+    assert captured["payload"] == _expected_geometry_block(has_collection)
+
+    # Reuse the same InsertContext against a client with the opposite capability.
+    other_version = "26.12.1.100" if has_collection else "27.1.1.2264"
+    other_expected = not has_collection
+    other_client = AsyncClient(interface="http", host="localhost", port=8123)
+    other_client._apply_init_result(_init_result(other_version))
+    other_client._transform = CapturingTransform()
+    other_client._backend.execute_data_insert = AsyncMock(side_effect=execute_data_insert)
+
+    captured.clear()
+    context.data = [[typed_variant((13.0, 79.0), "Point")]]
+    await other_client.data_insert(context)
+
+    assert captured["transform_flag"] is other_expected
+    assert captured["backend_flag"] is other_expected
+    assert captured["payload"] == _expected_geometry_block(other_expected)
 
 
 @pytest.mark.parametrize("buffer_cls", [CResponseBuffer, PyResponseBuffer], ids=["cython", "python"])

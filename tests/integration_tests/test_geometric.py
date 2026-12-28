@@ -2,10 +2,10 @@ from collections.abc import Callable
 
 import pytest
 
-from clickhouse_connect.datatypes.dynamic import typed_variant
+from clickhouse_connect.datatypes.dynamic import TypedVariant, typed_variant
 from clickhouse_connect.datatypes.geometric import Geometry
 from clickhouse_connect.driver import AsyncClient, Client
-from clickhouse_connect.driver.exceptions import DatabaseError, DataError
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError, NotSupportedError
 from clickhouse_connect.driver.parser import parse_callable
 from tests.integration_tests.conftest import nullable_tuple_settings, supports_multi_point
 
@@ -158,7 +158,7 @@ def test_multi_point_python_codec_round_trip(client_factory, call, client_mode):
         call(client.command, f"DROP TABLE IF EXISTS {table}")
 
 
-def test_geometry_python_codec_round_trip(client_factory, call, client_mode):
+def test_geometry_python_codec_round_trip(client_factory, call, client_mode, test_config):
     client = client_factory(native_codec="python")
     _require_geometry(client, call)
     table = f"geometry_python_codec_{client_mode}"
@@ -194,9 +194,75 @@ def test_geometry_python_codec_round_trip(client_factory, call, client_mode):
     try:
         call(client.command, f"DROP TABLE IF EXISTS {table}")
         call(client.command, f"CREATE TABLE {table} ({schema}) ENGINE MergeTree ORDER BY id")
+        if test_config.interface in ("tcp", "tcps") and client.min_version("27.1"):
+            with pytest.raises(NotSupportedError, match="TCP interface does not support Geometry inserts on ClickHouse 27.1 or later"):
+                call(client.insert, table, rows, column_names=["id", "g", "a", "t", "at", "m"])
+            return
         call(client.insert, table, rows, column_names=["id", "g", "a", "t", "at", "m"])
         result = call(client.query, f"SELECT * FROM {table} ORDER BY id").result_rows
         assert result == expected
+    finally:
+        call(client.command, f"DROP TABLE IF EXISTS {table}")
+
+
+def test_geometry_collection_python_codec_read(client_factory, call, client_mode, test_config):
+    if test_config.interface in ("tcp", "tcps"):
+        pytest.skip("GeometryCollection HTTP read test runs on the HTTP interface")
+    client = client_factory(native_codec="python")
+    _require_geometry(client, call)
+    if not client.min_version("27.1"):
+        pytest.skip(f"GeometryCollection requires ClickHouse 27.1+, got {client.server_version}")
+    table = f"geometry_collection_python_codec_{client_mode}"
+    schema = "id UInt8, g Geometry, ag Array(Geometry), tail UInt8"
+    point_value = (13.0, 79.0)
+    mixed_value = [(31.0, 41.0), [(17.0, 27.0), (18.0, 28.0)]]
+    point_typed = typed_variant(point_value, "Point")
+    mixed_typed = TypedVariant(
+        [typed_variant((31.0, 41.0), "Point"), typed_variant([(17.0, 27.0), (18.0, 28.0)], "LineString")],
+        "GeometryCollection",
+    )
+    empty_typed = TypedVariant([], "GeometryCollection")
+    expected_native = [
+        (0, point_value, [point_value, mixed_value], 11),
+        (1, mixed_value, [[]], 22),
+        (2, [], [], 33),
+    ]
+    expected_typed = [
+        (0, point_typed, [point_typed, mixed_typed], 11),
+        (1, mixed_typed, [empty_typed], 22),
+        (2, empty_typed, [], 33),
+    ]
+
+    try:
+        call(client.command, f"DROP TABLE IF EXISTS {table}")
+        call(client.command, f"CREATE TABLE {table} ({schema}) ENGINE MergeTree ORDER BY id")
+        call(
+            client.command,
+            f"INSERT INTO {table} VALUES "
+            "(0, CAST(readWKT('POINT(13 79)'), 'Geometry'), "
+            "[CAST(readWKT('POINT(13 79)'), 'Geometry'), "
+            "CAST(readWKT('GEOMETRYCOLLECTION(POINT(31 41), LINESTRING(17 27, 18 28))'), 'Geometry')], 11), "
+            "(1, CAST(readWKT('GEOMETRYCOLLECTION(POINT(31 41), LINESTRING(17 27, 18 28))'), 'Geometry'), "
+            "[CAST(readWKT('GEOMETRYCOLLECTION EMPTY'), 'Geometry')], 22), "
+            "(2, CAST(readWKT('GEOMETRYCOLLECTION EMPTY'), 'Geometry'), [], 33)",
+        )
+        assert call(client.query, f"SELECT id, g, ag, tail FROM {table} ORDER BY id").result_rows == expected_native
+        assert (
+            call(
+                client.query,
+                f"SELECT id, g, ag, tail FROM {table} ORDER BY id",
+                query_formats={"Variant": "typed"},
+            ).result_rows
+            == expected_native
+        )
+        assert (
+            call(
+                client.query,
+                f"SELECT id, g, ag, tail FROM {table} ORDER BY id",
+                query_formats={"Geometry": "typed"},
+            ).result_rows
+            == expected_typed
+        )
     finally:
         call(client.command, f"DROP TABLE IF EXISTS {table}")
 
