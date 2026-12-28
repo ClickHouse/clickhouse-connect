@@ -61,6 +61,26 @@ def test_query_result_views_in_either_order(column_oriented, columns_first, bloc
     source.close.assert_called_once_with()
 
 
+@pytest.mark.parametrize("column_oriented", [False, True], ids=["row_oriented", "column_oriented"])
+@pytest.mark.parametrize(
+    "rows, expected_columns",
+    [
+        ([], [[], []]),
+        ([[13, "user_1"]], [[13], ["user_1"]]),
+        ([[13, "user_1"], [79, None]], [[13, 79], ["user_1", None]]),
+    ],
+    ids=["no_rows", "single_row", "multiple_rows"],
+)
+def test_materialized_result_rows_expose_columns(column_oriented, rows, expected_columns):
+    result = QueryResult(rows, column_names=("id", "name"), column_oriented=column_oriented)
+
+    assert result.result_rows == rows
+    assert result.result_columns == expected_columns
+    assert result.result_set == (expected_columns if column_oriented else rows)
+    assert result.row_count == len(rows)
+    result.close()
+
+
 @pytest.mark.parametrize("view", ["result_rows", "result_columns"])
 def test_query_result_closed_before_materialization(view):
     result = QueryResult(block_gen=(block for block in [[[13]]]), column_names=("id",))
