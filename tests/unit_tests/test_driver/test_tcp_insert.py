@@ -74,6 +74,31 @@ def test_tcp_client_prepare_insert_context_geometry_ch_27_1(client_cls, geometry
         assert context.protocol_revision == 54460
 
 
+@pytest.mark.parametrize("client_cls", [TcpClient, TcpAsyncClient])
+def test_tcp_client_insert_context_reusable_after_geometry_rejection(client_cls):
+    client = client_cls.__new__(client_cls)
+    client.protocol_version = 54460
+    client._geometry_collection = True
+    client._legacy_variant_names = False
+    context = InsertContext("geo", ["g"], [get_from_name("Geometry")])
+
+    def do_insert():
+        if client_cls is TcpAsyncClient:
+            return asyncio.run(client.insert(data=[(None,)], context=context))
+        return client.insert(data=[(None,)], context=context)
+
+    with pytest.raises(NotSupportedError, match="ClickHouse 27.1"):
+        do_insert()
+    assert context.empty
+    assert context.data is None
+
+    # A later reuse must not fail with ProgrammingError from stale context.data.
+    with pytest.raises(NotSupportedError, match="ClickHouse 27.1"):
+        do_insert()
+    assert context.empty
+    assert context.data is None
+
+
 def test_tcp_sync_backend_rejects_geometry_on_ch_27_1_before_io():
     backend = TcpSyncBackend.__new__(TcpSyncBackend)
     backend._geometry_collection = True
@@ -82,6 +107,8 @@ def test_tcp_sync_backend_rejects_geometry_on_ch_27_1_before_io():
     context = InsertContext("geo", ["g"], [get_from_name("Geometry")], data=[(None,)])
     with pytest.raises(NotSupportedError, match="ClickHouse 27.1"):
         backend.execute_data_insert(context, QueryRuntime(), iter([b"block"]), lambda: pytest.fail("Unexpected retry"))
+    assert context.empty
+    assert context.data is None
     assert backend._connection is None
     assert backend._active is None
 
@@ -101,5 +128,7 @@ def test_tcp_async_backend_rejects_geometry_on_ch_27_1_before_io():
             await backend.execute_data_insert(context, QueryRuntime(), body(), None)
 
     asyncio.run(run())
+    assert context.empty
+    assert context.data is None
     assert backend._connection is None
     assert backend._active is None

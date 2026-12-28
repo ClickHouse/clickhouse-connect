@@ -25,6 +25,7 @@ from clickhouse_connect.driver.rustcodec import _contains_geometry_type
 
 def check_geometry_insert(context: InsertContext, *, geometry_collection: bool) -> None:
     if geometry_collection and any(_contains_geometry_type(ch_type) for ch_type in context.column_types):
+        context.data = None
         raise NotSupportedError(
             "The TCP interface does not support Geometry inserts on ClickHouse 27.1 or later until "
             'clickhouse-connect-core supports the 8-member Geometry layout. Use the HTTP interface with native_codec="python" or "rust".'

@@ -284,7 +284,7 @@ def test_geometry_python_codec_rejects_ambiguous_values(client_factory, call, cl
 
 
 @pytest.mark.parametrize("point", [(13.0,), (13.0, 23.0, 79.0)])
-def test_geometry_python_codec_rejects_malformed_point(client_factory, call, client_mode, point):
+def test_geometry_python_codec_rejects_malformed_point(client_factory, call, client_mode, test_config, point):
     client = client_factory(native_codec="python")
     _require_geometry(client, call)
     table = f"geometry_python_codec_point_error_{client_mode}"
@@ -292,6 +292,10 @@ def test_geometry_python_codec_rejects_malformed_point(client_factory, call, cli
     try:
         call(client.command, f"DROP TABLE IF EXISTS {table}")
         call(client.command, f"CREATE TABLE {table} (id UInt8, g Geometry) ENGINE MergeTree ORDER BY id")
+        if test_config.interface in ("tcp", "tcps") and client.min_version("27.1"):
+            with pytest.raises(NotSupportedError, match="TCP interface does not support Geometry inserts on ClickHouse 27.1 or later"):
+                call(client.insert, table, [[0, typed_variant(point, "Point")]], column_names=["id", "g"])
+            return
         with pytest.raises(DataError, match=r"Tuple\(Float64, Float64\).*row 0"):
             call(client.insert, table, [[0, typed_variant(point, "Point")]], column_names=["id", "g"])
     finally:
