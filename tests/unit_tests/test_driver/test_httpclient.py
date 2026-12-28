@@ -2,7 +2,7 @@ import logging
 import sys
 import threading
 import zoneinfo
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -11,16 +11,20 @@ import pytest
 from urllib3.exceptions import HTTPError
 
 from clickhouse_connect import common
+from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver import create_async_client, create_client, rustcodec
 from clickhouse_connect.driver._backend.http_sync import HttpSyncBackend
 from clickhouse_connect.driver._backend.httpcommon import plan_data_insert_request
 from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.binding import _query_is_insert, _strip_trailing_semicolons
 from clickhouse_connect.driver.client import Client
-from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError, NotSupportedError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.httpclient import HttpClient, ex_header
+from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
+from clickhouse_connect.driver.rustcodec import _RustNativeTransform
+from clickhouse_connect.driver.streaming import _SyncStreamingInsertSource
 from clickhouse_connect.driver.summary import QuerySummary
 from tests.helpers import InsertAbort
 
@@ -367,7 +371,7 @@ class TestHttpClientInsert:
         class TrackingSource:
             instances = 0
 
-            def __init__(self, transform, context, maxsize=10):
+            def __init__(self, transform, context, maxsize=10, block_gen=None):
                 TrackingSource.instances += 1
                 self.index = TrackingSource.instances
                 self.context = context
@@ -445,6 +449,146 @@ class TestHttpClientInsert:
         assert exc.value is error
         assert builds == [1]
         assert context.insert_exception is None
+
+    @pytest.mark.parametrize(
+        ("case", "strict", "type_name", "row", "column_formats", "probe_error", "expected_exc"),
+        [
+            pytest.param("naive_datetime_server", True, "DateTime", (datetime(2025, 7, 15, 12, 0, 13),), None, None, NotSupportedError),
+            pytest.param("column_format", True, "UInt64", (13,), {"col": "string"}, None, NotSupportedError),
+            pytest.param("unsupported_type", True, "UInt64", (13,), None, NotImplementedError("unsupported"), NotSupportedError),
+            pytest.param(
+                "probe_value_error_rust",
+                False,
+                "Map(String, DateTime64(3, 'UTC'))",
+                ({"k": datetime(2025, 7, 15, 12, 0, 13)},),
+                None,
+                ValueError("bad probe type"),
+                ValueError,
+            ),
+            pytest.param(
+                "probe_value_error_strict",
+                True,
+                "Map(String, DateTime64(3, 'UTC'))",
+                ({"k": datetime(2025, 7, 15, 12, 0, 13)},),
+                None,
+                ValueError("bad probe type"),
+                ValueError,
+            ),
+        ],
+    )
+    def test_rust_codec_refusal_sends_no_http_request(
+        self, monkeypatch, case, strict, type_name, row, column_formats, probe_error, expected_exc
+    ):
+        probe_calls = []
+
+        class FakeCore:
+            @staticmethod
+            def encode_native_block(_names, _types, _cols, row_count, _prefix, **_kwargs):
+                probe_calls.append(row_count)
+                if probe_error is not None:
+                    raise probe_error
+                return b"rust_block"
+
+        monkeypatch.setitem(sys.modules, "_ch_core", FakeCore)
+        if case == "naive_datetime_server":
+            prev_setting = common.get_setting("naive_datetime_insert")
+            common.set_setting("naive_datetime_insert", "server")
+        else:
+            prev_setting = None
+
+        requests_sent = []
+
+        def fake_http_request(method, url, **kwargs):
+            # Mirror urllib3 sending HTTP request headers before consuming a streaming body generator.
+            requests_sent.append((method, url))
+            list(kwargs["body"])
+            return create_mock_response(status=200)
+
+        http_pool = Mock()
+        http_pool.request.side_effect = fake_http_request
+        http_pool.connection_pool_kw = {}
+        backend = object.__new__(HttpSyncBackend)
+        backend.http = http_pool
+        backend._base_url = "http://localhost:8123/"
+        backend.url = "http://localhost:8123"
+        backend.headers = {}
+        backend.params = {}
+        backend.timeout = 10
+        backend.http_retries = 0
+        backend.send_progress = False
+        backend.progress_interval = None
+        backend.autogenerate_query_id = False
+        backend.server_host_name = None
+        backend._active_session = None
+        backend.show_clickhouse_errors = True
+        backend.token_provider = None
+        backend.error_handler = Mock()
+
+        client = object.__new__(HttpClient)
+        client.database = "default"
+        client.write_compression = None
+        client._transform = _RustNativeTransform(strict=strict)
+        client._validate_settings = Mock(return_value={})
+        client._validate_insert_variant_order = Mock()
+        client._backend = backend
+
+        context = InsertContext(
+            "t",
+            ["col"],
+            [get_from_name(type_name)],
+            [row],
+            column_formats=column_formats,
+        )
+        try:
+            with patch("clickhouse_connect.driver._backend.http_sync.check_conn_expiration"):
+                with pytest.raises(expected_exc):
+                    client.data_insert(context)
+        finally:
+            if prev_setting is not None:
+                common.set_setting("naive_datetime_insert", prev_setting)
+
+        assert requests_sent == []
+        assert context.insert_exception is None
+        assert probe_calls == ([0] if probe_error is not None else [])
+
+    def test_rust_codec_retry_refusal_does_not_start_producer(self):
+        builds = []
+        started = []
+
+        class FailOnRetryTransform:
+            threaded_insert = True
+
+            @staticmethod
+            def build_insert(context, error_handler=None):
+                builds.append(1)
+                if len(builds) == 2:
+                    raise ValueError("retry probe failure")
+                return iter([b"first"])
+
+        class RetryBackend:
+            def execute_data_insert(self, context, runtime, body, retry_body):
+                assert next(body) == b"first"
+                with pytest.raises(ValueError, match="retry probe failure"):
+                    retry_body()
+                return {}
+
+        class CountingSource(_SyncStreamingInsertSource):
+            def start_producer(self):
+                started.append(1)
+                super().start_producer()
+
+        client = object.__new__(HttpClient)
+        client.database = None
+        client.write_compression = None
+        client._transform = FailOnRetryTransform()
+        client._validate_settings = Mock(return_value={})
+        client._backend = RetryBackend()
+
+        with patch("clickhouse_connect.driver._backendclient._SyncStreamingInsertSource", CountingSource):
+            client.data_insert(_MockInsertContext({}))
+
+        assert builds == [1, 1]
+        assert started == [1]
 
 
 class TestAsyncClientInsert:

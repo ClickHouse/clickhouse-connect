@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import io
 import logging
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from clickhouse_connect.driver._backend.httpcommon import _request_is_read_only, parse_command_body
@@ -88,12 +88,12 @@ class SyncBackendClient(Client):
         runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         threaded = self._transform.threaded_insert
         active_source = None
+        # Build synchronously so codec refusals and probe failures raise before sending the insert request.
+        block_gen: Iterator[bytes] = self._transform.build_insert(context)
         if threaded:
-            active_source = _SyncStreamingInsertSource(transform=self._transform, context=context)
+            active_source = _SyncStreamingInsertSource(transform=self._transform, context=context, block_gen=block_gen)
             active_source.start_producer()
             block_gen = active_source.gen
-        else:
-            block_gen = self._transform.build_insert(context)
 
         def rebuild_block_gen():
             nonlocal active_source
@@ -110,11 +110,12 @@ class SyncBackendClient(Client):
                     raise active_source.abort
             context.current_row = 0
             context.current_block = 0
+            rebuilt = self._transform.build_insert(context)
             if threaded:
-                active_source = _SyncStreamingInsertSource(transform=self._transform, context=context)
+                active_source = _SyncStreamingInsertSource(transform=self._transform, context=context, block_gen=rebuilt)
                 active_source.start_producer()
                 return active_source.gen
-            return self._transform.build_insert(context)
+            return rebuilt
 
         try:
             summary = self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen)

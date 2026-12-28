@@ -829,7 +829,13 @@ class ReadAheadSource(Closable):
 class _SyncStreamingInsertSource:
     """Bounded producer/consumer source for sync inserts."""
 
-    def __init__(self, transform: Transform, context, maxsize: int = _INSERT_QUEUE_DEPTH):
+    def __init__(
+        self,
+        transform: Transform,
+        context,
+        maxsize: int = _INSERT_QUEUE_DEPTH,
+        block_gen: Iterator[bytes] | None = None,
+    ):
         self.transform = transform
         self.context = context
         self.queue: queue.Queue[bytes | BaseException | object] = queue.Queue(maxsize=maxsize)
@@ -837,6 +843,7 @@ class _SyncStreamingInsertSource:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._started = False
+        self._block_gen = block_gen
 
     def start_producer(self):
         if self._started:
@@ -867,7 +874,8 @@ class _SyncStreamingInsertSource:
 
     def _producer(self):
         try:
-            block_gen = self.transform.build_insert(self.context)
+            block_gen = self._block_gen if self._block_gen is not None else self.transform.build_insert(self.context)
+            self._block_gen = None
             while not self._stop_event.is_set():
                 try:
                     block = next(block_gen)
