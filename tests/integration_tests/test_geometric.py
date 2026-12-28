@@ -10,6 +10,14 @@ from clickhouse_connect.driver.parser import parse_callable
 from tests.integration_tests.conftest import nullable_tuple_settings, supports_multi_point
 
 _POINT_COLUMN_TYPE = "Tuple(Float64, Float64)"
+_GEOMETRY_COLLECTION_MEMBER_NAMES = (
+    "LineString",
+    "MultiLineString",
+    "MultiPoint",
+    "MultiPolygon",
+    "Point",
+    "Polygon",
+)
 _GEOMETRY_PHYSICAL_TYPES = {
     "LineString": f"Array({_POINT_COLUMN_TYPE})",
     "MultiLineString": f"Array(Array({_POINT_COLUMN_TYPE}))",
@@ -19,6 +27,9 @@ _GEOMETRY_PHYSICAL_TYPES = {
     "Ring": f"Array({_POINT_COLUMN_TYPE})",
     "MultiPoint": f"Array({_POINT_COLUMN_TYPE})",
 }
+_GEOMETRY_PHYSICAL_TYPES["GeometryCollection"] = (
+    f"Array(Variant({', '.join(_GEOMETRY_PHYSICAL_TYPES[name] for name in _GEOMETRY_COLLECTION_MEMBER_NAMES)}))"
+)
 
 
 def _require_geometry(client: Client, call) -> None:
@@ -50,10 +61,10 @@ def test_geometry_server_members_are_known_prefix(param_client: Client, call):
     _require_geometry(param_client, call)
     column_type_name = call(param_client.command, "SELECT toColumnTypeName(defaultValueOfTypeName('Geometry'))")
     server_members = _parse_geometry_column_members(column_type_name)
-    known_names = Geometry._alternative_names
+    known_names = (*Geometry._alternative_names, "GeometryCollection") if param_client.min_version("27.1") else Geometry._alternative_names
     message = (
         f"Server {param_client.server_version} Geometry layout is not a known prefix of {known_names}. "
-        "When ClickHouse adds a Geometry member, append it at the END of Geometry._alternative_names."
+        "When ClickHouse adds a Geometry member, update Geometry's version-aware layout and _GEOMETRY_PHYSICAL_TYPES."
     )
     assert len(server_members) <= len(known_names), message
     known_prefix = tuple(_GEOMETRY_PHYSICAL_TYPES[name] for name in known_names[: len(server_members)])

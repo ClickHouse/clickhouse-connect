@@ -417,6 +417,7 @@ def command_context(bind_params: dict[str, str], *, geometry_collection: bool = 
         },
     )
     context.bind_params = bind_params
+    # TcpConnection.feed still uses clickhouse-connect-core's block parser, so this only prepares Python decoding.
     context._has_geometry_collection = geometry_collection
     return context
 

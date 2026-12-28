@@ -53,7 +53,12 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     socket_read_state,
     validate_client_setting,
 )
-from clickhouse_connect.driver._backend.tcpinsert import insert_statement, queue_insert_write, validate_insert_schema
+from clickhouse_connect.driver._backend.tcpinsert import (
+    check_geometry_insert,
+    insert_statement,
+    queue_insert_write,
+    validate_insert_schema,
+)
 from clickhouse_connect.driver.binding import _format_identifier, _query_is_insert
 from clickhouse_connect.driver.common import ShowClickHouseErrors
 from clickhouse_connect.driver.ctypes import RespBuffCls
@@ -653,6 +658,7 @@ class TcpSyncBackend:
     def execute_data_insert(
         self, context: InsertContext, runtime: QueryRuntime, body: Iterator[bytes], retry_body: Callable[[], Any]
     ) -> dict[str, Any]:
+        check_geometry_insert(context, geometry_collection=self._geometry_collection)
         sql = insert_statement(context)
         database, query_id, wire = self._request_settings(runtime)
         parameters = [(key.removeprefix("param_"), value) for key, value, _ in wire if key.startswith("param_")]

@@ -46,6 +46,7 @@ from clickhouse_connect.driver._backend.tcpcommon import (
     negotiate_tcp_compression,
     tcp_response_method_override,
 )
+from clickhouse_connect.driver._backend.tcpinsert import check_geometry_insert
 from clickhouse_connect.driver._backendclient import SyncBackendClient
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_PREFIXES
 from clickhouse_connect.driver.common import ShowClickHouseErrors, StreamContext, coerce_show_clickhouse_errors, format_uri_host
@@ -170,6 +171,7 @@ class TcpClient(SyncBackendClient):
         return result
 
     def _prepare_insert_context(self, context: InsertContext) -> None:
+        check_geometry_insert(context, geometry_collection=self._geometry_collection)
         context.protocol_revision = self.protocol_version
 
     def query_arrow(

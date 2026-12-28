@@ -18,8 +18,17 @@ from collections.abc import Callable, Sequence
 
 from clickhouse_connect.driver._backend.tcpcommon import queue_query
 from clickhouse_connect.driver.binding import quote_identifier
-from clickhouse_connect.driver.exceptions import ProgrammingError
+from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError
 from clickhouse_connect.driver.insert import InsertContext
+from clickhouse_connect.driver.rustcodec import _contains_geometry_type
+
+
+def check_geometry_insert(context: InsertContext, *, geometry_collection: bool) -> None:
+    if geometry_collection and any(_contains_geometry_type(ch_type) for ch_type in context.column_types):
+        raise NotSupportedError(
+            "The TCP interface does not support Geometry inserts on ClickHouse 27.1 or later until "
+            'clickhouse-connect-core supports the 8-member Geometry layout. Use the HTTP interface with native_codec="python" or "rust".'
+        )
 
 
 def insert_statement(context: InsertContext) -> str:
