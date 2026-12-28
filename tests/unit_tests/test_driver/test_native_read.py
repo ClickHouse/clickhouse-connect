@@ -11,8 +11,11 @@ from clickhouse_connect.driverc.buffer import ResponseBuffer as CResponseBuffer
 from clickhouse_connect.datatypes import registry
 from clickhouse_connect.datatypes.dynamic import typed_variant
 from clickhouse_connect.driver import ctypes
+from clickhouse_connect.driver._backend.models import ServerInfo
+from clickhouse_connect.driver._backend.orchestration import InitializationResult
 from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
 from clickhouse_connect.driver.exceptions import DataError, InternalError, NotSupportedError
+from clickhouse_connect.driver.httpclient import HttpClient
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.transform import NativeTransform
@@ -270,6 +273,128 @@ def test_geometry_unknown_discriminator_is_data_error(buffer_cls):
         ),
     ):
         geometry_type.read_column(source, 1, ctx)
+
+
+@pytest.mark.parametrize("buffer_cls", [CResponseBuffer, PyResponseBuffer], ids=["cython", "python"])
+def test_geometry_ch_27_1_prefix_and_collection(buffer_cls):
+    collection_type_name = "Array(Variant(LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon))"
+    point_body = b"".join(
+        [
+            struct.pack("<QQ", 0, 0),
+            bytes([3]),
+            struct.pack("<dd", 13.0, 79.0),
+        ]
+    )
+    geometry_type = registry.get_from_name("Geometry")
+    ctx_27_1 = QueryContext()
+    ctx_27_1._has_geometry_collection = True
+    assert geometry_type.read_column(bytes_source(point_body, cls=buffer_cls), 1, ctx_27_1) == [(13.0, 79.0)]
+
+    # Discriminator 7 is GeometryCollection: Array(Variant(LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon))
+    # Inner Variant order: 0=LineString, 1=MultiLineString, 2=MultiPoint, 3=MultiPolygon, 4=Point, 5=Polygon
+    collection_body = b"".join(
+        [
+            struct.pack("<QQ", 0, 0),  # outer Geometry prefix + inner GeometryCollection Variant prefix
+            bytes([3, 7, 255]),  # Point, GeometryCollection, NULL
+            struct.pack("<dd", 13.0, 79.0),  # outer Point
+            struct.pack("<Q", 3),  # Array offset: 3 elements in the collection
+            bytes([4, 0, 255]),  # inner discriminators: Point, LineString, NULL
+            struct.pack("<Q2d2d", 2, 17.0, 18.0, 27.0, 28.0),  # inner LineString (disc 0)
+            struct.pack("<dd", 31.0, 41.0),  # inner Point (disc 4)
+        ]
+    )
+    expected = [(13.0, 79.0), [(31.0, 41.0), [(17.0, 27.0), (18.0, 28.0)], None], None]
+    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 3, ctx_27_1) == expected
+
+    typed_ctx = QueryContext(query_formats={"Geometry": "typed"})
+    typed_ctx._has_geometry_collection = True
+    assert geometry_type.read_column(bytes_source(collection_body, cls=buffer_cls), 3, typed_ctx) == [
+        typed_variant((13.0, 79.0), "Point"),
+        typed_variant([(31.0, 41.0), [(17.0, 27.0), (18.0, 28.0)], None], collection_type_name),
+        None,
+    ]
+
+    # Write with 27.1 emits the 16-byte prefix (outer + inner Variant) for Point.
+    insert_ctx_27_1 = InsertContext("", [], [])
+    insert_ctx_27_1._has_geometry_collection = True
+    dest_27_1 = bytearray()
+    geometry_type.write_column([typed_variant((13.0, 79.0), "Point")], dest_27_1, insert_ctx_27_1)
+    assert bytes(dest_27_1) == point_body
+
+    # Write with < 27.1 keeps the 8-byte prefix.
+    dest_legacy = bytearray()
+    geometry_type.write_column([typed_variant((13.0, 79.0), "Point")], dest_legacy, InsertContext("", [], []))
+    assert bytes(dest_legacy) == struct.pack("<Q", 0) + bytes([3]) + struct.pack("<dd", 13.0, 79.0)
+
+    # Plain Python lists must not auto-dispatch to GeometryCollection.
+    with pytest.raises(DataError, match="Cannot map Python type list"):
+        geometry_type.write_column([[(13.0, 79.0)]], bytearray(), insert_ctx_27_1)
+
+
+@pytest.mark.parametrize(
+    "type_name, value, expected_body_suffix",
+    [
+        ("Array(Geometry)", [[typed_variant((13.0, 79.0), "Point")]], struct.pack("<Q", 1) + bytes([3]) + struct.pack("<dd", 13.0, 79.0)),
+        (
+            "Tuple(Geometry, UInt8)",
+            [(typed_variant((13.0, 79.0), "Point"), 5)],
+            bytes([3]) + struct.pack("<dd", 13.0, 79.0) + bytes([5]),
+        ),
+        (
+            "Map(String, Geometry)",
+            [{"p": typed_variant((13.0, 79.0), "Point")}],
+            struct.pack("<Q", 1) + b"\x01p" + bytes([3]) + struct.pack("<dd", 13.0, 79.0),
+        ),
+    ],
+)
+def test_geometry_ch_27_1_containers(type_name, value, expected_body_suffix):
+    ch_type = registry.get_from_name(type_name)
+    insert_ctx = InsertContext("", [], [])
+    insert_ctx._has_geometry_collection = True
+    dest = bytearray()
+    ch_type.write_column(value, dest, insert_ctx)
+    assert bytes(dest) == struct.pack("<QQ", 0, 0) + expected_body_suffix
+
+    query_ctx = QueryContext()
+    query_ctx._has_geometry_collection = True
+    expected = registry.get_from_name(type_name).read_column(
+        bytes_source(struct.pack("<Q", 0) + expected_body_suffix),
+        len(value),
+        QueryContext(),
+    )
+    assert ch_type.read_column(bytes_source(dest), len(value), query_ctx) == expected
+
+
+@pytest.mark.parametrize(
+    "version, has_collection",
+    [
+        ("26.12.1.100", False),
+        ("27.0.0.1", False),
+        ("27.1", True),
+        ("27.1.1.2264", True),
+    ],
+)
+def test_geometry_collection_version_cutoff(version, has_collection):
+    client = HttpClient.__new__(HttpClient)
+    init_result = InitializationResult(
+        server_info=ServerInfo(version, timezone.utc, {}),
+        client_setting_writes=(),
+        protocol_version=0,
+        timezone_dst_safe=True,
+        apply_server_timezone=False,
+        builtin_settings=frozenset(),
+    )
+    client._apply_init_result(init_result)
+    assert client._geometry_collection is has_collection
+
+    ctx = client.create_query_context("SELECT 1")
+    assert ctx._has_geometry_collection is has_collection
+
+    # Reusing a context across clients refreshes the flag to the active client's server version.
+    other = QueryContext("SELECT 1")
+    other._has_geometry_collection = not has_collection
+    copied = client.create_query_context("SELECT 1", context=other)
+    assert copied._has_geometry_collection is has_collection
 
 
 @pytest.mark.parametrize("buffer_cls", [CResponseBuffer, PyResponseBuffer], ids=["cython", "python"])

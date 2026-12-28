@@ -1,9 +1,11 @@
 from collections.abc import Collection, Sequence
 from typing import Any
 
-from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs
-from clickhouse_connect.datatypes.dynamic import Variant
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.base import ClickHouseType, TypeDef, _TypeArgs, _writing_geometry_collection
+from clickhouse_connect.datatypes.dynamic import Variant, VariantState, read_variant_column
+from clickhouse_connect.datatypes.registry import _get_client_type, get_from_name
+from clickhouse_connect.driver.common import write_uint64
+from clickhouse_connect.driver.context import BaseQueryContext
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.types import ByteSource
@@ -151,9 +153,32 @@ class Geometry(Variant):
         "Ring",
         "MultiPoint",
     )
+    _collection_type_name = "Array(Variant(LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon))"
 
     def __init__(self, type_def: TypeDef):
         ClickHouseType.__init__(self, type_def)
         self._insert_name = self.name
         self.element_types = [get_from_name(name) for name in self._alternative_names]
+        self._collection_element = _get_client_type(self._collection_type_name)
+        self._element_types_with_collection = [*self.element_types, self._collection_element]
         self._build_dispatch()
+
+    def _active_elements(self, ctx: BaseQueryContext | None) -> list[ClickHouseType]:
+        if ctx is not None and ctx._has_geometry_collection:
+            return self._element_types_with_collection
+        return self.element_types
+
+    def read_column_prefix(self, source: ByteSource, ctx: QueryContext) -> VariantState:
+        discriminator_mode = source.read_uint64()
+        element_states = [e_type.read_column_prefix(source, ctx) for e_type in self._active_elements(ctx)]
+        return VariantState(discriminator_mode, element_states)
+
+    def _read_column_binary(self, source: ByteSource, num_rows: int, ctx: QueryContext, read_state: VariantState) -> Sequence:
+        typed = self.read_format(ctx) == "typed"
+        return read_variant_column(source, num_rows, ctx, self._active_elements(ctx), read_state.element_states, typed=typed)
+
+    def write_column_prefix(self, dest: bytearray):
+        write_uint64(0, dest)  # discriminator_mode = 0
+        elements = self._element_types_with_collection if _writing_geometry_collection.get() else self.element_types
+        for e_type in elements:
+            e_type.write_column_prefix(dest)

@@ -45,6 +45,7 @@ class BaseQueryContext:
         self._active_col_fmt = None
         self._active_col_type_fmts = _empty_map
         self.column_renamer: Callable[[str], str] | None = None
+        self._has_geometry_collection = False
 
     def start_column(self, name: str):
         self.column_name = name

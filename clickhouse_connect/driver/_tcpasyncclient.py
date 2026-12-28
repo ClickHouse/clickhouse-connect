@@ -116,6 +116,7 @@ class TcpAsyncClient(AsyncBackendClient):
     def _apply_init_result(self, result: InitializationResult) -> None:
         self._backend._builtin_settings = result.builtin_settings
         super()._apply_init_result(result)
+        self._backend._geometry_collection = self._geometry_collection
         if method := tcp_response_method_override(self, self._response_method, logger, explicit=self._explicit_response_method):
             self._backend.set_client_setting(_NETWORK_COMPRESSION_METHOD, method, automatic=not self._explicit_response_method)
 

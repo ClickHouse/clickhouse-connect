@@ -169,6 +169,7 @@ class Client(ABC):
     _tz_source: TzSource = "auto"
     _apply_server_tz = False
     _legacy_variant_names = False
+    _geometry_collection = False
     tz_mode: TzMode = "naive_utc"
     show_clickhouse_errors: ShowClickHouseErrors = True
 
@@ -273,6 +274,7 @@ class Client(ABC):
         server_info = result.server_info
         self.server_version = server_info.version
         self._legacy_variant_names = not self.min_version("26.5")
+        self._geometry_collection = self.min_version("27.1")
         self.server_tz = server_info.timezone
         self._dst_safe = result.timezone_dst_safe
         self._apply_server_tz = result.apply_server_timezone
@@ -833,6 +835,7 @@ class Client(ABC):
                 transport_settings=transport_settings,
             )
             copy._tz_mode_explicit = explicit
+            copy._has_geometry_collection = self._geometry_collection
             return copy
         resolved_tz_mode = tz_mode if tz_mode is not None else self.tz_mode
         if use_numpy and max_str_len is None:
@@ -864,6 +867,7 @@ class Client(ABC):
             transport_settings=transport_settings,
         )
         context._tz_mode_explicit = tz_mode is not None
+        context._has_geometry_collection = self._geometry_collection
         return context
 
     def query_arrow(

@@ -299,6 +299,7 @@ class QueryContext(BaseQueryContext):
         )
         copy._tz_mode_explicit = tz_mode is not None or self._tz_mode_explicit
         copy.internal = self.internal
+        copy._has_geometry_collection = self._has_geometry_collection
         return copy
 
     def _update_query(self):

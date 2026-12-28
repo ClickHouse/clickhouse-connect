@@ -709,6 +709,41 @@ def test_build_insert_success(monkeypatch):
     assert ctx.insert_exception is None
 
 
+@pytest.mark.parametrize("type_name", ["Geometry", "Array(Geometry)", "Tuple(Geometry, UInt8)"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_build_insert_geometry_ch_27_1_fallback(monkeypatch, type_name, strict):
+    calls = []
+
+    class FakeCore:
+        @staticmethod
+        def encode_native_block(names, type_names, columns, row_count, prefix):
+            calls.append((names, type_names, columns, row_count, prefix))
+            return b"rust_block"
+
+    monkeypatch.setitem(sys.modules, "_ch_core", FakeCore)
+    row_value = {
+        "Geometry": typed_variant((13.0, 79.0), "Point"),
+        "Array(Geometry)": [typed_variant((13.0, 79.0), "Point")],
+        "Tuple(Geometry, UInt8)": (typed_variant((13.0, 79.0), "Point"), 5),
+    }[type_name]
+    ctx = InsertContext("fake_table", ["g"], [get_from_name(type_name)], [(row_value,)])
+    ctx._has_geometry_collection = True
+
+    if strict:
+        with pytest.raises(NotSupportedError, match="Geometry on ClickHouse 27.1"):
+            list(_RustNativeTransform(strict=True).build_insert(ctx))
+        assert calls == []
+    else:
+        chunks = list(_RustNativeTransform(strict=False).build_insert(ctx))
+        assert calls == []
+        # Python fallback writes the 16-byte Geometry prefix (outer + inner Variant discriminator_mode=0).
+        assert bytes(16) in b"".join(chunks)
+
+    legacy_ctx = InsertContext("fake_table", ["g"], [get_from_name(type_name)], [(row_value,)])
+    assert list(_RustNativeTransform(strict=strict).build_insert(legacy_ctx)) == [b"rust_block"]
+    assert len(calls) == 2
+
+
 # --- Decode error taxonomy (fake decoder) ------------------------------------
 
 

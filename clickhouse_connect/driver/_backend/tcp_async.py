@@ -237,6 +237,7 @@ class TcpAsyncBackend:
         self._settings: dict[str, str] = {}
         self._automatic_response_method = False
         self._builtin_settings: frozenset[str] = frozenset()
+        self._geometry_collection = False
         self._session_database: _UseTarget | None = None
 
     def _check_loop(self) -> asyncio.AbstractEventLoop:
@@ -812,7 +813,7 @@ class TcpAsyncBackend:
             clause = _output_clause(sql)
             if clause is not None:
                 raise _unsupported(f"{clause} in command()")
-        context = command_context(bind_params)
+        context = command_context(bind_params, geometry_collection=self._geometry_collection)
         result = await self._query(context, runtime, sql)
         if result.source is None:
             return CommandExecution(b"", result.summary, "TabSeparated" if result.columns else None)

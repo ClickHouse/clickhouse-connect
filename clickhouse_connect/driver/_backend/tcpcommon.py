@@ -404,7 +404,7 @@ def _tsv_cell(value: Any, column_type: ClickHouseType, *, nested: bool = False) 
     return b"'" + text + b"'" if nested else text
 
 
-def command_context(bind_params: dict[str, str]) -> QueryContext:
+def command_context(bind_params: dict[str, str], *, geometry_collection: bool = False) -> QueryContext:
     context = QueryContext(
         use_none=True,
         query_formats={
@@ -417,6 +417,7 @@ def command_context(bind_params: dict[str, str]) -> QueryContext:
         },
     )
     context.bind_params = bind_params
+    context._has_geometry_collection = geometry_collection
     return context
 
 

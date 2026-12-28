@@ -151,6 +151,7 @@ class TcpClient(SyncBackendClient):
     def _apply_init_result(self, result: InitializationResult) -> None:
         self._backend._builtin_settings = result.builtin_settings
         super()._apply_init_result(result)
+        self._backend._geometry_collection = self._geometry_collection
 
     def _query_with_context(self, context: QueryContext) -> QueryResult:
         result = super()._query_with_context(context)

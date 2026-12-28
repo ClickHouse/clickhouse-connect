@@ -1,6 +1,13 @@
+from datetime import timezone
+from types import SimpleNamespace
+
 import pytest
 
-from clickhouse_connect.driver._backend.tcpcommon import _output_clause
+from clickhouse_connect.driver._backend.models import ServerInfo
+from clickhouse_connect.driver._backend.orchestration import InitializationResult
+from clickhouse_connect.driver._backend.tcpcommon import _output_clause, command_context
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 
 
 @pytest.mark.parametrize(
@@ -38,3 +45,32 @@ from clickhouse_connect.driver._backend.tcpcommon import _output_clause
 )
 def test_output_clause(sql, clause):
     assert _output_clause(sql) == clause
+
+
+@pytest.mark.parametrize(
+    "version, has_collection",
+    [
+        ("26.12.1.100", False),
+        ("27.1.1.2264", True),
+    ],
+)
+@pytest.mark.parametrize("client_cls", [TcpClient, TcpAsyncClient])
+def test_command_context_geometry_collection_version_cutoff(client_cls, version, has_collection):
+    assert command_context({})._has_geometry_collection is False
+    assert command_context({}, geometry_collection=has_collection)._has_geometry_collection is has_collection
+
+    client = client_cls.__new__(client_cls)
+    client._backend = SimpleNamespace(_builtin_settings=frozenset(), _geometry_collection=False)
+    client._response_method = None
+    client._explicit_response_method = False
+    init_result = InitializationResult(
+        server_info=ServerInfo(version, timezone.utc, {}),
+        client_setting_writes=(),
+        protocol_version=0,
+        timezone_dst_safe=True,
+        apply_server_timezone=False,
+        builtin_settings=frozenset(),
+    )
+    client._apply_init_result(init_result)
+    assert client._backend._geometry_collection is has_collection
+    assert command_context({}, geometry_collection=client._backend._geometry_collection)._has_geometry_collection is has_collection

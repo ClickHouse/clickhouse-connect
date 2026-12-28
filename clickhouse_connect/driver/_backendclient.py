@@ -84,6 +84,7 @@ class SyncBackendClient(Client):
 
         self._validate_insert_variant_order(context)
         self._prepare_insert_context(context)
+        context._has_geometry_collection = self._geometry_collection
         context.insert_exception = None
         runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         threaded = self._transform.threaded_insert

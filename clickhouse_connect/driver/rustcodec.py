@@ -6,6 +6,7 @@ from clickhouse_connect import common
 from clickhouse_connect.datatypes import registry
 from clickhouse_connect.datatypes.base import ClickHouseType, ch_read_formats, ch_write_formats
 from clickhouse_connect.datatypes.container import Tuple
+from clickhouse_connect.datatypes.geometric import Geometry
 from clickhouse_connect.datatypes.network import IPv4
 from clickhouse_connect.datatypes.special import UUID, SimpleAggregateFunction
 from clickhouse_connect.datatypes.string import FixedString, String
@@ -246,6 +247,19 @@ def _contains_datetime_type(ch_type: object) -> bool:
         if child is not None and _contains_datetime_type(child):
             return True
     return any(_contains_datetime_type(child) for child in getattr(ch_type, "element_types", ()))
+
+
+def _contains_geometry_type(ch_type: object) -> bool:
+    """Return whether a ClickHouse type contains Geometry."""
+    if not isinstance(ch_type, ClickHouseType):
+        return False
+    if isinstance(ch_type, Geometry):
+        return True
+    for attr in ("element_type", "key_type", "value_type"):
+        child = getattr(ch_type, attr, None)
+        if child is not None and _contains_geometry_type(child):
+            return True
+    return any(_contains_geometry_type(child) for child in getattr(ch_type, "element_types", ()))
 
 
 def _python_codec_tuple_container(ch_type: ClickHouseType) -> bool:
@@ -569,6 +583,14 @@ class _RustNativeTransform:
                     'use native_codec="python" or "rust"'
                 )
             logger.info('Native codec fallback to Python for insert: naive_datetime_insert="server"')
+            return NativeTransform.build_insert(context, error_handler)
+
+        if context._has_geometry_collection and any(_contains_geometry_type(ch_type) for ch_type in context.column_types):
+            if self.strict:
+                raise NotSupportedError(
+                    'native_codec="rust_strict" does not support Geometry on ClickHouse 27.1 or later; use native_codec="python" or "rust"'
+                )
+            logger.info("Native codec fallback to Python for insert: Geometry on ClickHouse 27.1+")
             return NativeTransform.build_insert(context, error_handler)
 
         if ch_write_formats:

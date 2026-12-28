@@ -2,6 +2,7 @@ import array
 import logging
 from abc import ABC
 from collections.abc import Collection, MutableSequence, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import compress
 from math import log
@@ -20,6 +21,7 @@ from clickhouse_connect.driver.types import ByteSource
 logger = logging.getLogger(__name__)
 ch_read_formats: dict[type, str] = {}
 ch_write_formats: dict[type, str] = {}
+_writing_geometry_collection: ContextVar[bool] = ContextVar("_writing_geometry_collection", default=False)
 
 
 @dataclass(frozen=True)
@@ -255,7 +257,14 @@ class ClickHouseType(ABC):  # noqa: B024
         :param dest: Native binary write buffer
         :param ctx: Insert Context with insert specific settings
         """
-        self.write_column_prefix(dest)
+        if ctx._has_geometry_collection:
+            token = _writing_geometry_collection.set(True)
+            try:
+                self.write_column_prefix(dest)
+            finally:
+                _writing_geometry_collection.reset(token)
+        else:
+            self.write_column_prefix(dest)
         self.write_column_data(column, dest, ctx)
 
     def write_column_data(self, column: Sequence, dest: bytearray, ctx: InsertContext):
