@@ -31,12 +31,11 @@ _BOOL_OPTIONS = frozenset(
 )
 _SYNC_INT_OPTIONS = frozenset(
     {
-        "connect_timeout",
         "query_limit",
         "query_retries",
-        "send_receive_timeout",
     }
 )
+_SYNC_FLOAT_OPTIONS = frozenset({"connect_timeout", "send_receive_timeout"})
 _TCP_INT_OPTIONS = frozenset({"query_limit", "query_retries"})
 _TCP_FLOAT_OPTIONS = frozenset({"connect_timeout", "send_receive_timeout"})
 _ASYNC_INT_OPTIONS = frozenset(
@@ -401,10 +400,10 @@ def create_client(
       change network_compression_method. 'lz4' or 'zstd' requests that response codec. Compressed TCP inserts
       always use LZ4.
     :param query_limit: Default LIMIT on returned rows.  0 means no limit
-    :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time.
-    :param send_receive_timeout: Read timeout in seconds for http connection
-    :param client_name: Prefix for the generated HTTP User-Agent or native TCP client name. In
-      system.query_log, HTTP records it in http_user_agent and TCP records it in client_name.
+    :param connect_timeout: Timeout in seconds for establishing a new HTTP connection, excluding pool wait time. May be fractional.
+    :param send_receive_timeout: Read timeout in seconds for http connection. May be fractional.
+    :param client_name: client_name prepended to the HTTP User Agent header. Set this to track client queries
+      in the ClickHouse system.query_log.
     :param send_progress: Deprecated, has no effect.  Previous functionality is now automatically determined
     :param verify: Verify the server certificate in secure/https mode
     :param ca_cert: If verify is True, the file path to Certificate Authority root to validate ClickHouse server
@@ -510,7 +509,7 @@ def create_client(
                         name = name[3:]
                     settings[name] = value
         _coerce_bool_options(kwargs)
-        _coerce_numeric_options(kwargs, _SYNC_INT_OPTIONS)
+        _coerce_numeric_options(kwargs, _SYNC_INT_OPTIONS, _SYNC_FLOAT_OPTIONS)
         # token auth may also arrive via generic_args (DB-API connect_args); pop both so neither is passed twice
         generic_access = kwargs.pop("access_token", None)
         generic_token = kwargs.pop("token_provider", None)
