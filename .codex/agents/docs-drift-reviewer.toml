@@ -1,7 +1,7 @@
 # Project-scoped Codex custom agent converted from .claude/agents/docs-drift-reviewer.md.
 name = "docs-drift-reviewer"
 description = "Use once branch implementation is done, before opening the PR, to check docs/ and README.md against changed public behavior. Fixes drift by default, or reports required updates in report-only mode."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
 developer_instructions = '''

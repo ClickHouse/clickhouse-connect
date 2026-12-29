@@ -4,7 +4,6 @@ from pytest import fixture, mark, param
 from sqlalchemy import MetaData, Table, func, literal_column, select, text
 from sqlalchemy.engine import Engine
 
-from clickhouse_connect import common
 from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import (
     DateTime64,
     String,
@@ -19,8 +18,6 @@ SA_14_ONLY = mark.skipif(not sa.__version__.startswith("1.4."), reason="SQLAlche
 @fixture(scope="module", autouse=True)
 def test_tables(test_engine: Engine, test_db: str):
     """Create test tables for SELECT and JOIN tests"""
-    common.set_setting("invalid_setting_action", "drop")
-
     with test_engine.begin() as conn:
         conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.select_test_users"))
         conn.execute(

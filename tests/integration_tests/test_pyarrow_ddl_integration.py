@@ -10,6 +10,8 @@ from clickhouse_connect.driver.ddl import (
     create_table_from_arrow_schema,
 )
 
+pytestmark = pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP")
+
 pytest.importorskip("pyarrow")
 
 

@@ -8,6 +8,8 @@ from clickhouse_connect.driver import Client
 from clickhouse_connect.driver.binding import quote_identifier
 from clickhouse_connect.driver.options import arrow
 
+pytestmark = pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP")
+
 
 def test_arrow(param_client: Client, call, table_context: Callable):
     if not arrow:

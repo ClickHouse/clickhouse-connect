@@ -1,4 +1,5 @@
 import asyncio
+import ssl
 from datetime import timezone
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,7 @@ pytest.importorskip("sqlalchemy", minversion="2.0.44")
 
 from sqlalchemy import text
 from sqlalchemy.dialects import registry
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, PoolProxiedConnection
 from sqlalchemy.util.concurrency import await_only, greenlet_spawn
@@ -33,6 +35,28 @@ from clickhouse_connect.driver.summary import QuerySummary
 from tests.helpers import run_in_new_loop
 
 
+@pytest.mark.parametrize(
+    "query,invalid_flag", [("secure=1&verify=on", None), ("secure=on&secure=off", "secure"), ("secure=1&verify=on&verify=off", "verify")]
+)
+@pytest.mark.asyncio
+async def test_async_sqlalchemy_url_tls_flags(query, invalid_flag):
+    dialect = ClickHouseAsyncDialect()
+    async_dbapi = dialect.import_dbapi()
+    args, kwargs = dialect.create_connect_args(make_url(f"clickhousedb+asyncconnect://localhost?{query}"))
+    with patch.object(AsyncClient, "_initialize", new=AsyncMock()):
+        if invalid_flag:
+            with pytest.raises(dbapi.ProgrammingError, match=invalid_flag):
+                await greenlet_spawn(async_dbapi.connect, *args, **kwargs)
+        else:
+            connection = await greenlet_spawn(async_dbapi.connect, *args, **kwargs)
+            try:
+                client = connection.driver_connection
+                assert client.url == "https://localhost:8443"
+                assert client._backend.connector_kwargs["ssl"].verify_mode == ssl.CERT_REQUIRED
+            finally:
+                await greenlet_spawn(connection.close)
+
+
 def test_async_dialect_registry_and_flags():
     assert registry.load("clickhousedb.async") is ClickHouseAsyncDialect
     assert ClickHouseAsyncDialect.__dict__["supports_statement_cache"] is False
@@ -41,6 +65,13 @@ def test_async_dialect_registry_and_flags():
     assert ClickHouseAsyncDialect.has_terminate is True
     assert issubclass(ClickHouseAsyncDialect.poolclass, AsyncAdaptedQueuePool)
     assert ClickHouseAsyncDialect.supports_server_side_cursors is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{"interface": "tcp"}, {"dsn": "tcps://localhost"}])
+async def test_async_dialect_rejects_tcp(options):
+    with pytest.raises(dbapi.NotSupportedError, match="async SQLAlchemy dialect"):
+        await greenlet_spawn(ClickHouseAsyncDialect.import_dbapi().connect, **options)
 
 
 def test_async_dbapi_mirrors_pep249_surface():

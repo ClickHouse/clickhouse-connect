@@ -1,18 +1,29 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from alembic.operations import MigrateOperation, Operations, ops
 from alembic.operations.ops import ModifyTableOps
 from sqlalchemy import Column, Table
+from sqlalchemy.sql.compiler import BIND_PARAMS
+from sqlalchemy.sql.elements import ColumnClause
 
 from clickhouse_connect.cc_sqlalchemy._schema import validate_setting_name
 from clickhouse_connect.cc_sqlalchemy.alembic.impl import ClickHouseImpl
+from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
+    _normalize_mv_sql_security,
+    _normalize_sql_security,
+    _validate_mv_storage,
+    _view_columns,
+)
 from clickhouse_connect.cc_sqlalchemy.ddl.index import ClickHouseIndex, index_definition
 from clickhouse_connect.cc_sqlalchemy.ddl.projection import ClickHouseProjection, projection_definition
 from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import TableEngine
+from clickhouse_connect.cc_sqlalchemy.inspector import _database_name
 from clickhouse_connect.cc_sqlalchemy.sql import full_table
 from clickhouse_connect.cc_sqlalchemy.sql.ddlcompiler import check_dictionary_column, column_specification, render_settings
 from clickhouse_connect.cc_sqlalchemy.sql.preparer import literal_dialect
@@ -33,7 +44,11 @@ __all__ = [
     "ResetClickHouseTableSettingsOp",
     "CreateClickHouseViewOp",
     "DropClickHouseViewOp",
+    "ModifyClickHouseDatabaseCommentOp",
+    "ModifyClickHouseViewSQLSecurityOp",
+    "CreateClickHouseDatabaseOp",
     "CreateClickHouseFunctionOp",
+    "DropClickHouseDatabaseOp",
     "DropClickHouseFunctionOp",
     "CreateClickHouseMaterializedViewOp",
     "DropClickHouseMaterializedViewOp",
@@ -82,6 +97,15 @@ def _exec_sql(operations: Operations, sql: str) -> None:
     assert connection is not None
     # DB-API pyformat processing otherwise collapses literal double percent signs.
     connection.exec_driver_sql(sql.replace("%", "%%"))
+
+
+def _literal_execute_op(sql: str) -> ops.ExecuteSQLOp:
+    # Alembic passes ExecuteSQLOp strings through SQLAlchemy text().
+    if r"\:" in sql:
+        raise ValueError(r"stored SQL contains \: and cannot be replayed with op.execute")
+    if re.search(r"\$:\w|(?<![:\w\\]):\w*\$", sql):
+        raise ValueError("stored SQL contains a version-dependent bind parameter pattern with $ and cannot be replayed with op.execute")
+    return ops.ExecuteSQLOp(BIND_PARAMS.sub(lambda match: "\\" + match.group(0), sql))
 
 
 def _settings_suffix(clickhouse_settings: Mapping[str, Any] | None) -> str:
@@ -889,6 +913,28 @@ def _view_identifier(name: str, schema: str | None) -> str:
     return f"{quote_identifier(schema)}.{identifier}" if schema else identifier
 
 
+def _column_list_sql(operations: Operations, columns: Sequence[Column[Any]]) -> str:
+    dialect = literal_dialect(operations.get_context().dialect)
+    return "(" + ", ".join(column_specification(dialect, column) for column in columns) + ")"
+
+
+class _StoredViewDefault(ColumnClause):
+    """A literal SQL expression from a stored view definition."""
+
+    def __init__(self, sql: str) -> None:
+        super().__init__(sql, is_literal=True)
+
+
+def _view_security_clauses(definer: str | None, sql_security: str | None) -> list[str]:
+    parts = []
+    if definer is not None:
+        user = "CURRENT_USER" if definer.lower() == "current_user" else quote_identifier(definer)
+        parts.append(f"DEFINER = {user}")
+    if sql_security is not None:
+        parts.append(f"SQL SECURITY {sql_security}")
+    return parts
+
+
 @Operations.register_operation("create_clickhouse_view")
 class CreateClickHouseViewOp(MigrateOperation):
     def __init__(
@@ -899,6 +945,13 @@ class CreateClickHouseViewOp(MigrateOperation):
         if_not_exists: bool = False,
         or_replace: bool = False,
         schema: str | None = None,
+        columns: Sequence[Column[Any]] | None = None,
+        definer: str | None = None,
+        sql_security: str | None = None,
+        existing_select: str | None = None,
+        existing_definer: str | None = None,
+        existing_sql_security: str | None = None,
+        existing_columns: Sequence[Column[Any]] | None = None,
     ) -> None:
         if if_not_exists and or_replace:
             raise ValueError("if_not_exists and or_replace are mutually exclusive")
@@ -907,6 +960,13 @@ class CreateClickHouseViewOp(MigrateOperation):
         self.if_not_exists: bool = if_not_exists
         self.or_replace: bool = or_replace
         self.schema: str | None = schema
+        self.columns: tuple[Column[Any], ...] | None = _view_columns(columns)
+        self.definer: str | None = definer
+        self.sql_security: str | None = _normalize_sql_security(sql_security)
+        self.existing_select = existing_select
+        self.existing_definer = existing_definer
+        self.existing_sql_security: str | None = _normalize_sql_security(existing_sql_security)
+        self.existing_columns: tuple[Column[Any], ...] | None = _view_columns(existing_columns)
 
     @classmethod
     def create_clickhouse_view(
@@ -917,45 +977,258 @@ class CreateClickHouseViewOp(MigrateOperation):
         if_not_exists: bool = False,
         or_replace: bool = False,
         schema: str | None = None,
+        *,
+        columns: Sequence[Column[Any]] | None = None,
+        definer: str | None = None,
+        sql_security: str | None = None,
     ) -> Any:
         """Create an ordinary view; select is raw SQL.
 
         or_replace can replace a table or materialized view with the same name,
         discarding its data. Guarded creation and replacement need explicit downgrades.
         """
-        return operations.invoke(cls(name, select, if_not_exists=if_not_exists, or_replace=or_replace, schema=schema))
+        return operations.invoke(
+            cls(
+                name,
+                select,
+                if_not_exists=if_not_exists,
+                or_replace=or_replace,
+                schema=schema,
+                columns=columns,
+                definer=definer,
+                sql_security=sql_security,
+            )
+        )
 
     def reverse(self) -> MigrateOperation:
+        if self.or_replace and self.existing_select is not None:
+            return CreateClickHouseViewOp(
+                self.name,
+                self.existing_select,
+                or_replace=True,
+                schema=self.schema,
+                definer=self.existing_definer,
+                sql_security=self.existing_sql_security,
+                columns=self.existing_columns,
+                existing_select=self.select,
+                existing_definer=self.definer,
+                existing_sql_security=self.sql_security,
+                existing_columns=self.columns,
+            )
         if self.or_replace or self.if_not_exists:
             raise NotImplementedError("Guarded or replacement creation requires an explicit downgrade with the previous definition")
-        return DropClickHouseViewOp(self.name, if_exists=True, schema=self.schema)
+        return DropClickHouseViewOp(
+            self.name,
+            if_exists=True,
+            schema=self.schema,
+            existing_select=self.select,
+            existing_definer=self.definer,
+            existing_sql_security=self.sql_security,
+            existing_columns=self.columns,
+        )
+
+    def to_diff_tuple(self) -> tuple[Any, ...]:
+        return ("replace_clickhouse_view" if self.or_replace else "create_clickhouse_view", self.schema, self.name, self.select)
 
 
 @Operations.implementation_for(CreateClickHouseViewOp)
 def _create_clickhouse_view(operations: Operations, operation: CreateClickHouseViewOp) -> None:
     replace = " OR REPLACE" if operation.or_replace else ""
     exists = " IF NOT EXISTS" if operation.if_not_exists else ""
-    sql = f"CREATE{replace} VIEW{exists} {_view_identifier(operation.name, operation.schema)} AS {operation.select}"
-    _exec_sql(operations, sql)
+    parts = [f"CREATE{replace} VIEW{exists} {_view_identifier(operation.name, operation.schema)}"]
+    if operation.columns is not None:
+        parts.append(_column_list_sql(operations, operation.columns))
+    parts.extend(_view_security_clauses(operation.definer, operation.sql_security))
+    parts.append(f"AS {operation.select}")
+    _exec_sql(operations, " ".join(parts))
 
 
 @Operations.register_operation("drop_clickhouse_view")
 class DropClickHouseViewOp(MigrateOperation):
-    def __init__(self, name: str, *, if_exists: bool = False, schema: str | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        if_exists: bool = False,
+        schema: str | None = None,
+        existing_select: str | None = None,
+        existing_definer: str | None = None,
+        existing_sql_security: str | None = None,
+        existing_columns: Sequence[Column[Any]] | None = None,
+    ) -> None:
         self.name: str = name
         self.if_exists: bool = if_exists
         self.schema: str | None = schema
+        self.existing_select = existing_select
+        self.existing_definer = existing_definer
+        self.existing_sql_security: str | None = _normalize_sql_security(existing_sql_security)
+        self.existing_columns: tuple[Column[Any], ...] | None = _view_columns(existing_columns)
 
     @classmethod
     def drop_clickhouse_view(cls, operations: Operations, name: str, if_exists: bool = False, schema: str | None = None) -> Any:
         """Drop a view."""
         return operations.invoke(cls(name, if_exists=if_exists, schema=schema))
 
+    def reverse(self) -> MigrateOperation:
+        if self.existing_select is None:
+            raise NotImplementedError("drop_clickhouse_view needs existing_select to reverse")
+        return CreateClickHouseViewOp(
+            self.name,
+            self.existing_select,
+            schema=self.schema,
+            definer=self.existing_definer,
+            sql_security=self.existing_sql_security,
+            columns=self.existing_columns,
+        )
+
+    def to_diff_tuple(self) -> tuple[str, str | None, str]:
+        return "drop_clickhouse_view", self.schema, self.name
+
 
 @Operations.implementation_for(DropClickHouseViewOp)
 def _drop_clickhouse_view(operations: Operations, operation: DropClickHouseViewOp) -> None:
     exists = " IF EXISTS" if operation.if_exists else ""
     _exec_sql(operations, f"DROP VIEW{exists} {_view_identifier(operation.name, operation.schema)}")
+
+
+@Operations.register_operation("modify_clickhouse_view_sql_security")
+class ModifyClickHouseViewSQLSecurityOp(MigrateOperation):
+    def __init__(
+        self,
+        name: str,
+        sql_security: str | None = None,
+        *,
+        definer: str | None = None,
+        schema: str | None = None,
+        existing_sql_security: str | None = None,
+        existing_definer: str | None = None,
+    ) -> None:
+        if sql_security is None and definer is None:
+            raise ValueError("modify_clickhouse_view_sql_security requires sql_security or definer")
+        self.name: str = name
+        self.sql_security: str | None = _normalize_sql_security(sql_security)
+        self.definer: str | None = definer
+        self.schema: str | None = schema
+        self.existing_sql_security: str | None = _normalize_sql_security(existing_sql_security)
+        self.existing_definer: str | None = existing_definer
+
+    @classmethod
+    def modify_clickhouse_view_sql_security(
+        cls, operations: Operations, name: str, sql_security: str | None = None, *, definer: str | None = None, schema: str | None = None
+    ) -> Any:
+        """Set SQL security for an ordinary or materialized view. A definer alone selects SQL SECURITY DEFINER."""
+        return operations.invoke(cls(name, sql_security, definer=definer, schema=schema))
+
+    def reverse(self) -> MigrateOperation:
+        if self.existing_sql_security is None and self.existing_definer is None:
+            raise NotImplementedError("modify_clickhouse_view_sql_security needs existing_sql_security or existing_definer to reverse")
+        if self.existing_sql_security == "DEFINER" and self.existing_definer is None:
+            raise NotImplementedError("Reversing to SQL SECURITY DEFINER requires existing_definer")
+        return ModifyClickHouseViewSQLSecurityOp(
+            self.name,
+            self.existing_sql_security,
+            definer=self.existing_definer,
+            schema=self.schema,
+            existing_sql_security=self.sql_security,
+            existing_definer=self.definer,
+        )
+
+    def to_diff_tuple(self) -> tuple[str, str | None, str, str | None, str | None]:
+        return "modify_clickhouse_view_sql_security", self.schema, self.name, self.sql_security, self.definer
+
+
+@Operations.implementation_for(ModifyClickHouseViewSQLSecurityOp)
+def _modify_clickhouse_view_sql_security(operations: Operations, operation: ModifyClickHouseViewSQLSecurityOp) -> None:
+    security = " ".join(_view_security_clauses(operation.definer, operation.sql_security))
+    _exec_sql(operations, f"ALTER TABLE {_view_identifier(operation.name, operation.schema)} MODIFY {security}")
+
+
+@Operations.register_operation("create_clickhouse_database")
+class CreateClickHouseDatabaseOp(MigrateOperation):
+    def __init__(self, name: str, *, engine: str | None = None, comment: str | None = None, if_not_exists: bool = False) -> None:
+        self.name = name
+        self.engine = engine
+        self.comment = comment
+        self.if_not_exists = if_not_exists
+
+    @classmethod
+    def create_clickhouse_database(
+        cls, operations: Operations, name: str, *, engine: str | None = None, comment: str | None = None, if_not_exists: bool = False
+    ) -> Any:
+        """Create a database. Omit engine to use the server default."""
+        return operations.invoke(cls(name, engine=engine, comment=comment, if_not_exists=if_not_exists))
+
+    def reverse(self) -> DropClickHouseDatabaseOp:
+        if self.if_not_exists:
+            raise NotImplementedError("Guarded creation requires an explicit downgrade")
+        return DropClickHouseDatabaseOp(self.name, if_exists=True, existing_engine=self.engine, existing_comment=self.comment or "")
+
+    def to_diff_tuple(self) -> tuple[str, str, str | None, str | None]:
+        return "create_clickhouse_database", self.name, self.engine, self.comment
+
+
+@Operations.implementation_for(CreateClickHouseDatabaseOp)
+def _create_clickhouse_database(operations: Operations, operation: CreateClickHouseDatabaseOp) -> None:
+    exists = " IF NOT EXISTS" if operation.if_not_exists else ""
+    engine = f" ENGINE = {operation.engine}" if operation.engine is not None else ""
+    comment = f" COMMENT {format_str(operation.comment)}" if operation.comment is not None else ""
+    _exec_sql(operations, f"CREATE DATABASE{exists} {quote_identifier(operation.name)}{engine}{comment}")
+
+
+@Operations.register_operation("drop_clickhouse_database")
+class DropClickHouseDatabaseOp(MigrateOperation):
+    def __init__(
+        self, name: str, *, if_exists: bool = False, existing_engine: str | None = None, existing_comment: str | None = None
+    ) -> None:
+        self.name = name
+        self.if_exists = if_exists
+        self.existing_engine = existing_engine
+        self.existing_comment = existing_comment
+
+    @classmethod
+    def drop_clickhouse_database(cls, operations: Operations, name: str, *, if_exists: bool = False) -> Any:
+        """Drop a database and its contents with DROP DATABASE ... SYNC."""
+        return operations.invoke(cls(name, if_exists=if_exists))
+
+    def reverse(self) -> CreateClickHouseDatabaseOp:
+        if self.existing_engine is None and self.existing_comment is None:
+            raise NotImplementedError("drop_clickhouse_database needs the existing engine or comment to reverse")
+        return CreateClickHouseDatabaseOp(self.name, engine=self.existing_engine, comment=self.existing_comment or None)
+
+    def to_diff_tuple(self) -> tuple[str, str]:
+        return "drop_clickhouse_database", self.name
+
+
+@Operations.implementation_for(DropClickHouseDatabaseOp)
+def _drop_clickhouse_database(operations: Operations, operation: DropClickHouseDatabaseOp) -> None:
+    exists = " IF EXISTS" if operation.if_exists else ""
+    _exec_sql(operations, f"DROP DATABASE{exists} {quote_identifier(operation.name)} SYNC")
+
+
+@Operations.register_operation("modify_clickhouse_database_comment")
+class ModifyClickHouseDatabaseCommentOp(MigrateOperation):
+    def __init__(self, name: str, comment: str | None, *, existing_comment: str | None = None) -> None:
+        self.name = name
+        self.comment = comment
+        self.existing_comment = existing_comment
+
+    @classmethod
+    def modify_clickhouse_database_comment(cls, operations: Operations, name: str, comment: str | None) -> Any:
+        """Change a database comment. Pass None to clear it."""
+        return operations.invoke(cls(name, comment))
+
+    def reverse(self) -> ModifyClickHouseDatabaseCommentOp:
+        if self.existing_comment is None:
+            raise NotImplementedError("modify_clickhouse_database_comment needs existing_comment to reverse")
+        return ModifyClickHouseDatabaseCommentOp(self.name, self.existing_comment, existing_comment=self.comment or "")
+
+    def to_diff_tuple(self) -> tuple[str, str, str | None, str | None]:
+        return "modify_clickhouse_database_comment", self.name, self.existing_comment, self.comment
+
+
+@Operations.implementation_for(ModifyClickHouseDatabaseCommentOp)
+def _modify_clickhouse_database_comment(operations: Operations, operation: ModifyClickHouseDatabaseCommentOp) -> None:
+    _exec_sql(operations, f"ALTER DATABASE {quote_identifier(operation.name)} MODIFY COMMENT {format_str(operation.comment or '')}")
 
 
 @Operations.register_operation("create_clickhouse_function")
@@ -967,6 +1240,7 @@ class CreateClickHouseFunctionOp(MigrateOperation):
         *,
         if_not_exists: bool = False,
         or_replace: bool = False,
+        existing_expression: str | None = None,
     ) -> None:
         if if_not_exists and or_replace:
             raise ValueError("if_not_exists and or_replace are mutually exclusive")
@@ -974,6 +1248,7 @@ class CreateClickHouseFunctionOp(MigrateOperation):
         self.expression: str = expression
         self.if_not_exists: bool = if_not_exists
         self.or_replace: bool = or_replace
+        self.existing_expression = existing_expression
 
     @classmethod
     def create_clickhouse_function(
@@ -992,9 +1267,14 @@ class CreateClickHouseFunctionOp(MigrateOperation):
         return operations.invoke(cls(name, expression, if_not_exists=if_not_exists, or_replace=or_replace))
 
     def reverse(self) -> MigrateOperation:
+        if self.or_replace and self.existing_expression is not None:
+            return CreateClickHouseFunctionOp(self.name, self.existing_expression, or_replace=True, existing_expression=self.expression)
         if self.or_replace or self.if_not_exists:
             raise NotImplementedError("Guarded or replacement creation requires an explicit downgrade with the previous definition")
-        return DropClickHouseFunctionOp(self.name, if_exists=True)
+        return DropClickHouseFunctionOp(self.name, if_exists=True, existing_expression=self.expression)
+
+    def to_diff_tuple(self) -> tuple[str, str, str]:
+        return ("replace_clickhouse_function" if self.or_replace else "create_clickhouse_function", self.name, self.expression)
 
 
 @Operations.implementation_for(CreateClickHouseFunctionOp)
@@ -1007,14 +1287,23 @@ def _create_clickhouse_function(operations: Operations, operation: CreateClickHo
 
 @Operations.register_operation("drop_clickhouse_function")
 class DropClickHouseFunctionOp(MigrateOperation):
-    def __init__(self, name: str, *, if_exists: bool = False) -> None:
+    def __init__(self, name: str, *, if_exists: bool = False, existing_expression: str | None = None) -> None:
         self.name: str = name
         self.if_exists: bool = if_exists
+        self.existing_expression = existing_expression
 
     @classmethod
     def drop_clickhouse_function(cls, operations: Operations, name: str, if_exists: bool = False) -> Any:
         """Drop a server-global SQL function."""
         return operations.invoke(cls(name, if_exists=if_exists))
+
+    def reverse(self) -> MigrateOperation:
+        if self.existing_expression is None:
+            raise NotImplementedError("drop_clickhouse_function needs existing_expression to reverse")
+        return CreateClickHouseFunctionOp(self.name, self.existing_expression)
+
+    def to_diff_tuple(self) -> tuple[str, str]:
+        return "drop_clickhouse_function", self.name
 
 
 @Operations.implementation_for(DropClickHouseFunctionOp)
@@ -1038,17 +1327,11 @@ class CreateClickHouseMaterializedViewOp(MigrateOperation):
         refresh: ClickHouseRefresh | None = None,
         empty: bool = False,
         comment: str | None = None,
+        columns: Sequence[Column[Any]] | None = None,
+        definer: str | None = None,
+        sql_security: str | None = None,
     ) -> None:
-        if (to_table is not None) == (engine is not None):
-            raise ValueError("create_clickhouse_materialized_view requires exactly one of to_table or engine")
-        if to_schema is not None and to_table is None:
-            raise ValueError("to_schema requires to_table")
-        if empty and refresh is None:
-            raise ValueError("empty requires refresh")
-        if refresh is not None and not isinstance(refresh, ClickHouseRefresh):
-            raise ValueError("refresh must be a ClickHouseRefresh")
-        if engine is not None and not (isinstance(engine, TableEngine) or isinstance(engine, str) and engine.strip()):
-            raise ValueError("engine must be a TableEngine or a non-empty string")
+        _validate_mv_storage(to_table, to_schema, engine, refresh, empty)
         self.name: str = name
         self.to_table: str | None = to_table
         self.select: str = select
@@ -1059,6 +1342,9 @@ class CreateClickHouseMaterializedViewOp(MigrateOperation):
         self.refresh: ClickHouseRefresh | None = refresh
         self.empty: bool = empty
         self.comment: str | None = comment
+        self.columns: tuple[Column[Any], ...] | None = _view_columns(columns)
+        self.definer: str | None = definer
+        self.sql_security: str | None = _normalize_mv_sql_security(sql_security)
 
     @classmethod
     def create_clickhouse_materialized_view(
@@ -1075,6 +1361,9 @@ class CreateClickHouseMaterializedViewOp(MigrateOperation):
         refresh: ClickHouseRefresh | None = None,
         empty: bool = False,
         comment: str | None = None,
+        columns: Sequence[Column[Any]] | None = None,
+        definer: str | None = None,
+        sql_security: str | None = None,
     ) -> Any:
         """Create a materialized view. select and string engines are raw SQL.
 
@@ -1094,6 +1383,9 @@ class CreateClickHouseMaterializedViewOp(MigrateOperation):
                 refresh=refresh,
                 empty=empty,
                 comment=comment,
+                columns=columns,
+                definer=definer,
+                sql_security=sql_security,
             )
         )
 
@@ -1104,21 +1396,27 @@ class CreateClickHouseMaterializedViewOp(MigrateOperation):
             )
         return DropClickHouseMaterializedViewOp(self.name, if_exists=True, schema=self.schema)
 
+    def to_diff_tuple(self) -> tuple[str, str | None, str, str]:
+        return "create_clickhouse_materialized_view", self.schema, self.name, self.select
+
 
 @Operations.implementation_for(CreateClickHouseMaterializedViewOp)
 def _create_clickhouse_materialized_view(operations: Operations, operation: CreateClickHouseMaterializedViewOp) -> Any:
     exists = " IF NOT EXISTS" if operation.if_not_exists else ""
-    parts = [f"CREATE MATERIALIZED VIEW{exists} {full_table(operation.name, operation.schema)}"]
+    parts = [f"CREATE MATERIALIZED VIEW{exists} {_view_identifier(operation.name, operation.schema)}"]
     if operation.refresh is not None:
         parts.append(operation.refresh.render())
     if operation.to_table is not None:
-        parts.append(f"TO {full_table(operation.to_table, operation.to_schema)}")
+        parts.append(f"TO {_view_identifier(operation.to_table, operation.to_schema)}")
+    if operation.columns is not None:
+        parts.append(_column_list_sql(operations, operation.columns))
     if isinstance(operation.engine, TableEngine):
         parts.append(operation.engine.compile())
     elif operation.engine is not None:
         parts.append(f"ENGINE = {operation.engine}")
     if operation.empty:
         parts.append("EMPTY")
+    parts.extend(_view_security_clauses(operation.definer, operation.sql_security))
     if operation.comment is not None:
         parts.append(f"COMMENT {format_str(operation.comment)}")
     parts.append(f"AS {operation.select}")
@@ -1134,6 +1432,7 @@ class ModifyClickHouseMaterializedViewRefreshOp(MigrateOperation):
         *,
         schema: str | None = None,
         existing_refresh: ClickHouseRefresh | None = None,
+        existing_sql: str | None = None,
     ) -> None:
         if not isinstance(refresh, ClickHouseRefresh):
             raise ValueError("refresh must be a ClickHouseRefresh")
@@ -1145,6 +1444,7 @@ class ModifyClickHouseMaterializedViewRefreshOp(MigrateOperation):
         self.refresh: ClickHouseRefresh = refresh
         self.schema: str | None = schema
         self.existing_refresh: ClickHouseRefresh | None = existing_refresh
+        self.existing_sql: str | None = existing_sql
 
     @classmethod
     def modify_clickhouse_materialized_view_refresh(
@@ -1154,16 +1454,29 @@ class ModifyClickHouseMaterializedViewRefreshOp(MigrateOperation):
         return operations.invoke(cls(name, refresh, schema=schema))
 
     def reverse(self) -> MigrateOperation:
+        if self.existing_sql is not None:
+            return _literal_execute_op(self.existing_sql)
         if self.existing_refresh is None:
             raise NotImplementedError("modify_clickhouse_materialized_view_refresh needs existing_refresh to reverse")
         return ModifyClickHouseMaterializedViewRefreshOp(
             self.name, self.existing_refresh, schema=self.schema, existing_refresh=self.refresh
         )
 
+    def to_diff_tuple(self) -> tuple[str, str | None, str, ClickHouseRefresh]:
+        return "modify_clickhouse_materialized_view_refresh", self.schema, self.name, self.refresh
+
 
 @Operations.implementation_for(ModifyClickHouseMaterializedViewRefreshOp)
 def _modify_clickhouse_materialized_view_refresh(operations: Operations, operation: ModifyClickHouseMaterializedViewRefreshOp) -> None:
-    _exec_sql(operations, f"ALTER TABLE {full_table(operation.name, operation.schema)} MODIFY {operation.refresh.render()}")
+    refresh = operation.refresh
+    impl = operations.get_context().impl
+    if operation.schema is None and not impl.as_sql and any(isinstance(name, str) and "." not in name for name in refresh.depends_on):
+        # ClickHouse 26.3 stores bare MODIFY REFRESH dependencies without a database.
+        assert impl.connection is not None
+        database = _database_name(impl.connection, None)
+        depends_on = tuple((database, name) if isinstance(name, str) and "." not in name else name for name in refresh.depends_on)
+        refresh = replace(refresh, depends_on=depends_on)
+    _exec_sql(operations, f"ALTER TABLE {_view_identifier(operation.name, operation.schema)} MODIFY {refresh.render()}")
 
 
 @Operations.register_operation("modify_clickhouse_materialized_view_query")
@@ -1184,10 +1497,13 @@ class ModifyClickHouseMaterializedViewQueryOp(MigrateOperation):
             raise NotImplementedError("modify_clickhouse_materialized_view_query needs existing_select to reverse")
         return ModifyClickHouseMaterializedViewQueryOp(self.name, self.existing_select, schema=self.schema, existing_select=self.select)
 
+    def to_diff_tuple(self) -> tuple[str, str | None, str, str]:
+        return "modify_clickhouse_materialized_view_query", self.schema, self.name, self.select
+
 
 @Operations.implementation_for(ModifyClickHouseMaterializedViewQueryOp)
 def _modify_clickhouse_materialized_view_query(operations: Operations, operation: ModifyClickHouseMaterializedViewQueryOp) -> None:
-    _exec_sql(operations, f"ALTER TABLE {full_table(operation.name, operation.schema)} MODIFY QUERY {operation.select}")
+    _exec_sql(operations, f"ALTER TABLE {_view_identifier(operation.name, operation.schema)} MODIFY QUERY {operation.select}")
 
 
 @Operations.register_operation("drop_clickhouse_materialized_view")
@@ -1199,11 +1515,13 @@ class DropClickHouseMaterializedViewOp(MigrateOperation):
         if_exists: bool = False,
         schema: str | None = None,
         clickhouse_settings: Mapping[str, Any] | None = None,
+        existing_sql: str | None = None,
     ) -> None:
         self.name: str = name
         self.if_exists: bool = if_exists
         self.schema: str | None = schema
         self.clickhouse_settings: Mapping[str, Any] | None = clickhouse_settings
+        self.existing_sql: str | None = existing_sql
 
     @classmethod
     def drop_clickhouse_materialized_view(
@@ -1224,11 +1542,19 @@ class DropClickHouseMaterializedViewOp(MigrateOperation):
             )
         )
 
+    def reverse(self) -> MigrateOperation:
+        if self.existing_sql is None:
+            raise NotImplementedError
+        return _literal_execute_op(self.existing_sql)
+
+    def to_diff_tuple(self) -> tuple[str, str | None, str]:
+        return "drop_clickhouse_materialized_view", self.schema, self.name
+
 
 @Operations.implementation_for(DropClickHouseMaterializedViewOp)
 def _drop_clickhouse_materialized_view(operations: Operations, operation: DropClickHouseMaterializedViewOp) -> Any:
     exists = " IF EXISTS" if operation.if_exists else ""
-    sql = f"DROP VIEW{exists} {full_table(operation.name, operation.schema)}{_settings_suffix(operation.clickhouse_settings)}"
+    sql = f"DROP VIEW{exists} {_view_identifier(operation.name, operation.schema)}{_settings_suffix(operation.clickhouse_settings)}"
     return _exec_sql(operations, sql)
 
 
@@ -1312,11 +1638,10 @@ def _create_clickhouse_dictionary(operations: Operations, operation: CreateClick
     layout = operation.layout if "(" in operation.layout else f"{operation.layout}()"
     for column in operation.columns:
         check_dictionary_column(column, operation.name)
-    dialect = literal_dialect(operations.get_context().dialect)
-    columns = ", ".join(column_specification(dialect, column) for column in operation.columns)
+    columns = _column_list_sql(operations, operation.columns)
     sql = (
         f"CREATE DICTIONARY{exists} {full_table(operation.name, operation.schema)} "
-        f"({columns}) "
+        f"{columns} "
         f"PRIMARY KEY {operation.primary_key} SOURCE({operation.source}) "
         f"LAYOUT({layout}) LIFETIME({operation.lifetime})"
     )
@@ -1415,6 +1740,7 @@ _ModifyClickHouseTableSettingsOp = ModifyClickHouseTableSettingsOp
 _ResetClickHouseTableSettingsOp = ResetClickHouseTableSettingsOp
 _CreateClickHouseViewOp = CreateClickHouseViewOp
 _DropClickHouseViewOp = DropClickHouseViewOp
+_ModifyClickHouseViewSQLSecurityOp = ModifyClickHouseViewSQLSecurityOp
 _CreateClickHouseFunctionOp = CreateClickHouseFunctionOp
 _DropClickHouseFunctionOp = DropClickHouseFunctionOp
 _CreateClickHouseMaterializedViewOp = CreateClickHouseMaterializedViewOp

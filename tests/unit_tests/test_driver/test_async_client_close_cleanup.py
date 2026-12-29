@@ -72,6 +72,24 @@ async def test_cancelled_close_force_closes_detached_session():
 
 
 @pytest.mark.asyncio
+async def test_close_cancelled_before_detach_force_closes_session():
+    backend = _build_backend()
+    backend.ensure_session()
+    lease, session, connector = _current_session(backend)
+    lease.acquire()
+
+    close_task = asyncio.create_task(backend.close())
+    await asyncio.sleep(0)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert session.closed
+    assert connector.closed
+    lease.release()
+
+
+@pytest.mark.asyncio
 async def test_cancellation_during_session_close_force_closes_owned_connector(monkeypatch):
     close_started = asyncio.Event()
     close_blocked = asyncio.Event()

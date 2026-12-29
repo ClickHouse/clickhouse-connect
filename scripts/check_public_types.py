@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 
+ASYNC_BACKEND_MEMBER_PREFIX = "clickhouse_connect.driver._asyncbackendclient.AsyncBackendClient."
+
 
 def run_verifytypes(package: str, python: str | None) -> dict:
     env = dict(os.environ)
@@ -44,7 +46,7 @@ def main() -> int:
         "--max-untyped",
         type=int,
         required=True,
-        help="Max exported public symbols allowed to lack a complete type (the ratchet baseline)",
+        help="Max public API symbols allowed to lack a complete type (the ratchet baseline)",
     )
     ap.add_argument("--python", help="Interpreter of the environment where the package is installed")
     ap.add_argument("--top", type=int, default=30, help="How many untyped public symbols to list")
@@ -74,13 +76,21 @@ def main() -> int:
 
     symbols = summary.get("symbols", [])
     untyped = [s for s in symbols if s.get("isExported") and not s.get("isTypeKnown", True)]
-    # Gate on pyright's authoritative summary counts rather than the per-symbol flag.
-    count = counts["withAmbiguousType"] + counts["withUnknownType"]
+    # Verifytypes omits the members AsyncClient inherits from the private base.
+    inherited_untyped = [
+        s
+        for s in symbols
+        if not s.get("isExported") and s["name"].startswith(ASYNC_BACKEND_MEMBER_PREFIX) and not s.get("isTypeKnown", True)
+    ]
+    count = counts["withAmbiguousType"] + counts["withUnknownType"] + len(inherited_untyped)
+    untyped.extend(inherited_untyped)
 
-    print(f"public type completeness: {score}%  ({count} untyped, baseline {args.max_untyped})")
+    print(f"public type completeness: {score}% exported ({count} untyped, baseline {args.max_untyped})")
     print(
         f"  exported symbols: known={counts['withKnownType']} ambiguous={counts['withAmbiguousType']} unknown={counts['withUnknownType']}"
     )
+    if inherited_untyped:
+        print(f"  additional untyped AsyncBackendClient members: {len(inherited_untyped)}")
     if untyped:
         print(f"  top {min(args.top, count)} public symbols missing complete types:")
         for s in untyped[: args.top]:

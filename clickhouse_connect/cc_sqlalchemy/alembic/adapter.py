@@ -1,5 +1,5 @@
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
 from alembic.autogenerate import render
 from alembic.autogenerate.api import AutogenContext
@@ -7,12 +7,16 @@ from alembic.autogenerate.compare import comparators
 from alembic.operations import Operations, ops
 from alembic.runtime.migration import MigrationContext
 from alembic.util import CommandError, DispatchPriority, PriorityDispatchResult
+from sqlalchemy import Column
 
 from clickhouse_connect.cc_sqlalchemy._schema import COLUMN_OPTIONS, TABLE_OPTIONS, canonical_schema_kwargs
 from clickhouse_connect.cc_sqlalchemy.alembic.impl import _STANDARD_INDEX_MESSAGE, ClickHouseImpl
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     ClickHouseIndex,
     ClickHouseProjection,
+    CreateClickHouseDatabaseOp,
+    DropClickHouseDatabaseOp,
+    ModifyClickHouseDatabaseCommentOp,
     _AddClickHouseIndexesOp,
     _AddClickHouseIndexOp,
     _AddClickHouseProjectionOp,
@@ -34,8 +38,10 @@ from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     _ModifyClickHouseMaterializedViewQueryOp,
     _ModifyClickHouseMaterializedViewRefreshOp,
     _ModifyClickHouseTableSettingsOp,
+    _ModifyClickHouseViewSQLSecurityOp,
     _ReloadClickHouseDictionaryOp,
     _ResetClickHouseTableSettingsOp,
+    _StoredViewDefault,
 )
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import ChSqlaType
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import TableEngine
@@ -109,7 +115,14 @@ def _render_clickhouse_column(column, autogen_context: AutogenContext) -> str:
     opts = []
 
     if column.server_default:
-        rendered_default = render._render_server_default(column.server_default, autogen_context)
+        rendered_default: str | Literal[False] | None
+        if isinstance(getattr(column.server_default, "arg", None), _StoredViewDefault):
+            rendered_default = render._user_defined_render("server_default", column.server_default, autogen_context)
+            if rendered_default is False:
+                prefix = render._sqlalchemy_autogenerate_prefix(autogen_context)
+                rendered_default = f"{prefix}literal_column({column.server_default.arg.name!r})"
+        else:
+            rendered_default = render._render_server_default(column.server_default, autogen_context)
         if rendered_default:
             if render._should_render_server_default_positionally(column.server_default):
                 args.append(rendered_default)
@@ -453,13 +466,27 @@ def _render_reset_clickhouse_table_settings(autogen_context: AutogenContext, op:
     )
 
 
+def _render_column_list(autogen_context: AutogenContext, columns: Sequence["Column[Any]"]) -> str:
+    rendered = (_render_clickhouse_column(column, autogen_context) for column in columns)
+    return "[" + ", ".join(column for column in rendered if column) + "]"
+
+
 @render.renderers.dispatch_for(_CreateClickHouseViewOp)
 def _render_create_clickhouse_view(autogen_context: AutogenContext, op: _CreateClickHouseViewOp) -> str:
+    args = [repr(op.name), repr(op.select)]
+    if op.columns is not None:
+        args.append(f"columns={_render_column_list(autogen_context, op.columns)}")
     return _render_op_call(
         autogen_context,
         "create_clickhouse_view",
-        [repr(op.name), repr(op.select)],
-        _optional_kwargs(("if_not_exists", op.if_not_exists, False), ("or_replace", op.or_replace, False), ("schema", op.schema, None)),
+        args,
+        _optional_kwargs(
+            ("if_not_exists", op.if_not_exists, False),
+            ("or_replace", op.or_replace, False),
+            ("schema", op.schema, None),
+            ("definer", op.definer, None),
+            ("sql_security", op.sql_security, None),
+        ),
     )
 
 
@@ -471,6 +498,38 @@ def _render_drop_clickhouse_view(autogen_context: AutogenContext, op: _DropClick
         [repr(op.name)],
         _optional_kwargs(("if_exists", op.if_exists, False), ("schema", op.schema, None)),
     )
+
+
+@render.renderers.dispatch_for(_ModifyClickHouseViewSQLSecurityOp)
+def _render_modify_clickhouse_view_sql_security(autogen_context: AutogenContext, op: _ModifyClickHouseViewSQLSecurityOp) -> str:
+    return _render_op_call(
+        autogen_context,
+        "modify_clickhouse_view_sql_security",
+        [repr(op.name)],
+        _optional_kwargs(("sql_security", op.sql_security, None), ("definer", op.definer, None), ("schema", op.schema, None)),
+    )
+
+
+@render.renderers.dispatch_for(CreateClickHouseDatabaseOp)
+def _render_create_clickhouse_database(autogen_context: AutogenContext, op: CreateClickHouseDatabaseOp) -> str:
+    return _render_op_call(
+        autogen_context,
+        "create_clickhouse_database",
+        [repr(op.name)],
+        _optional_kwargs(("engine", op.engine, None), ("comment", op.comment, None), ("if_not_exists", op.if_not_exists, False)),
+    )
+
+
+@render.renderers.dispatch_for(DropClickHouseDatabaseOp)
+def _render_drop_clickhouse_database(autogen_context: AutogenContext, op: DropClickHouseDatabaseOp) -> str:
+    return _render_op_call(
+        autogen_context, "drop_clickhouse_database", [repr(op.name)], _optional_kwargs(("if_exists", op.if_exists, False))
+    )
+
+
+@render.renderers.dispatch_for(ModifyClickHouseDatabaseCommentOp)
+def _render_modify_clickhouse_database_comment(autogen_context: AutogenContext, op: ModifyClickHouseDatabaseCommentOp) -> str:
+    return _render_op_call(autogen_context, "modify_clickhouse_database_comment", [repr(op.name), repr(op.comment)], [])
 
 
 @render.renderers.dispatch_for(_CreateClickHouseFunctionOp)
@@ -496,10 +555,13 @@ def _render_create_clickhouse_materialized_view(autogen_context: AutogenContext,
         autogen_context.imports.add("from clickhouse_connect.cc_sqlalchemy.alembic import ClickHouseRefresh")
     if isinstance(op.engine, TableEngine):
         autogen_context.imports.add("from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import *  # noqa: F401,F403")
+    args = [repr(op.name), repr(op.to_table), repr(op.select)]
+    if op.columns is not None:
+        args.append(f"columns={_render_column_list(autogen_context, op.columns)}")
     return _render_op_call(
         autogen_context,
         "create_clickhouse_materialized_view",
-        [repr(op.name), repr(op.to_table), repr(op.select)],
+        args,
         _optional_kwargs(
             ("if_not_exists", op.if_not_exists, False),
             ("schema", op.schema, None),
@@ -508,6 +570,8 @@ def _render_create_clickhouse_materialized_view(autogen_context: AutogenContext,
             ("refresh", op.refresh, None),
             ("empty", op.empty, False),
             ("comment", op.comment, None),
+            ("definer", op.definer, None),
+            ("sql_security", op.sql_security, None),
         ),
     )
 
@@ -549,11 +613,10 @@ def _render_drop_clickhouse_materialized_view(autogen_context: AutogenContext, o
 
 @render.renderers.dispatch_for(_CreateClickHouseDictionaryOp)
 def _render_create_clickhouse_dictionary(autogen_context: AutogenContext, op: _CreateClickHouseDictionaryOp) -> str:
-    columns = "[" + ", ".join(_render_clickhouse_column(column, autogen_context) for column in op.columns) + "]"
     return _render_op_call(
         autogen_context,
         "create_clickhouse_dictionary",
-        [repr(op.name), columns],
+        [repr(op.name), _render_column_list(autogen_context, op.columns)],
         _optional_kwargs(
             ("primary_key", op.primary_key, None),
             ("source", op.source, None),

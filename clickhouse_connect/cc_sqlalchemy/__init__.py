@@ -7,6 +7,14 @@ from clickhouse_connect.cc_sqlalchemy._compat import register_clickhouse_alias
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import schema_types
 from clickhouse_connect.cc_sqlalchemy.ddl import tableengine as engines
 from clickhouse_connect.cc_sqlalchemy.ddl.dictionary import Dictionary
+from clickhouse_connect.cc_sqlalchemy.ddl.entity import (
+    ClickHouseDatabase,
+    ClickHouseEntity,
+    ClickHouseFunction,
+    ClickHouseMaterializedView,
+    ClickHouseView,
+    register_entities,
+)
 from clickhouse_connect.cc_sqlalchemy.ddl.index import ClickHouseIndex
 from clickhouse_connect.cc_sqlalchemy.ddl.projection import ClickHouseProjection
 from clickhouse_connect.cc_sqlalchemy.ddl.refresh import ClickHouseRefresh
@@ -47,6 +55,12 @@ __all__ = [
     "ClickHouseIndex",
     "ClickHouseProjection",
     "ClickHouseRefresh",
+    "ClickHouseDatabase",
+    "ClickHouseEntity",
+    "ClickHouseFunction",
+    "ClickHouseMaterializedView",
+    "ClickHouseView",
+    "register_entities",
     "engines",
     "types",
     "Cursor",

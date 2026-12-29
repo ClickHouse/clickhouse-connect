@@ -1,4 +1,6 @@
-from datetime import date, datetime, timedelta
+import struct
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -123,6 +125,11 @@ DECODE_CASES = [
         id="json-skip-lists",
     ),
     pytest.param(b"\x1e\x00\x00", [], id="array-nothing-empty"),
+    pytest.param(b"\x1e\x16\x20\x00", [], id="array-fixed-string-empty"),
+    pytest.param(b"\x1e\x23\x16\x10\x01\x01", [None], id="array-nullable-fixed-string-null"),
+    pytest.param(b"\x1f\x02\x23\x16\x40\x01\x01\x07", (None, 7), id="tuple-nullable-fixed-string-null"),
+    pytest.param(b"\x27\x15\x16\x14\x00", {}, id="map-fixed-string-empty"),
+    pytest.param(b"\x1e\x16" + _leb128(0xFFFFFF) + b"\x00", [], id="array-max-fixed-string-empty"),
     pytest.param(b"\x1e\x1e\x1f\x00" + b"\x02\x02\x01", [[(), ()], [()]], id="array-array-empty-tuple"),
 ]
 
@@ -192,6 +199,16 @@ REJECT_CASES = [
     pytest.param(b"\x01\x05\xff", id="trailing-bytes"),
     # unknown type index (0x36 QBit)
     pytest.param(b"\x36\x0d\x08", id="unsupported-index"),
+    pytest.param(b"\x16\x20", id="fixed-string-value-exceeds-input"),
+    pytest.param(b"\x1e\x16" + _leb128(0x1000000) + b"\x00", id="fixed-string-width-exceeds-limit"),
+    pytest.param(b"\x30\x00\x00\x00\x00\x00\x00" + _leb128(2**40), id="json-value-path-count"),
+    pytest.param(bytes.fromhex("300000000000000180808080808080804078"), id="json-value-path-length"),
+    pytest.param(b"\x17" + _leb128(2**40), id="enum-label-count"),
+    pytest.param(b"\x17\x01" + _leb128(2**40), id="enum8-label-length"),
+    pytest.param(b"\x18\x01" + _leb128(2**40), id="enum16-label-length"),
+    pytest.param(b"\x2c" + _leb128(2**40), id="custom-name-length"),
+    pytest.param(b"\x12" + _leb128(2**40), id="timezone-name-length"),
+    pytest.param(b"\x20\x01" + _leb128(2**40), id="tuple-name-length"),
 ]
 
 
@@ -226,3 +243,83 @@ def test_decode_binary_value_truncated(encoded: bytes):
 def test_shared_data_value_falls_back_to_raw_bytes(encoded: bytes):
     # the public entry point never raises; undecodable input comes back verbatim
     assert decode_shared_data_value(encoded, CTX) == encoded
+
+
+@pytest.mark.parametrize("index,precision,size", [(0x19, 9, 4), (0x1A, 18, 8), (0x1B, 38, 16), (0x1C, 76, 32)])
+@pytest.mark.parametrize("scale", [0, 2, "max"])
+@pytest.mark.parametrize("decoder", [_decode_binary_value, decode_shared_data_value, decode_shared_variant_value])
+def test_decimal_single_values(index, precision, size, scale, decoder):
+    scale = precision if scale == "max" else scale
+    payload = bytes((index, precision, scale)) + (-13).to_bytes(size, "little", signed=True)
+    assert decoder(payload, CTX) == Decimal((1, (1, 3), -scale))
+
+
+@pytest.mark.parametrize(
+    "encoded,expected",
+    [
+        (b"\x16\x03x\x00\xff", b"x\x00\xff"),
+        (b"\x17\x01\x06user_1\xfd\xfd", "user_1"),
+        (b"\x18\x01\x06user_2\x2d\x01\x2d\x01", "user_2"),
+        (b"\x22\x0a" + _i64(-13), -13),
+        (b"\x2c\x05Point" + struct.pack("<dd", 1.5, -2.5), (1.5, -2.5)),
+        (b"\x2c\x04Ring\x01" + struct.pack("<dd", 1.5, -2.5), [(1.5, -2.5)]),
+        (b"\x2c\x0aMultiPoint\x01" + struct.pack("<dd", 1.5, -2.5), [(1.5, -2.5)]),
+        (b"\x1f\x01\x16\x01x", (b"x",)),
+    ],
+)
+def test_shared_scalar_prefixes(encoded, expected):
+    assert _decode_binary_value(encoded, CTX) == expected
+    assert decode_shared_variant_value(encoded, CTX) == expected
+    assert decode_shared_data_value(encoded, CTX) == expected
+
+
+@pytest.mark.parametrize("type_prefix,value_prefix", [(b"", b""), (b"\x1e", b"\x01"), (b"\x1f\x01", b""), (b"\x1e\x1f\x01", b"\x01")])
+def test_shared_geometry_falls_back_to_raw_bytes(type_prefix, value_prefix):
+    encoded = type_prefix + b"\x2c\x08Geometry" + value_prefix + b"\x03" + struct.pack("<dd", 1.5, -2.5)
+    with pytest.raises(UnsupportedBinaryTypeError, match="Geometry"):
+        _decode_binary_value(encoded, CTX)
+    assert decode_shared_variant_value(encoded, CTX) == encoded
+    assert decode_shared_data_value(encoded, CTX) == encoded
+
+
+@pytest.mark.parametrize(
+    "prefix,ticks,expected",
+    [
+        (b"\x13\x08", 170416464512345678, datetime(2024, 1, 2, 3, 4, 5, 123456)),
+        (b"\x34\x01", -11, timedelta(seconds=-1.1)),
+    ],
+)
+def test_shared_temporal_scale_without_numpy_unit(prefix, ticks, expected):
+    pytest.importorskip("numpy")
+    context = QueryContext(use_numpy=True)
+    assert _decode_binary_value(prefix + _i64(ticks), context) == expected
+
+
+@pytest.mark.parametrize(
+    "prefix,ticks,query_formats,expected",
+    [
+        (b"\x13\x08", 170416464512345678, {"dAtEtImE64": "int"}, 170416464512345678),
+        (b"\x34\x01", 11, {"Time64": "int"}, 11),
+        (b"\x34\x01", -11, {"Time64": "string"}, "-000:00:01.1"),
+        (b"\x34\x01", 11, {"Time64": "time"}, time(0, 0, 1, 100000)),
+    ],
+)
+def test_shared_odd_scale_temporal_read_formats(prefix, ticks, query_formats, expected):
+    pytest.importorskip("numpy")
+    context = QueryContext(use_numpy=True, query_formats=query_formats)
+    assert _decode_binary_value(prefix + _i64(ticks), context) == expected
+
+
+@pytest.mark.parametrize("timezone_source", ["column", "response"])
+def test_shared_odd_scale_preserves_active_timezone(timezone_source):
+    pytest.importorskip("numpy")
+    zone = ZoneInfo("Asia/Tokyo")
+    context = QueryContext(use_numpy=True)
+    if timezone_source == "column":
+        context.column_tz = zone
+    else:
+        context.response_tz = zone
+    encoded = b"\x13\x02" + _i64(170416464513)
+    result = _decode_binary_value(encoded, context)
+    assert result == datetime(2024, 1, 2, 12, 4, 5, 130000, tzinfo=zone)
+    assert result.tzinfo == zone

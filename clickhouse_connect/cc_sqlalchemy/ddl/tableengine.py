@@ -122,7 +122,7 @@ def repr_engine_value(value: Any) -> str:
     if isinstance(value, TextClause):
         return f"sa.text({value.text!r})"
     if isinstance(value, Column):
-        return repr(value.name)
+        return repr(quote_identifier(value.name))
     if isinstance(value, tuple):
         items = ", ".join(repr_engine_value(item) for item in value)
         if len(value) == 1:

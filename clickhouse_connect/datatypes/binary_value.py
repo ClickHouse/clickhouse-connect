@@ -23,8 +23,7 @@ Values are read from the driver's regular ``ResponseBuffer`` (the compiled one
 when available) because the optimized column readers require that concrete
 type.
 
-Type indexes without a handler here (Enum, Decimal, FixedString, Interval,
-Variant, AggregateFunction, geo types) raise ``UnsupportedBinaryTypeError`` and
+Type indexes without a handler here (Variant and AggregateFunction) raise ``UnsupportedBinaryTypeError`` and
 the caller keeps its existing fallback. JSON normalizes these types before they
 reach shared data, but Dynamic can retain unsupported types.
 """
@@ -34,6 +33,8 @@ from typing import Any
 from clickhouse_connect.datatypes.base import ClickHouseType
 from clickhouse_connect.datatypes.container import Map, Tuple
 from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.string import FixedString
+from clickhouse_connect.datatypes.temporal import DateTime64, Time64
 from clickhouse_connect.driver.ctypes import RespBuffCls
 from clickhouse_connect.driver.exceptions import StreamCompleteException
 from clickhouse_connect.driver.query import QueryContext
@@ -74,17 +75,27 @@ NOTHING = 0x00
 DATETIME_TZ = 0x12
 DATETIME64 = 0x13
 DATETIME64_TZ = 0x14
+FIXED_STRING = 0x16
+ENUM8 = 0x17
+ENUM16 = 0x18
+DECIMAL32 = 0x19
+DECIMAL64 = 0x1A
+DECIMAL128 = 0x1B
+DECIMAL256 = 0x1C
 ARRAY = 0x1E
 TUPLE = 0x1F
 NAMED_TUPLE = 0x20
+INTERVAL = 0x22
 NULLABLE = 0x23
 LOW_CARDINALITY = 0x26
 MAP = 0x27
 DYNAMIC = 0x2B
+CUSTOM = 0x2C
 JSON = 0x30
 TIME64 = 0x34
 
 MAX_SUB_SECOND_SCALE = 9
+MAX_FIXED_STRING_SIZE = 0xFFFFFF
 # Values of a zero-width type (an empty Tuple) occupy no bytes, so their
 # element counts cannot be validated against the input length.  Bound them
 # separately so a desynced parse fails instead of building an arbitrarily
@@ -170,6 +181,11 @@ def _scalar(type_name: str) -> _Node:
     return _Node("scalar", ch_type=get_from_name(type_name))
 
 
+def _scaled_temporal(type_name: str, scale: int, timezone_arg: str = "") -> _Node:
+    kind = "scalar" if scale in (0, 3, 6, 9) else "odd_scale"
+    return _Node(kind, ch_type=get_from_name(f"{type_name}({scale}{timezone_arg})"))
+
+
 def _quote(name: str) -> str:
     escaped = name.replace("\\", "\\\\").replace("'", "\\'")
     return f"'{escaped}'"
@@ -189,7 +205,12 @@ def _child_of(node: _Node) -> _Node:
     return node.child
 
 
-def _read_encoded_type(source: ByteSource) -> _Node:
+def _read_bounded_string(source: ByteSource, limits: _Limits) -> str:
+    length = _read_element_count(source, False, limits, "Type name byte")
+    return source.read_bytes(length).decode("utf8")
+
+
+def _read_encoded_type(source: ByteSource, limits: _Limits) -> _Node:
     """Parse a binary type encoding, leaving the cursor at the start of the value."""
     idx = source.read_byte()
 
@@ -201,44 +222,44 @@ def _read_encoded_type(source: ByteSource) -> _Node:
         return _Node("nothing")
 
     if idx == DATETIME_TZ:
-        return _scalar(f"DateTime({_quote(source.read_leb128_str())})")
+        return _scalar(f"DateTime({_quote(_read_bounded_string(source, limits))})")
 
     if idx == DATETIME64:
-        return _scalar(f"DateTime64({_read_scale(source)})")
+        return _scaled_temporal("DateTime64", _read_scale(source))
 
     if idx == DATETIME64_TZ:
         scale = _read_scale(source)
-        return _scalar(f"DateTime64({scale}, {_quote(source.read_leb128_str())})")
+        return _scaled_temporal("DateTime64", scale, f", {_quote(_read_bounded_string(source, limits))}")
 
     if idx == TIME64:
-        return _scalar(f"Time64({_read_scale(source)})")
+        return _scaled_temporal("Time64", _read_scale(source))
 
     if idx == ARRAY:
-        return _Node("array", child=_read_encoded_type(source))
+        return _Node("array", child=_read_encoded_type(source, limits))
 
     if idx == NULLABLE:
-        return _Node("nullable", child=_read_encoded_type(source))
+        return _Node("nullable", child=_read_encoded_type(source, limits))
 
     if idx == LOW_CARDINALITY:
         # LowCardinality delegates to the dictionary type's serializeBinary
-        return _read_encoded_type(source)
+        return _read_encoded_type(source, limits)
 
     if idx == MAP:
-        key = _read_encoded_type(source)
-        value = _read_encoded_type(source)
+        key = _read_encoded_type(source, limits)
+        value = _read_encoded_type(source, limits)
         return _Node("map", children=[key, value])
 
     if idx == TUPLE:
-        count = source.read_leb128()
-        return _Node("tuple", children=[_read_encoded_type(source) for _ in range(count)])
+        count = _read_element_count(source, False, limits, "Tuple type")
+        return _Node("tuple", children=[_read_encoded_type(source, limits) for _ in range(count)])
 
     if idx == NAMED_TUPLE:
-        count = source.read_leb128()
+        count = _read_element_count(source, False, limits, "Named tuple type")
         names = []
         children = []
         for _ in range(count):
-            names.append(source.read_leb128_str())
-            children.append(_read_encoded_type(source))
+            names.append(_read_bounded_string(source, limits))
+            children.append(_read_encoded_type(source, limits))
         return _Node("named_tuple", children=children, names=names)
 
     if idx == DYNAMIC:
@@ -250,16 +271,60 @@ def _read_encoded_type(source: ByteSource) -> _Node:
         source.read_leb128()  # max_dynamic_paths (var_uint)
         source.read_byte()  # uint8 max_dynamic_types
         typed_paths = {}
-        for _ in range(source.read_leb128()):
-            path = source.read_leb128_str()
-            typed_paths[path] = _read_encoded_type(source)
-        for _ in range(source.read_leb128()):  # SKIP paths
-            source.read_leb128_str()
-        for _ in range(source.read_leb128()):  # SKIP REGEXP
-            source.read_leb128_str()
+        for _ in range(_read_element_count(source, False, limits, "JSON typed path")):
+            path = _read_bounded_string(source, limits)
+            typed_paths[path] = _read_encoded_type(source, limits)
+        for _ in range(_read_element_count(source, False, limits, "JSON skip path")):
+            _read_bounded_string(source, limits)
+        for _ in range(_read_element_count(source, False, limits, "JSON skip regexp")):
+            _read_bounded_string(source, limits)
         return _Node("json", typed_paths=typed_paths)
 
+    if idx in (DECIMAL32, DECIMAL64, DECIMAL128, DECIMAL256):
+        precision = source.read_byte()
+        scale = source.read_byte()
+        return _scalar(f"Decimal({precision}, {scale})")
+
+    if idx == FIXED_STRING:
+        length = source.read_leb128()
+        if length > MAX_FIXED_STRING_SIZE:
+            raise UnsupportedBinaryTypeError(f"FixedString size {length} exceeds {MAX_FIXED_STRING_SIZE}")
+        if length > limits.input_len:
+            # Empty containers and NULLs never read the FixedString payload.
+            return _Node("oversize_fixed_string", ch_type=get_from_name(f"FixedString({length})"))
+        return _scalar(f"FixedString({length})")
+
+    if idx in (ENUM8, ENUM16):
+        entries = []
+        for _ in range(_read_element_count(source, False, limits, "Enum label")):
+            label = _read_bounded_string(source, limits)
+            value = source.read_array("b" if idx == ENUM8 else "h", 1)[0]
+            entries.append(f"{_quote(label)} = {value}")
+        return _scalar(f"Enum{8 if idx == ENUM8 else 16}({', '.join(entries)})")
+
+    if idx == INTERVAL:
+        kind = source.read_byte()
+        units = ("Nanosecond", "Microsecond", "Millisecond", "Second", "Minute", "Hour", "Day", "Week", "Month", "Quarter", "Year")
+        if kind >= len(units):
+            raise UnsupportedBinaryTypeError(f"Unknown Interval kind {kind}")
+        return _scalar(f"Interval{units[kind]}")
+
+    if idx == CUSTOM:
+        return _geo_node(_read_bounded_string(source, limits))
+
     raise UnsupportedBinaryTypeError(f"Unhandled binary type index 0x{idx:02X}")
+
+
+def _geo_node(name: str) -> _Node:
+    if name == "Point":
+        return _Node("tuple", children=[_scalar("Float64"), _scalar("Float64")])
+    if name in ("Ring", "LineString", "MultiPoint"):
+        return _Node("array", child=_geo_node("Point"))
+    if name in ("Polygon", "MultiLineString"):
+        return _Node("array", child=_geo_node("Ring"))
+    if name == "MultiPolygon":
+        return _Node("array", child=_geo_node("Polygon"))
+    raise UnsupportedBinaryTypeError(f"Unknown custom type {name}")
 
 
 def _read_element_count(source: ByteSource, zero_width: bool, limits: _Limits, what: str) -> int:
@@ -283,7 +348,7 @@ def _read_element_count(source: ByteSource, zero_width: bool, limits: _Limits, w
 
 def _read_self_describing(source: ByteSource, ctx: QueryContext, limits: _Limits, format_json: bool) -> Any:
     """Read one ``<encoded type><value>`` pair, as written by SerializationDynamic."""
-    node = _read_encoded_type(source)
+    node = _read_encoded_type(source, limits)
     if node.kind == "nothing":
         # SerializationDynamic encodes a null value as the bare Nothing type
         return None
@@ -294,7 +359,7 @@ def _read_binary_value(source: ByteSource, node: _Node, ctx: QueryContext, limit
     """Read one value in ISerialization::serializeBinary format."""
     kind = node.kind
 
-    if kind == "scalar":
+    if kind == "scalar" or (kind == "odd_scale" and not ctx.use_numpy):
         ch_type = node.ch_type
         assert ch_type is not None
         read_state = ch_type.read_column_prefix(source, ctx)
@@ -359,8 +424,8 @@ def _read_binary_value(source: ByteSource, node: _Node, ctx: QueryContext, limit
 
         typed_paths = node.typed_paths
         obj: dict[str, Any] = {}
-        for _ in range(source.read_leb128()):
-            path = source.read_leb128_str()
+        for _ in range(_read_element_count(source, False, limits, "JSON value path")):
+            path = _read_bounded_string(source, limits)
             path_node = typed_paths.get(path)
             if path_node is None:
                 # dynamic path or shared data: value is self describing
@@ -370,6 +435,27 @@ def _read_binary_value(source: ByteSource, node: _Node, ctx: QueryContext, limit
             if path_node is not None or value is not None:
                 _nest_value(obj, path, value)
         return any_to_json(obj) if format_json and JSON.read_format(ctx) == "string" else obj
+
+    if kind == "oversize_fixed_string":
+        ch_type = node.ch_type
+        assert isinstance(ch_type, FixedString)
+        raise UnsupportedBinaryTypeError(f"FixedString size {ch_type.byte_size} exceeds bound {limits.input_len}")
+
+    if kind == "odd_scale":
+        ch_type = node.ch_type
+        assert isinstance(ch_type, (DateTime64, Time64))
+        ticks = source.read_array("q", 1)
+        fmt = ch_type.read_format(ctx)
+        if fmt == "int":
+            return ticks[0]
+        if isinstance(ch_type, DateTime64):
+            active_tz = ctx.active_tz(ch_type.tzinfo)
+            return (ch_type._read_binary_tz(ticks, active_tz) if active_tz else ch_type._read_binary_naive(ticks))[0]
+        if fmt == "string":
+            return ch_type._ticks_to_string(ticks[0])
+        if fmt == "time":
+            return ch_type._ticks_to_time(ticks[0])
+        return ch_type._ticks_to_timedelta(ticks[0])
 
     raise UnsupportedBinaryTypeError(f"Unhandled node kind {kind}")
 
@@ -386,11 +472,12 @@ def _decode_binary_value(binary_data: bytes, ctx: QueryContext, *, format_json: 
     :raises StreamCompleteException: If ``binary_data`` is truncated.
     """
     source = _byte_source(binary_data)
-    node = _read_encoded_type(source)
+    limits = _Limits(len(binary_data))
+    node = _read_encoded_type(source, limits)
     if node.kind == "nothing":
         # Shared data never stores nulls; a bare Nothing type is corrupt input
         raise UnsupportedBinaryTypeError("Nothing is not a serializable value type")
-    value = _read_binary_value(source, node, ctx, _Limits(len(binary_data)), format_json)
+    value = _read_binary_value(source, node, ctx, limits, format_json)
     try:
         source.read_byte()
     except StreamCompleteException:

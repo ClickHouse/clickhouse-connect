@@ -1,6 +1,14 @@
+import asyncio
+import gc
+import os
+import subprocess
+import sys
+import threading
+
 import pytest
 from clickhouse_connect.driverc.buffer import ResponseBuffer as CResponseBuffer
 
+from clickhouse_connect.driver.asyncqueue import AsyncSyncQueue
 from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
@@ -34,6 +42,104 @@ def test_gen_and_exception_tag_exposed():
         buff = cls(Source())
         assert next(buff.gen) == b"chunk_1"
         assert buff.exception_tag == "TAG13"
+
+
+def test_compiled_buffer_closes_source_during_cyclic_collection():
+    closed = []
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+            self.ready = True
+
+        def close(self):
+            closed.append(self.ready)
+
+    source = Source()
+    source.buffer = CResponseBuffer(source)
+    del source
+    gc.collect()
+
+    assert closed == [True]
+
+
+def test_compiled_buffer_finalized_under_queue_lock_does_not_deadlock():
+    queue: AsyncSyncQueue[bytes] = AsyncSyncQueue(maxsize=1)
+    outcome = []
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+            self._loop = asyncio.get_running_loop()
+
+        def close(self):
+            queue.shutdown()
+
+    async def put_while_collecting():
+        loop = asyncio.get_running_loop()
+        create_future = loop.create_future
+        held = [CResponseBuffer(Source())]
+
+        def collect_then_create():
+            held.clear()
+            return create_future()
+
+        loop.create_future = collect_then_create  # type: ignore[method-assign]
+        queue.sync_q.put(b"full")
+        try:
+            await queue.async_q.put(b"blocked")
+        except RuntimeError as ex:
+            outcome.append(str(ex))
+
+    worker = threading.Thread(target=asyncio.run, args=(put_while_collecting(),), daemon=True)
+    worker.start()
+    worker.join(5)
+
+    assert not worker.is_alive(), "GC close deadlocked on the queue lock"
+    assert outcome == ["Queue is shutdown"]
+
+
+def test_compiled_buffer_closes_sync_source_inline_on_loop_thread():
+    closed = []
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+
+        def close(self):
+            closed.append(True)
+
+    async def drop():
+        buffer = CResponseBuffer(Source())
+        del buffer
+        return list(closed)
+
+    assert asyncio.run(drop()) == [True]
+
+
+def test_compiled_buffer_closes_source_when_loop_closes_first():
+    closed = threading.Event()
+
+    class Source:
+        def __init__(self):
+            self.gen = iter(())
+            self._loop = asyncio.get_running_loop()
+
+        def close(self):
+            closed.set()
+
+    async def drop():
+        asyncio.get_running_loop().stop()
+        buffer = CResponseBuffer(Source())
+        del buffer
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(drop())
+    finally:
+        loop.close()
+
+    assert closed.wait(5)
 
 
 def test_read_ints():
@@ -70,6 +176,62 @@ def test_read_leb128_large_values(value):
     assert c_result == value
     assert py_result == value
     assert c_result == py_result
+
+
+@pytest.mark.parametrize("reader", ["varint", "string", "nullable-string"])
+def test_compiled_buffer_rejects_overflowing_leb128(reader):
+    encoded = b"\x80" * 9 + b"\x02"
+    if reader == "nullable-string":
+        encoded = b"\x00" + encoded
+    buff = bytes_source(encoded, cls=CResponseBuffer)
+    with pytest.raises(OverflowError, match="LEB128"):
+        if reader == "varint":
+            buff.read_leb128()
+        else:
+            buff.read_str_col(1, "utf8", nullable=reader == "nullable-string")
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("read_array", ("q", sys.maxsize // 8 + 1)),
+        ("read_bytes_col", (sys.maxsize // 2 + 1, 2)),
+        ("read_fixed_str_col", (sys.maxsize // 2 + 1, 2)),
+    ],
+)
+def test_compiled_buffer_rejects_oversized_column(method, args):
+    buff = bytes_source(b"", cls=CResponseBuffer)
+    with pytest.raises(OverflowError, match="Byte count"):
+        getattr(buff, method)(*args)
+
+
+def test_compiled_buffer_handles_corrupt_shared_string_length():
+    code = """
+import sys
+from clickhouse_connect.datatypes.binary_value import _decode_binary_value
+from clickhouse_connect.driver.ctypes import RespBuffCls
+from clickhouse_connect.driver.query import QueryContext
+from clickhouse_connect.driverc.buffer import ResponseBuffer
+
+assert RespBuffCls is ResponseBuffer
+if sys.platform == "linux":
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    limit = 2**30
+    resource.setrlimit(resource.RLIMIT_AS, (limit if soft == resource.RLIM_INFINITY else min(soft, limit), hard))
+
+data = bytes.fromhex("1e1501a4b1e1948ebc316a465521")
+try:
+    _decode_binary_value(data, QueryContext())
+except (MemoryError, OverflowError):
+    pass
+else:
+    raise AssertionError("Invalid shared String length was accepted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], env={**os.environ, "CLICKHOUSE_CONNECT_USE_C": "1"}, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_read_strings():

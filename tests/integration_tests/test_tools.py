@@ -1,10 +1,13 @@
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from clickhouse_connect.driver import Client
 from clickhouse_connect.driver.tools import insert_file, insert_file_async
 
 
+@pytest.mark.http_only("Raw inserts are unavailable over TCP")
 def test_csv_upload(param_client: Client, call, table_context: Callable, client_mode):
     data_file = f"{Path(__file__).parent}/movies.csv.gz"
     with table_context("test_csv_upload", ["movie String", "year UInt16", "rating Decimal32(3)"]):
@@ -29,6 +32,7 @@ def test_csv_upload(param_client: Client, call, table_context: Callable, client_
         assert res["year"] == 2022
 
 
+@pytest.mark.http_only("Raw inserts are unavailable over TCP")
 def test_parquet_upload(param_client: Client, call, client_mode, table_context: Callable):
     data_file = f"{Path(__file__).parent}/movies.parquet"
     with table_context("test_parquet_upload", ["movie String", "year UInt16", "rating Float64"]):
@@ -50,6 +54,7 @@ def test_parquet_upload(param_client: Client, call, client_mode, table_context: 
         assert res["year"] == 2022
 
 
+@pytest.mark.http_only("Raw inserts are unavailable over TCP")
 def test_json_insert(param_client: Client, call, client_mode, table_context: Callable):
     data_file = f"{Path(__file__).parent}/json_test.ndjson"
     with table_context("test_json_upload", ["key UInt16", "flt_val Float64", "int_val Int8"]):

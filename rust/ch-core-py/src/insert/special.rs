@@ -300,6 +300,7 @@ pub(super) fn lc_scalar_column<'py, R: RowAccess<'py>>(
         ChType::DateTime { .. } if nullable => TemporalScalarProbe::new(value_type),
         _ => None,
     };
+    let mut date_probe = DateScalarProbe::new(value_type);
 
     if nullable && row_count > 0 {
         dict_values.push(default_scalar(value_type)?);
@@ -340,8 +341,11 @@ pub(super) fn lc_scalar_column<'py, R: RowAccess<'py>>(
         if let Some(nulls) = &mut null_map {
             nulls.push(0);
         }
-        let scalar = match time_hit {
-            Some(TimeProbe::Ticks(ticks)) => temporal_ticks_scalar(value_type, ticks, name, row)?,
+        let scalar = match (time_hit, date_probe.as_mut()) {
+            (Some(TimeProbe::Ticks(ticks)), _) => {
+                temporal_ticks_scalar(value_type, ticks, name, row)?
+            }
+            (_, Some(probe)) => probe.convert_low_cardinality(value_type, &value, name, row)?,
             _ => convert_scalar(py, value_type, &value, name, row)?,
         };
         let key = scalar.key();
@@ -766,6 +770,99 @@ pub(super) fn ipv4_seq<S: FastSeq>(
     Ok(Column::Ipv4(match null_map {
         Some(nulls) => PrimitiveColumn::new_nullable(values, Bitmap::from_ch_null_map(&nulls)),
         None => PrimitiveColumn::new(values),
+    }))
+}
+
+/// Build an IPv6 column from exact address objects and strings.
+pub(super) fn ipv6_seq<S: FastSeq>(
+    py: Python<'_>,
+    seq: &S,
+    ch_type: &ChType,
+    name: &str,
+    row_count: usize,
+    nullable: bool,
+) -> PyResult<Column> {
+    let ipv6_type = py
+        .import(intern!(py, "ipaddress"))?
+        .getattr(intern!(py, "IPv6Address"))?;
+    let ipv6_type_ptr = ipv6_type.as_ptr();
+    let ip_attr = intern!(py, "_ip");
+    let mut ip_slot = slot_object_offset(&ipv6_type, ip_attr);
+    let mut data = Vec::with_capacity(16 * row_count);
+    let mut null_map = nullable.then(|| Vec::with_capacity(row_count));
+    check_not_resized(seq, name, row_count)?;
+
+    for row in 0..row_count {
+        // SAFETY: row < row_count and each Python-running conversion checks
+        // the container size again before the next read.
+        let item = unsafe { seq.item(row)? };
+        let ptr = item.as_ptr();
+        if ptr == unsafe { ffi::Py_None() } {
+            let Some(null_map) = &mut null_map else {
+                return Err(PyValueError::new_err(format!(
+                    "column {name:?} row {row} is None but {ch_type} is not Nullable"
+                )));
+            };
+            null_map.push(1);
+            data.extend_from_slice(&[0; 16]);
+            continue;
+        }
+        if let Some(null_map) = &mut null_map {
+            null_map.push(0);
+        }
+
+        if unsafe { ffi::PyUnicode_CheckExact(ptr) } != 0 {
+            // SAFETY: item retains the exact str, and UTF-8 conversion
+            // cannot call Python code.
+            let obj = unsafe { item.into_bound(py).cast_into_unchecked::<PyString>() };
+            data.extend_from_slice(&ip_string_to_ipv6(obj.to_str()?, name, row)?);
+            continue;
+        }
+
+        let obj = item.into_bound(py);
+        let ip = if unsafe { ffi::Py_TYPE(ptr) }.cast::<ffi::PyObject>() == ipv6_type_ptr {
+            if let Some(offset) = ip_slot {
+                // SAFETY: ptr is an exact instance of the class that owns
+                // the slot. The GIL protects the slot and its reference.
+                let slot = unsafe { *ptr.cast::<u8>().offset(offset).cast::<*mut ffi::PyObject>() };
+                if !slot.is_null() && unsafe { ffi::PyLong_CheckExact(slot) } != 0 {
+                    // SAFETY: the slot owns this exact int. Retain it across
+                    // exception handling if extraction fails.
+                    let slot = unsafe { Bound::<PyAny>::from_borrowed_ptr(py, slot) };
+                    if let Ok(v) = slot.extract::<u128>() {
+                        data.extend_from_slice(&v.to_be_bytes());
+                        continue;
+                    }
+                }
+                None
+            } else {
+                obj.getattr(ip_attr).ok().and_then(|ip| {
+                    if unsafe { ffi::PyLong_CheckExact(ip.as_ptr()) } != 0 {
+                        ip.extract::<u128>().ok()
+                    } else {
+                        None
+                    }
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(ip) = ip {
+            data.extend_from_slice(&ip.to_be_bytes());
+        } else {
+            let Scalar::Bytes(bytes) = convert_scalar(py, ch_type, &obj, name, row)? else {
+                return Err(PyValueError::new_err("internal scalar type mismatch"));
+            };
+            data.extend_from_slice(&bytes);
+        }
+        drop(obj);
+        ip_slot = slot_object_offset(&ipv6_type, ip_attr);
+        check_not_resized(seq, name, row_count)?;
+    }
+
+    Ok(Column::Ipv6(match null_map {
+        Some(nulls) => FixedBinaryColumn::new_nullable(data, 16, Bitmap::from_ch_null_map(&nulls)),
+        None => FixedBinaryColumn::new(data, 16),
     }))
 }
 

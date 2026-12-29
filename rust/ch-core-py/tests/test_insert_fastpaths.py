@@ -9,6 +9,12 @@ from helpers import (
 )
 
 
+def _ipv6_with_ip(value):
+    address = ipaddress.IPv6Address("::")
+    address._ip = value
+    return address
+
+
 class TestEncodeFastPaths:
     """Exact list/tuple and buffer-protocol fast paths for primitive columns."""
 
@@ -232,7 +238,7 @@ class TestEncodeFastPaths:
 
 
 class TestScalarObjectInsertFastPath:
-    """UUID, IPv4, and Enum8/16 fast paths over exact lists and tuples."""
+    """UUID, IP address, and Enum8/16 fast paths over exact lists and tuples."""
 
     _E8 = "Enum8('alpha' = 1, 'beta' = 2, 'gamma' = 3)"
     _E16 = "Enum16('alpha' = -5, 'beta' = 0, 'gamma' = 1000)"
@@ -314,6 +320,118 @@ class TestScalarObjectInsertFastPath:
             self._encode("IPv4", [_NdarrayLikeColumn([1])])
         with pytest.raises(ValueError, match="row 1 cannot be converted to IPv4"):
             self._encode("IPv4", [1, 2**32])
+
+    @pytest.mark.parametrize(
+        "type_name, numpy_object_array",
+        [
+            ("IPv6", False),
+            ("Nullable(IPv6)", False),
+            ("Array(Nullable(IPv6))", False),
+            ("Tuple(UInt8, IPv6)", False),
+            pytest.param("IPv6", True, id="IPv6-numpy"),
+            pytest.param("Nullable(IPv6)", True, id="Nullable(IPv6)-numpy"),
+        ],
+    )
+    def test_ipv6_wire_bytes(self, type_name, numpy_object_array):
+        class IPv6Subclass(ipaddress.IPv6Address):
+            @property
+            def packed(self):
+                return ipaddress.IPv6Address("::79").packed
+
+        class IntSubclass(int):
+            def to_bytes(self, *args, **kwargs):
+                return ipaddress.IPv6Address("::d").packed
+
+        class PackedIPv4:
+            packed = b"\xc0\x00\x02\x0d"
+
+        raw = bytes(range(16))
+        values = [
+            ipaddress.IPv6Address("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ipaddress.IPv6Address("fe80::d%eth0"),
+            _ipv6_with_ip(IntSubclass(5)),
+            ipaddress.IPv4Address("192.0.2.13"),
+            "2001:db8::79",
+            "192.0.2.13",
+            13,
+            raw,
+            IPv6Subclass("::"),
+            PackedIPv4(),
+        ]
+        expected = [
+            (1 << 128) - 1,
+            "fe80::d",
+            "::d",
+            "::ffff:192.0.2.13",
+            "2001:db8::79",
+            "::ffff:192.0.2.13",
+            13,
+            raw,
+            "::79",
+            "::ffff:192.0.2.13",
+        ]
+        if "Nullable" in type_name:
+            values.insert(1, None)
+            expected.insert(1, None)
+        if type_name.startswith("Tuple"):
+            values = list(enumerate(values))
+            expected = list(enumerate(expected))
+        if type_name.startswith("Array"):
+            values = [values[:3], [], values[3:]]
+            expected = [expected[:3], [], expected[3:]]
+
+        wire = build_native_block([("v", type_name, expected)])
+        if numpy_object_array:
+            np = pytest.importorskip("numpy")
+            assert self._encode(type_name, np.array(values, dtype=object), len(values)) == wire
+        else:
+            for make in (list, tuple, _NdarrayLikeColumn):
+                assert self._encode(type_name, make(values), len(values)) == wire
+
+    @pytest.mark.parametrize(
+        "value,detail",
+        [
+            ("invalid", "cannot be converted to IPv6"),
+            ("fe80::d%eth0", "cannot be converted to IPv6"),
+            (b"\x00" * 4, "IPv6 bytes length is 4, expected 16"),
+            (None, "is None but IPv6 is not Nullable"),
+            (-1, "cannot be converted to IPv6"),
+            pytest.param(_ipv6_with_ip(-1), "cannot be converted to IPv6", id="negative-ip-slot"),
+            pytest.param(_ipv6_with_ip(1 << 128), "cannot be converted to IPv6", id="oversized-ip-slot"),
+            pytest.param(ipaddress.IPv6Address.__new__(ipaddress.IPv6Address), "cannot be converted to IPv6", id="empty-ip-slot"),
+        ],
+    )
+    def test_ipv6_errors_unchanged(self, value, detail):
+        with pytest.raises(ValueError, match=f'^column "v" row 1 {detail}$'):
+            self._encode("IPv6", [ipaddress.IPv6Address("::d"), value])
+
+    def test_ipv6_fallback_rechecks_ip_slot(self, monkeypatch):
+        class PatchSlot:
+            @property
+            def packed(self):
+                monkeypatch.setattr(ipaddress.IPv6Address, "_ip", property(lambda self: 79))
+                return bytes(16)
+
+        address = ipaddress.IPv6Address("::d")
+        values = [address, PatchSlot(), address]
+        expected = build_native_block([("v", "IPv6", [13, 0, 79])])
+        assert self._encode("IPv6", values) == expected
+
+    def test_ipv6_fallback_resize_raises(self):
+        values = [ipaddress.IPv6Address("::d"), None, "::79"]
+
+        class Resize:
+            @property
+            def packed(self):
+                values[1] = "::"
+                return bytes(16)
+
+            def __del__(self):
+                values.append("::13")
+
+        values[1] = Resize()
+        with pytest.raises(ValueError, match='^column "v" was resized during encoding$'):
+            self._encode("IPv6", values)
 
     def test_enum8_labels_and_codes_round_trip(self):
         vals = ["alpha", "beta", 3, "alpha", 99]

@@ -8,6 +8,7 @@ import aiohttp
 import pytest
 import urllib3.exceptions
 
+from clickhouse_connect.driver.compression import _lz4_frame
 from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
 from clickhouse_connect.driver.options import pd
 from tests.integration_tests.conftest import TestConfig
@@ -52,6 +53,7 @@ def _socket_timeout_error() -> aiohttp.ServerTimeoutError:
     return error_class("Timeout on reading data from socket")
 
 
+@pytest.mark.http_only("HTTP wrong-port error message")
 def test_wrong_port_error_message(client_factory, test_config: TestConfig):
     """
     Test that connecting to the wrong port properly propagates
@@ -93,6 +95,7 @@ def test_connection_refused_error(client_factory, test_config: TestConfig, caplo
             "Connection refused" in error_message
             or "Failed to establish a new connection" in error_message
             or "Cannot connect to host" in error_message
+            or "Connect call failed" in error_message
         )
     finally:
         # Restore the original logging level
@@ -101,7 +104,7 @@ def test_connection_refused_error(client_factory, test_config: TestConfig, caplo
 
 def test_successful_connection(client_factory, call):
     """Verify that connecting to the correct port works properly."""
-    # Connect to the correct HTTP port (uses defaults from test_config)
+    # Connect to the configured port (uses defaults from test_config)
     client = client_factory()
 
     # Simple query to verify connection works
@@ -115,6 +118,7 @@ def test_successful_connection(client_factory, call):
     ids=["bare", "connection_reset"],
 )
 @pytest.mark.parametrize("disconnect_count", [1, 2])
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_retry_on_server_disconnected(test_native_async_client, mocker, disconnect_count, disconnect_exc):
     """
@@ -144,6 +148,7 @@ async def test_async_retry_on_server_disconnected(test_native_async_client, mock
     assert result.result_rows[0][0] == 13
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_server_disconnected_raises_after_retry(test_native_async_client, mocker):
     """
@@ -180,6 +185,7 @@ async def test_async_server_disconnected_raises_after_retry(test_native_async_cl
         ),
     ],
 )
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_retry_on_remote_close_client_connection_error(test_native_async_client, mocker, disconnect_factory):
     """Retries aiohttp remote-close connection errors when the body can be replayed."""
@@ -226,6 +232,7 @@ async def test_async_retry_on_remote_close_client_connection_error(test_native_a
         ),
     ],
 )
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_non_remote_close_connection_errors_are_not_retried(test_native_async_client, mocker, error_factory):
     """Does not retry unsafe or non-stale aiohttp connection errors."""
@@ -245,6 +252,7 @@ async def test_async_non_remote_close_connection_errors_are_not_retried(test_nat
     assert isinstance(excinfo.value.__cause__, aiohttp.ClientConnectionError)
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_connection_timeout_is_retried(test_native_async_client, mocker):
     """A connect-phase timeout gets the same one retry as the sync transport."""
@@ -266,6 +274,7 @@ async def test_async_connection_timeout_is_retried(test_native_async_client, moc
     assert result.result_rows[0][0] == 13
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_connection_timeout_stops_after_one_retry(test_native_async_client, mocker):
     """The connect retry is independent of the larger query retry budget."""
@@ -285,6 +294,7 @@ async def test_async_connection_timeout_stops_after_one_retry(test_native_async_
     assert excinfo.value.__cause__ is errors[-1]
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_connection_timeout_does_not_consume_query_retry_budget(test_native_async_client, mocker):
     """A connect timeout leaves both query retries available for HTTP status failures."""
@@ -310,6 +320,7 @@ async def test_async_connection_timeout_does_not_consume_query_retry_budget(test
     assert result.result_rows == [(13,)]
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_remote_close_keeps_shared_query_retry_budget(test_native_async_client, mocker):
     """An earlier HTTP retry still counts against later stale connection failures."""
@@ -333,6 +344,7 @@ async def test_async_remote_close_keeps_shared_query_retry_budget(test_native_as
     assert isinstance(excinfo.value.__cause__, aiohttp.ServerDisconnectedError)
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_connection_timeout_does_not_replay_consumed_generator(test_native_async_client, mocker, table_context):
     """A redirect can consume a raw generator before a connection timeout."""
@@ -369,6 +381,7 @@ async def test_async_connection_timeout_does_not_replay_consumed_generator(test_
     assert rows == []
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_connection_timeout_does_not_replay_consumed_binary_io(test_native_async_client, mocker, table_context):
     """A redirect can consume a raw file body before a connection timeout."""
@@ -397,6 +410,7 @@ async def test_async_connection_timeout_does_not_replay_consumed_binary_io(test_
 
 
 @pytest.mark.parametrize("body", [b"13\n79\n", bytearray(b"13\n79\n"), "13\n79\n"], ids=["bytes", "bytearray", "str"])
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_connection_timeout_retries_replayable_body(test_native_async_client, mocker, table_context, body):
     """A consumed wrapper is replaced before retrying a replayable raw insert."""
@@ -423,6 +437,7 @@ async def test_async_connection_timeout_retries_replayable_body(test_native_asyn
     assert rows == [(13,), (79,)]
 
 
+@pytest.mark.http_only("aiohttp request retries")
 @pytest.mark.asyncio
 async def test_async_connection_timeout_rebuilds_consumed_insert_body(test_native_async_client, mocker, table_context):
     """A consumed Native insert body is rebuilt before retrying a connection timeout."""
@@ -460,6 +475,7 @@ async def test_async_connection_timeout_rebuilds_consumed_insert_body(test_nativ
         pytest.param(lambda: BrokenPipeError("Broken pipe"), id="broken_pipe"),
     ],
 )
+@pytest.mark.http_only("HTTP wire retries")
 def test_sync_retry_on_remote_close_error(test_client, mocker, remote_close_error):
     """urllib3 surfaces stale keep-alive RST/EPIPE as ProtocolError with the OS error chained via __context__."""
     real_request = test_client.http.request
@@ -484,6 +500,7 @@ def test_sync_retry_on_remote_close_error(test_client, mocker, remote_close_erro
 
 
 @pytest.mark.parametrize("disconnect_count", [1, 2])
+@pytest.mark.http_only("HTTP wire retries")
 def test_sync_retry_on_connection_reset(test_client, mocker, disconnect_count):
     """
     urllib3 raises ProtocolError("Connection aborted.") with ConnectionResetError
@@ -513,6 +530,7 @@ def test_sync_retry_on_connection_reset(test_client, mocker, disconnect_count):
 
 
 @pytest.mark.parametrize("disconnect_count", [1, 2])
+@pytest.mark.http_only("HTTP wire retries")
 def test_sync_raw_query_retry_on_connection_reset(test_client, mocker, disconnect_count):
     """Sync raw_query drains query_retries on stale-connection bursts, same as the regular query path."""
     real_request = test_client.http.request
@@ -575,6 +593,7 @@ def _install_one_shot_reset_mock(client, client_mode, mocker):
     return lambda: attempts[0]
 
 
+@pytest.mark.http_only("HTTP wire retries")
 def test_insert_retry_on_connection_reset(param_client, call, client_mode, table_context, mocker):
     """Insert retries and succeeds when the first attempt is hit by a connection reset."""
     with table_context("insert_retry_reset", ["key Int32", "name String"]):
@@ -592,6 +611,7 @@ def test_insert_retry_on_connection_reset(param_client, call, client_mode, table
         assert rows == [(13, "user_1"), (79, "user_2")]
 
 
+@pytest.mark.http_only("HTTP wire retries")
 def test_insert_df_retry_on_connection_reset(param_client, call, client_mode, table_context, mocker):
     """insert_df retries and succeeds when the first attempt is hit by a connection reset."""
     if pd is None:
@@ -634,6 +654,7 @@ def _install_truncated_body_mock(client, client_mode, mocker):
     [("raw_query", "SELECT 13"), ("command", "SELECT 13"), ("query", "SELECT 13 LIMIT 0")],
     ids=["raw_query", "command", "columns_only_query"],
 )
+@pytest.mark.http_only("HTTP wire retries")
 def test_truncated_response_body_raises_operational_error(param_client, call, client_mode, mocker, method, statement):
     """A connection lost while reading a full response body surfaces as OperationalError from both clients."""
     _install_truncated_body_mock(param_client, client_mode, mocker)
@@ -643,3 +664,41 @@ def test_truncated_response_body_raises_operational_error(param_client, call, cl
 
     expected_cause = urllib3.exceptions.ProtocolError if client_mode == "sync" else aiohttp.ClientPayloadError
     assert isinstance(excinfo.value.__cause__, expected_cause)
+
+
+@pytest.mark.skipif(_lz4_frame is None, reason="lz4 is not installed")
+@pytest.mark.http_only("HTTP response compression")
+def test_lz4_response_and_error_decompression(client_factory, call, client_mode):
+    """lz4 response bodies and server errors decompress in full."""
+    client = client_factory(compress="lz4")
+
+    # Sync raw_query and command do not yet decode lz4 bodies.
+    if client_mode == "async":
+        lz4_body = {"Accept-Encoding": "lz4"}
+        raw_body = call(
+            client.raw_query,
+            "SELECT number FROM numbers(10000)",
+            fmt="TabSeparated",
+            transport_settings=lz4_body,
+        )
+        raw_lines = raw_body.splitlines()
+        assert len(raw_lines) == 10000
+        assert raw_lines[-1] == b"9999"
+
+        cmd_body = call(
+            client.command,
+            "SELECT number FROM numbers(10000) FORMAT TabSeparated",
+            transport_settings=lz4_body,
+        )
+        cmd_lines = cmd_body.splitlines()
+        assert len(cmd_lines) == 10000
+        assert cmd_lines[-1] == "9999"
+
+    with pytest.raises(DatabaseError) as excinfo:
+        call(
+            client.query,
+            "SELECT throwIf(1, concat('failure at row 13 ', repeat('padding_', 20)))",
+        )
+
+    assert excinfo.value.name == "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
+    assert "failure at row 13" in str(excinfo.value)

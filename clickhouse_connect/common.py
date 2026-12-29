@@ -4,7 +4,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from clickhouse_connect._version import version as _version_string
 from clickhouse_connect.driver.exceptions import ProgrammingError
@@ -36,7 +36,12 @@ class CommonSetting:
 _common_settings: dict[str, CommonSetting] = {}
 
 
-def build_client_name(client_name: str | None) -> str:
+def build_client_name(
+    client_name: str | None,
+    *,
+    mode: Literal["sync", "async"] = "sync",
+    protocol: Literal["http", "tcp"] = "http",
+) -> str:
     product_name = get_setting("product_name")
     product_name = product_name.strip() + " " if product_name else ""
     client_name = client_name.strip() + " " if client_name else ""
@@ -47,7 +52,10 @@ def build_client_name(client_name: str | None) -> str:
             os_user = f"; os_user:{getpass.getuser()}"
         except Exception:
             pass
-    full_name = f"{client_name}{product_name}clickhouse-connect/{version()} (lv:py/{py_version}; mode:sync; os:{sys.platform}{os_user})"
+    full_name = (
+        f"{client_name}{product_name}clickhouse-connect/{version()} "
+        f"(lv:py/{py_version}; mode:{mode}; protocol:{protocol}; os:{sys.platform}{os_user})"
+    )
     return full_name.encode("ascii", "ignore").decode()
 
 

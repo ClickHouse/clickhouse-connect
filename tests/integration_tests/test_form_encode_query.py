@@ -1,7 +1,11 @@
 from collections.abc import Callable
 
+import pytest
+
 from clickhouse_connect.driver import Client
 from clickhouse_connect.driver.binding import MAX_FORM_QUERY_BYTES, MAX_URL_BIND_PARAM_LENGTH, bind_query, use_form_encoding
+
+pytestmark = pytest.mark.http_only("HTTP form encoding")
 
 
 def test_form_encode_query_basic(client_factory, call, table_context: Callable):

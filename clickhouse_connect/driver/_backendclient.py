@@ -18,7 +18,7 @@ from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.binding import _query_is_read_only, bind_query
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.ctypes import RespBuffCls
-from clickhouse_connect.driver.exceptions import Error
+from clickhouse_connect.driver.exceptions import Error, ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.query import QueryContext, QueryResult
@@ -51,14 +51,28 @@ class SyncBackendClient(Client):
         )
         execution = self._backend.execute_query(context, runtime, self._prep_query(context))
         if execution.columns is not None:
-            return self._columns_only_result(context, execution.columns)
-        byte_source = RespBuffCls(execution.source)
-        response_tz = self._check_tz_change(execution.response_tz_name)
-        if response_tz is not None:
-            context.set_response_tz(response_tz)
-        query_result = self._transform.parse_response(byte_source, context)
+            result = self._columns_only_result(context, execution.columns)
+            result.summary = execution.summary
+            return result
+        try:
+            byte_source = RespBuffCls(execution.source)
+            response_tz = self._check_tz_change(execution.response_tz_name)
+            if response_tz is not None:
+                context.set_response_tz(response_tz)
+            query_result = self._transform.parse_response(byte_source, context)
+        except BaseException:
+            if context.protocol_revision and execution.source is not None:
+                execution.source.close()
+            raise
         query_result.summary = execution.summary
+        if context.streaming and context.protocol_revision:
+            query_result._interrupt_on_close = True
         return cast(QueryResult, query_result)
+
+    def _prepare_insert_context(self, context: InsertContext) -> None:
+        context.protocol_revision = 0
+        if context.compression is None:
+            context.compression = self.write_compression
 
     def data_insert(self, context: InsertContext) -> QuerySummary:
         """
@@ -68,12 +82,14 @@ class SyncBackendClient(Client):
             logger.debug("No data included in insert, skipping")
             return QuerySummary()
 
-        if context.compression is None:
-            context.compression = self.write_compression
+        self._validate_insert_variant_order(context)
+        self._prepare_insert_context(context)
+        context.insert_exception = None
+        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         threaded = self._transform.threaded_insert
         active_source = None
         if threaded:
-            active_source = _SyncStreamingInsertSource(transform=self._transform, context=context, maxsize=10)
+            active_source = _SyncStreamingInsertSource(transform=self._transform, context=context)
             active_source.start_producer()
             block_gen = active_source.gen
         else:
@@ -90,21 +106,28 @@ class SyncBackendClient(Client):
             context.insert_exception = None
             if active_source is not None:
                 active_source.close(timeout=None)
+                if active_source.abort is not None:
+                    raise active_source.abort
             context.current_row = 0
             context.current_block = 0
             if threaded:
-                active_source = _SyncStreamingInsertSource(transform=self._transform, context=context, maxsize=10)
+                active_source = _SyncStreamingInsertSource(transform=self._transform, context=context)
                 active_source.start_producer()
                 return active_source.gen
             return self._transform.build_insert(context)
 
-        runtime = QueryRuntime(database=self.database, settings=self._validate_settings(context.settings), retryable=True)
         try:
-            return QuerySummary(self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen))
+            summary = self._backend.execute_data_insert(context, runtime, block_gen, rebuild_block_gen)
         finally:
             if active_source is not None:
-                active_source.close()
+                active_source.close(timeout=None)
             context.data = None
+            serializer_error = context.insert_exception
+            context.insert_exception = None
+
+        if serializer_error is not None:
+            raise serializer_error
+        return QuerySummary(summary)
 
     def raw_insert(
         self,
@@ -142,6 +165,7 @@ class SyncBackendClient(Client):
         runtime = QueryRuntime(
             database=self.database if use_database else None,
             settings=self._validate_settings(settings or {}),
+            retries=self.query_retries,
             retryable=_request_is_read_only(data, {"query": bound_cmd}),
         )
         execution = self._backend.execute_command(bound_cmd, bind_params, data, external_data, runtime, transport_settings)
@@ -188,6 +212,8 @@ class SyncBackendClient(Client):
         """
         See BaseClient doc_string for this method
         """
+        if timeout is not None and not timeout > 0:
+            raise ProgrammingError("ping timeout must be greater than zero")
         return self._backend.ping(timeout)
 
     def close_connections(self) -> None:

@@ -213,17 +213,12 @@ def test_column_tuple_accepted_as_order_by():
     assert ddl == column_order_by_tuple_ddl
 
 
-def test_repr_engine_value_column_roundtrip():
-    some_column = db.Column("some_column_name", UInt64)
-    engine = MergeTree(partition_by=some_column, order_by="id")
-    rendered = repr(engine)
-    assert "partition_by='some_column_name'" in rendered
-    assert "Column(" not in rendered
-    # Strip "MergeTree(" prefix and trailing ")" to get the args
-    assert rendered.startswith("MergeTree(")
-    assert rendered.endswith(")")
-    # Assert the full expression parses as valid Python syntax (re-importable)
-    ast.parse(rendered)
+@pytest.mark.parametrize("name", ["value", "unit cost", "unit`cost"])
+@pytest.mark.parametrize("container", [None, tuple, list], ids=["scalar", "tuple", "list"])
+def test_repr_engine_value_column_roundtrip(name, container):
+    column = db.Column(name, UInt64)
+    engine = MergeTree(partition_by=container([column]) if container else column, order_by="id")
+    assert eval(repr(engine), {"MergeTree": MergeTree}).compile() == engine.compile()
 
 
 def test_engine_settings_string_value_quoted():

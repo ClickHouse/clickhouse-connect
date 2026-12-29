@@ -75,7 +75,7 @@ def test_buffer_views_survive_worker_conversion_and_release(monkeypatch, release
         if release == "error":
 
             def fail(*_args):
-                raise ValueError("conversion failed")
+                raise ValueError("Malformed payload: conversion failed")
 
             monkeypatch.setattr("clickhouse_connect.driver.rustcodec._convert_block", fail)
             with pytest.raises(DataError, match="conversion failed"):

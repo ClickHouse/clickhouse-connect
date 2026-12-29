@@ -8,10 +8,12 @@ import sys
 import pytest
 
 from clickhouse_connect.driver import query
-from clickhouse_connect.driver.binding import _sql_opaque_regions
+from clickhouse_connect.driver.binding import _sql_opaque_regions, _sql_opaque_start_re, external_bind_re
+from clickhouse_connect.driver.sqltokens import SqlTokenKind, scan_sql
 
 PATTERNS = (query.select_re, query.limit_re, query.command_re)
 WORD_CHARS = string.ascii_letters + string.digits + "_"
+OPAQUE_KINDS = {SqlTokenKind.COMMENT, SqlTokenKind.STRING, SqlTokenKind.QUOTED_IDENTIFIER, SqlTokenKind.HEREDOC}
 
 
 class SqlText(str):
@@ -34,7 +36,22 @@ def assert_parity(monkeypatch, c_sqlscan):
     monkeypatch.setattr(query, "_c_sqlscan", None)
 
     def check(sql):
-        assert c_sqlscan._opaque_regions(sql) == list(_sql_opaque_regions(sql)), repr(sql)
+        regions = list(_sql_opaque_regions(sql))
+        assert c_sqlscan._opaque_regions(sql) == regions, repr(sql)
+        tokens = list(scan_sql(sql))
+        assert all(token.kind is not SqlTokenKind.INVALID for token in tokens[:-1]), repr(sql)
+        public_regions = []
+        cutoff = len(sql)
+        for kind, start, end in tokens:
+            if kind is SqlTokenKind.PUNCTUATION and sql[start:end] == "{":
+                placeholder = external_bind_re.match(sql, start)
+                if placeholder is not None and _sql_opaque_start_re.search(sql, start + 1, placeholder.end() - 1):
+                    # Public scanning expands this placeholder. Private scanning skips it.
+                    cutoff = start
+                    break
+            if kind in OPAQUE_KINDS:
+                public_regions.append((start, end))
+        assert public_regions == [(start, end) for start, end in regions if start < cutoff], repr(sql)
         query._c_sqlscan = c_sqlscan
         try:
             compiled = classify(sql)
@@ -83,6 +100,7 @@ EDGE_CASES = [
     "SELECT 13a$b$ LIMIT 79 $b$",
     "SELECT $13$ LIMIT 79 $13$",
     "SELECT {name:String} -- c\nLIMIT 79",
+    "SELECT {-}, {n:Enum8('a -- b' = 1)} LIMIT 79",
     "SELECT {a:Enum8('x' = 1)} LIMIT 79",
     "SELECT {13:Int32} LIMIT 79",
     "SELECT {idé:String} LIMIT 79",

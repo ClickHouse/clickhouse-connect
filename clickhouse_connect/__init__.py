@@ -3,6 +3,16 @@ import sys
 if sys.version_info < (3, 10):  # noqa: UP036
     raise RuntimeError("clickhouse-connect 1.0+ requires Python 3.10 or later. Python 3.9 users should pin to clickhouse-connect<1.0.")
 
+if sys.version_info < (3, 11):  # noqa: UP036
+    import warnings
+
+    warnings.warn(
+        "Python 3.10 reached end of life in October 2026 and support for it will be removed in a future "
+        "clickhouse-connect release. Upgrade to Python 3.11 or later.",
+        FutureWarning,
+        stacklevel=2,
+    )
+
 from clickhouse_connect._version import version as __version__
 from clickhouse_connect.driver import create_async_client, create_client
 
