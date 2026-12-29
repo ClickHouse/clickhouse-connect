@@ -1,12 +1,30 @@
 """SQLAlchemy parameter compilation and multi-row INSERT tests."""
 
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import Mock, patch
 
 import pytest
-from sqlalchemy import Integer, String, TypeDecorator, bindparam, column, create_engine, func, insert, select, table, text, tuple_
+from sqlalchemy import (
+    Integer,
+    Numeric,
+    String,
+    TypeDecorator,
+    bindparam,
+    column,
+    create_engine,
+    delete,
+    func,
+    insert,
+    literal,
+    select,
+    table,
+    text,
+    tuple_,
+    values,
+)
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import CompileError
+from sqlalchemy.exc import CompileError, DataError
 
 from clickhouse_connect import dbapi
 from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import Time
@@ -29,6 +47,17 @@ def test_scalar_binds_render_server_side():
     assert "{name_1:String}" in sql
     assert "{id_1:Int32}" in sql
     assert "%(" not in sql
+
+
+def test_bare_numeric_keeps_its_existing_server_side_type():
+    stmt = select(bindparam("price", value=Decimal("1.00"), type_=Numeric()))
+    assert "{price:Decimal(18, 0)}" in _sql(stmt)
+
+
+def test_fractional_values_literal_requires_a_scale():
+    prices = values(column("price", Numeric()), name="v", literal_binds=True).data([(Decimal("1.75"),)])
+    with pytest.raises(CompileError, match=r"Numeric\(precision, scale\)"):
+        _compile(select(prices.c.price), server_side=False)
 
 
 def test_between_renders_two_scalar_binds():
@@ -145,6 +174,66 @@ def routing_engine_fixture(request):
             yield engine, client
         finally:
             engine.dispose()
+
+
+@pytest.mark.parametrize("operation", ["literal", "filter", "in-list", "tuple-in", "insert", "delete"])
+def test_bare_numeric_fractional_server_binds(routing_engine, operation):
+    price = Decimal("1.75")
+    prices = table("prices", column("id", Integer), column("price", Numeric()))
+    statements = {
+        "literal": select(literal(price)),
+        "filter": select(prices.c.id).where(prices.c.price == price),
+        "in-list": select(prices.c.id).where(prices.c.price.in_([price])),
+        "tuple-in": select(prices.c.id).where(tuple_(prices.c.id, prices.c.price).in_([(13, price)])),
+        "insert": insert(prices).values(id=13, price=price),
+        "delete": delete(prices).where(prices.c.price == price),
+    }
+
+    engine, client = routing_engine
+    with engine.connect() as conn:
+        client.reset_mock()
+        if engine.dialect.server_side_params:
+            with pytest.raises(DataError, match=r"Numeric\(precision, scale\)"):
+                conn.execute(statements[operation])
+            client.query.assert_not_called()
+        else:
+            conn.execute(statements[operation])
+            client.query.assert_called_once()
+
+
+def test_bare_numeric_validates_each_execution(routing_engine):
+    engine, client = routing_engine
+    stmt = select(bindparam("price", type_=Numeric()))
+    with engine.connect() as conn:
+        conn.execute(stmt, {"price": Decimal("2.00")})
+        client.query.reset_mock()
+        if engine.dialect.server_side_params:
+            with pytest.raises(DataError, match=r"Numeric\(precision, scale\)"):
+                conn.execute(stmt, {"price": "1.75"})
+            client.query.assert_not_called()
+        else:
+            conn.execute(stmt, {"price": Decimal("1.75")})
+        conn.execute(stmt, {"price": Decimal("-3.00")})
+
+
+def test_bare_numeric_values_checks_bound_values(routing_engine):
+    prices = values(column("price", Numeric()), name="v").data([(bindparam("price", type_=Numeric()),)])
+    engine, client = routing_engine
+    with engine.connect() as conn:
+        conn.execute(select(prices.c.price), {"price": Decimal("2.00")})
+        client.query.reset_mock()
+        with pytest.raises(DataError, match=r"Numeric\(precision, scale\)"):
+            conn.execute(select(prices.c.price), {"price": Decimal("1.75")})
+        client.query.assert_not_called()
+
+
+def test_native_decimal_inserts_use_the_destination_type(routing_engine):
+    prices = table("prices", column("price", Numeric()))
+    price = Decimal("1.75")
+    engine, client = routing_engine
+    with engine.connect() as conn:
+        conn.execute(insert(prices), [{"price": price}, {"price": Decimal("2.00")}])
+    client.insert.assert_called_once_with("`prices`", [[price], [Decimal("2.00")]], ("price",), settings=None)
 
 
 def test_multivalues_insert_dispatch(routing_engine):

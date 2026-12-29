@@ -1,13 +1,17 @@
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+
 from sqlalchemy import util
 from sqlalchemy.exc import ArgumentError, CompileError
 from sqlalchemy.sql import elements, sqltypes
-from sqlalchemy.sql.compiler import SQLCompiler
+from sqlalchemy.sql.compiler import NO_ARG, SQLCompiler
 from sqlalchemy.sql.selectable import CompoundSelect
 from sqlalchemy.util import memoized_property
 
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import ChSqlaType, _unwrap_dialect_type
 from clickhouse_connect.cc_sqlalchemy.sql import format_table
 from clickhouse_connect.driver.binding import _is_binary_bind_name, _is_valid_bind_name, format_str
+from clickhouse_connect.driver.exceptions import DataError
 
 
 def _find_outermost_marker(text, markers):
@@ -87,6 +91,38 @@ def _resolve_ch_bind_type(sqla_type):
     return name
 
 
+_DECIMAL_SCALE_ERROR = "Bare Numeric would truncate a fractional value. Use Numeric(precision, scale)."
+
+
+def _is_bare_numeric(sqla_type):
+    return (
+        isinstance(sqla_type, sqltypes.Numeric)
+        and not isinstance(sqla_type, (ChSqlaType, sqltypes.Float))
+        and sqla_type.precision is None
+        and sqla_type.scale is None
+    )
+
+
+def _has_fractional_part(value):
+    if isinstance(value, Enum):
+        value = value.value
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            value = value.decode("ascii")
+        number = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, UnicodeDecodeError):
+        return False
+    return number.is_finite() and number != number.to_integral_value()
+
+
+def _check_decimal_bind(sqla_type, value):
+    if isinstance(sqla_type, sqltypes.TupleType) and isinstance(value, (tuple, list)):
+        for member_type, member in zip(sqla_type.types, value):
+            _check_decimal_bind(member_type, member)
+    elif _is_bare_numeric(sqla_type) and _has_fractional_part(value):
+        raise DataError(_DECIMAL_SCALE_ERROR)
+
+
 def _is_ch_literal_type(sqla_type, dialect):
     effective_type = _unwrap_dialect_type(sqla_type, dialect)
     if isinstance(effective_type, ChSqlaType):
@@ -135,6 +171,38 @@ class ChStatementCompiler(SQLCompiler):
         if self._ch_array_binds:
             return {k: v for k, v in processors.items() if k not in self._ch_array_binds}
         return processors
+
+    def _validate_decimal_parameters(self, parameters):
+        values_binds = getattr(self, "_ch_bare_values_binds", ())
+        if not (values_binds or self._server_side_params) or not isinstance(parameters, dict):
+            return
+        escaped_names = self.escaped_bind_names or {}
+        for bind, name in self.bind_names.items():
+            key = escaped_names.get(name, name)
+            if key not in parameters:
+                continue
+            value = parameters[key]
+            if bind in values_binds:
+                if _has_fractional_part(value):
+                    raise DataError(_DECIMAL_SCALE_ERROR)
+            elif self._server_side_params:
+                if bind.expanding and isinstance(value, (tuple, list)):
+                    for item in value:
+                        _check_decimal_bind(bind.type, item)
+                else:
+                    _check_decimal_bind(bind.type, value)
+
+    def render_literal_bindparam(self, bindparam, render_literal_value=NO_ARG, bind_expression_template=None, **kw):
+        if bindparam in getattr(self, "_ch_bare_values_binds", ()):
+            if render_literal_value is NO_ARG:
+                collected = getattr(self, "_collected_params", {})
+                if getattr(self, "_collect_params", False) and bindparam.key in collected:
+                    render_literal_value = collected[bindparam.key]
+                elif bindparam.value is not None or bindparam.callable is not None:
+                    render_literal_value = bindparam.effective_value
+            if render_literal_value is not NO_ARG and _has_fractional_part(render_literal_value):
+                raise CompileError(_DECIMAL_SCALE_ERROR)
+        return super().render_literal_bindparam(bindparam, render_literal_value, bind_expression_template=bind_expression_template, **kw)
 
     def _ch_check_bind_name(self, name):
         if not _is_valid_bind_name(name):
@@ -209,6 +277,16 @@ class ChStatementCompiler(SQLCompiler):
 
         return text
 
+    def _render_values_row(self, row, column_types, **kw):
+        row_tuple = elements.Tuple(*row, types=column_types)
+        bare_binds = (
+            cell
+            for cell, column_type in zip(row_tuple.clauses, column_types)
+            if isinstance(cell, elements.BindParameter) and _is_bare_numeric(column_type)
+        )
+        self.__dict__.setdefault("_ch_bare_values_binds", set()).update(bare_binds)
+        return self.process(row_tuple.self_group(), **kw)
+
     def visit_values(self, element, asfrom=False, from_linter=None, visiting_cte=None, **kw):
         """Compile a VALUES clause using ClickHouse's VALUES table function syntax.
 
@@ -226,14 +304,7 @@ class ChStatementCompiler(SQLCompiler):
         structure = ", ".join(f"{col.name} {_resolve_ch_type_name(col.type)}" for col in element.columns)
 
         kw.setdefault("literal_binds", element.literal_binds)
-        tuples = ", ".join(
-            self.process(
-                elements.Tuple(types=element._column_types, *elem).self_group(),  # noqa: B026
-                **kw,
-            )
-            for chunk in element._data
-            for elem in chunk
-        )
+        tuples = ", ".join(self._render_values_row(row, element._column_types, **kw) for chunk in element._data for row in chunk)
 
         structure_literal = self.render_literal_value(structure, sqltypes.String())
         v = f"VALUES({structure_literal}, {tuples})"
