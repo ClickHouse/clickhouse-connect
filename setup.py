@@ -108,7 +108,8 @@ def run_setup():
             "async": ["aiohttp>=3.9.0"],
             "lz4": ["lz4>=4.4.5"],
             "chdb": ["chdb>=4.1.7"],
-            "rust": ["clickhouse-connect-core>=0.2.1,<0.3"],
+            "rust": ["clickhouse-connect-core>=0.2.1,<0.4"],
+            "tcp": ["clickhouse-connect-core>=0.3.0,<0.4"],
         },
         entry_points={
             "sqlalchemy.dialects": [

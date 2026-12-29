@@ -77,13 +77,14 @@ class FixedString(ClickHouseType):
     def __init__(self, type_def: TypeDef):
         super().__init__(type_def)
         self.byte_size = type_def.values[0]
+        if not isinstance(self.byte_size, int):
+            raise TypeError("FixedString size must be an integer")
         self._name_suffix = type_def.arg_str
-        self._empty_bytes = bytes(b"\x00" * self.byte_size)
 
     def _active_null(self, ctx: QueryContext):
         if ctx.use_none:
             return None
-        return self._empty_bytes if self.read_format(ctx) == "native" else ""
+        return bytes(self.byte_size) if self.read_format(ctx) == "native" else ""
 
     @property
     def np_type(self):

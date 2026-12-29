@@ -5,7 +5,7 @@ from collections.abc import Callable
 import pytest
 
 from clickhouse_connect.driver import Client
-from clickhouse_connect.driver.exceptions import DatabaseError
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError
 from tests.integration_tests.conftest import TestConfig
 
 
@@ -229,13 +229,14 @@ def test_qbit_null_handling(param_client: Client, call, table_context: Callable)
         assert result.result_set[2][1] == pytest.approx([5.0, 6.0, 7.0, 8.0])
 
 
-def test_qbit_dimension_mismatch_error(param_client: Client, call, table_context: Callable):
+def test_qbit_dimension_mismatch_error(param_client: Client, call, table_context: Callable, test_config: TestConfig):
     """Test that inserting vectors with wrong dimensions raises an error"""
 
     with table_context("dim_test", ["id Int32", "vec QBit(Float32, 8)"]):
         wrong_data = [(1, [1.0, 2.0, 3.0, 4.0, 5.0])]
 
-        with pytest.raises(ValueError) as exc_info:
+        expected = DataError if test_config.native_codec != "python" else ValueError
+        with pytest.raises(expected) as exc_info:
             call(param_client.insert, "dim_test", wrong_data)
 
         assert "dimension mismatch" in str(exc_info.value).lower()

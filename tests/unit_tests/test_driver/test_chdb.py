@@ -588,8 +588,9 @@ class TestChdbRaw:
 
 
 class TestChdbLifecycle:
-    def test_ping(self, client):
-        assert client.ping() is True
+    @pytest.mark.parametrize("timeout", [None, 0])
+    def test_ping(self, client, timeout):
+        assert client.ping(timeout) is True
 
     def test_database_switch(self, client):
         client.command("CREATE DATABASE IF NOT EXISTS lifecycle_db")

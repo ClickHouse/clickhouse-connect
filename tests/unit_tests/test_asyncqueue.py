@@ -4,8 +4,85 @@ import time
 
 import pytest
 
-from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue, Empty
+from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue, Empty, Full
 from tests.helpers import run_in_new_loop
+
+
+@pytest.mark.asyncio
+async def test_byte_bound_counts_both_interfaces():
+    queue = AsyncSyncQueue(maxsize=3, max_bytes=5)
+    queue.sync_q.put(b"1111")
+    await queue.async_q.put(b"222")
+    assert queue.queued_bytes == 7
+    with pytest.raises(Full):
+        queue.sync_q.put(b"3", block=False)
+    assert await queue.async_q.get() == b"1111"
+    assert queue.queued_bytes == 3
+    assert queue.sync_q.get() == b"222"
+    assert queue.queued_bytes == 0
+
+    await queue.async_q.put(b"oversized")
+    putter = asyncio.create_task(queue.async_q.put(b"3"))
+    await asyncio.sleep(0)
+    assert not putter.done()
+    assert queue.sync_q.get() == b"oversized"
+    await asyncio.wait_for(putter, 3)
+    assert queue.queued_bytes == 1
+
+    ordinary = AsyncSyncQueue(maxsize=1)
+    ordinary.sync_q.put(object())
+    assert ordinary.queued_bytes == 0
+    with pytest.raises(Full):
+        ordinary.sync_q.put(object(), block=False)
+
+
+@pytest.mark.asyncio
+async def test_byte_bound_shutdown_wakes_both_putters(monkeypatch):
+    queue = AsyncSyncQueue(max_bytes=1)
+    await queue.async_q.put(b"1")
+    with pytest.raises(Full):
+        queue.sync_q.put(b"2", block=False)
+    waiting = threading.Event()
+    wait = queue._sync_not_full.wait
+
+    def notify_waiting(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(queue._sync_not_full, "wait", notify_waiting)
+    async_putter = asyncio.create_task(queue.async_q.put(b"2"))
+    sync_putter = asyncio.create_task(asyncio.to_thread(queue.sync_q.put, b"3"))
+    try:
+        assert await asyncio.to_thread(waiting.wait, 10)
+        assert queue._async_putters
+    finally:
+        queue.shutdown()
+    for putter in (async_putter, sync_putter):
+        with pytest.raises(RuntimeError, match="Queue is shutdown"):
+            await asyncio.wait_for(putter, 3)
+    assert await queue.async_q.get() == b"1"
+    assert await queue.async_q.get() is EOF_SENTINEL
+    assert queue.queued_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_shutdown_when_loop_closes_during_notification(monkeypatch):
+    queue = AsyncSyncQueue()
+    waiter = asyncio.create_task(queue.async_q.get())
+    await asyncio.sleep(0)
+
+    def loop_closed(*args):
+        raise RuntimeError("Event loop is closed")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio.get_running_loop(), "call_soon_threadsafe", loop_closed)
+            queue.shutdown()
+        assert not queue._async_getters
+        assert queue.sync_q.get(block=False) is EOF_SENTINEL
+    finally:
+        waiter.cancel()
+        await asyncio.wait_for(asyncio.gather(waiter, return_exceptions=True), 3)
 
 
 def test_async_put_sync_get():

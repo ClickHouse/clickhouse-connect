@@ -9,12 +9,12 @@ from clickhouse_connect.driver.binding import quote_identifier
 
 
 @pytest.fixture
-def reflection_connection(client_mode, call, test_engine):
+def reflection_connection(client_mode, call, test_engine, test_async_url):
     if client_mode == "async":
         pytest.importorskip("sqlalchemy", minversion="2.0.44")
         from sqlalchemy.ext.asyncio import create_async_engine
 
-        engine = create_async_engine(test_engine.url.set(drivername="clickhousedb+async"))
+        engine = create_async_engine(test_async_url)
     else:
         engine = sa.create_engine(test_engine.url)
     connection = call(engine.connect)
@@ -99,5 +99,19 @@ def test_missing_table_reflection_keeps_existing_handlers(reflection_connection,
                 sa.Table(name, sa.MetaData(), schema=schema, autoload_with=connection)
         assert isinstance(error.value, NoResultFound)
         assert str(error.value) == f"Table {database}.{name} does not exist"
+
+    reflection_connection(check)
+
+
+@pytest.mark.local_only
+def test_parameterized_view_reflects_without_arguments(reflection_connection):
+    name = quote_identifier(f"cc_parameterized_{uuid.uuid4().hex}")
+
+    def check(connection):
+        connection.exec_driver_sql(f"CREATE VIEW {name} AS SELECT {{value:UInt32}} AS n")
+        try:
+            assert sa.inspect(connection).get_columns(name[1:-1]) == []
+        finally:
+            connection.exec_driver_sql(f"DROP VIEW {name}")
 
     reflection_connection(check)

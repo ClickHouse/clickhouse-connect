@@ -25,8 +25,8 @@ async def arrow_client(mocker):
             self.closed = True
 
     client._backend.session = FakeSession()
-    mocker.patch("clickhouse_connect.driver.asyncclient.check_arrow")
-    mocker.patch("clickhouse_connect.driver.asyncclient.arrow_buffer", return_value=(["col_1"], b"block"))
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.check_arrow")
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.arrow_buffer", return_value=(["col_1"], b"block"))
     mocker.patch.object(client, "raw_insert", new_callable=AsyncMock)
     yield client
     executor = getattr(client, "_arrow_insert_executor", None)
@@ -40,8 +40,8 @@ def polars_frame(mocker):
         def to_arrow(self):
             return object()
 
-    mocker.patch("clickhouse_connect.driver.asyncclient.options.pd", None)
-    mocker.patch("clickhouse_connect.driver.asyncclient.options.pl", SimpleNamespace(DataFrame=DataFrame))
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.options.pd", None)
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.options.pl", SimpleNamespace(DataFrame=DataFrame))
     return DataFrame()
 
 
@@ -60,7 +60,7 @@ async def test_insert_arrow_encodes_off_loop(arrow_client, mocker):
         return b"block"
 
     buffer.to_pybytes.side_effect = to_pybytes
-    mocker.patch("clickhouse_connect.driver.asyncclient.arrow_buffer", side_effect=encode)
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.arrow_buffer", side_effect=encode)
     await arrow_client.insert_arrow("test_table", object(), settings={"async_insert": 1})
     assert len(threads) == 2
     assert all(thread != loop_thread for thread in threads)
@@ -95,11 +95,15 @@ async def test_dataframe_conversion_off_loop(arrow_client, mocker, library, fail
     frame = DataFrame()
     from_pandas = Mock(side_effect=lambda *_args, **_kwargs: frame.to_arrow())
     mocker.patch(
-        "clickhouse_connect.driver.asyncclient.options.pd",
+        "clickhouse_connect.driver._asyncbackendclient.options.pd",
         SimpleNamespace(DataFrame=DataFrame, ArrowDtype=ArrowDtype) if library == "pandas" else None,
     )
-    mocker.patch("clickhouse_connect.driver.asyncclient.options.pl", SimpleNamespace(DataFrame=DataFrame) if library == "polars" else None)
-    mocker.patch("clickhouse_connect.driver.asyncclient.options.arrow", SimpleNamespace(Table=SimpleNamespace(from_pandas=from_pandas)))
+    mocker.patch(
+        "clickhouse_connect.driver._asyncbackendclient.options.pl", SimpleNamespace(DataFrame=DataFrame) if library == "polars" else None
+    )
+    mocker.patch(
+        "clickhouse_connect.driver._asyncbackendclient.options.arrow", SimpleNamespace(Table=SimpleNamespace(from_pandas=from_pandas))
+    )
     insert_arrow = mocker.patch.object(arrow_client, "insert_arrow", new_callable=AsyncMock)
     tags = []
     mocker.patch.object(arrow_client, "_add_integration_tag", side_effect=lambda tag: tags.append((tag, threading.get_ident())))
@@ -143,7 +147,7 @@ async def test_cancelled_preparation_keeps_worker_until_finished(arrow_client, m
                 loop.call_soon_threadsafe(finished.set)
         return ["col_1"], b"block"
 
-    mocker.patch("clickhouse_connect.driver.asyncclient.arrow_buffer", side_effect=encode)
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.arrow_buffer", side_effect=encode)
     first = asyncio.create_task(arrow_client.insert_arrow("test_table", 13))
     tasks = [first]
     try:
@@ -191,7 +195,7 @@ async def test_close_rejects_queued_preparation_without_waiting(arrow_client, mo
         finally:
             loop.call_soon_threadsafe(finished.set)
 
-    mocker.patch("clickhouse_connect.driver.asyncclient.arrow_buffer", side_effect=encode)
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.arrow_buffer", side_effect=encode)
     first = asyncio.create_task(arrow_client.insert_arrow("test_table", 13))
     tasks = [first]
     try:
@@ -267,8 +271,8 @@ async def test_force_close_during_executor_creation(arrow_client, mocker):
         return ["col_1"], b"block"
 
     mocker.patch.object(arrow_client._backend, "force_close", side_effect=close_backend)
-    mocker.patch("clickhouse_connect.driver.asyncclient.ThreadPoolExecutor", side_effect=create_executor)
-    mocker.patch("clickhouse_connect.driver.asyncclient.arrow_buffer", side_effect=encode)
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.ThreadPoolExecutor", side_effect=create_executor)
+    mocker.patch("clickhouse_connect.driver._asyncbackendclient.arrow_buffer", side_effect=encode)
     closer = threading.Thread(target=force_close)
     closer.start()
     try:
@@ -289,7 +293,7 @@ async def test_force_close_during_executor_creation(arrow_client, mocker):
 @pytest.mark.parametrize("close_error", [None, RuntimeError("close failed"), asyncio.CancelledError()])
 @pytest.mark.parametrize("reopen", ["_initialize", "close_connections"])
 async def test_executor_lifecycle(arrow_client, mocker, close_error, reopen):
-    factory = mocker.patch("clickhouse_connect.driver.asyncclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
+    factory = mocker.patch("clickhouse_connect.driver._asyncbackendclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
     await arrow_client.close()
     factory.assert_not_called()
     arrow_client._initialized = True
@@ -327,7 +331,7 @@ async def test_executor_lifecycle(arrow_client, mocker, close_error, reopen):
 @pytest.mark.parametrize("method", ["insert_arrow", "insert_df_arrow"])
 @pytest.mark.parametrize("state", ["uninitialized", "initialization_failed", "closed"])
 async def test_unavailable_session_does_not_create_executor(arrow_client, polars_frame, mocker, method, state):
-    factory = mocker.patch("clickhouse_connect.driver.asyncclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
+    factory = mocker.patch("clickhouse_connect.driver._asyncbackendclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
     if state == "uninitialized":
         arrow_client._session = None
     elif state == "initialization_failed":
@@ -345,7 +349,7 @@ async def test_unavailable_session_does_not_create_executor(arrow_client, polars
 
 @pytest.mark.asyncio
 async def test_close_during_connection_rotation_keeps_preparation_closed(arrow_client, mocker):
-    factory = mocker.patch("clickhouse_connect.driver.asyncclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
+    factory = mocker.patch("clickhouse_connect.driver._asyncbackendclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
     arrow_client._initialized = True
     await arrow_client._initialize()
     lease = arrow_client._backend.session_lease
@@ -384,7 +388,7 @@ async def test_close_during_conversion_rejects_stale_insert(arrow_client, polars
     started = asyncio.Event()
     finished = asyncio.Event()
     release = threading.Event()
-    factory = mocker.patch("clickhouse_connect.driver.asyncclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
+    factory = mocker.patch("clickhouse_connect.driver._asyncbackendclient.ThreadPoolExecutor", wraps=ThreadPoolExecutor)
 
     def convert():
         loop.call_soon_threadsafe(started.set)

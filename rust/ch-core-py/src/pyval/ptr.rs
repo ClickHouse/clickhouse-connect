@@ -80,14 +80,16 @@ pub(super) unsafe fn ptr_to_result(
 ///
 /// # Safety
 ///
-/// Requires the GIL. Returns an owned reference; the caller must take over the
-/// reference count.
-pub(super) unsafe fn bytes_owned_ptr(py: Python<'_>, bytes: &[u8]) -> PyResult<*mut ffi::PyObject> {
-    ptr_to_result(
-        py,
-        ffi::PyBytes_FromStringAndSize(
-            bytes.as_ptr() as *const c_char,
-            bytes.len() as ffi::Py_ssize_t,
-        ),
-    )
+/// Returns an owned reference; the caller must take over the reference count.
+pub(crate) unsafe fn bytes_owned_ptr(py: Python<'_>, bytes: &[u8]) -> PyResult<*mut ffi::PyObject> {
+    // SAFETY: the Python token proves attachment and CPython copies the live slice.
+    unsafe {
+        ptr_to_result(
+            py,
+            ffi::PyBytes_FromStringAndSize(
+                bytes.as_ptr() as *const c_char,
+                bytes.len() as ffi::Py_ssize_t,
+            ),
+        )
+    }
 }

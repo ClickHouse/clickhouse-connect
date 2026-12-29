@@ -1,7 +1,10 @@
 #!/usr/bin/env python -u
 
 """
-Demonstrates concurrent async queries using clickhouse-connect.
+Demonstrates concurrent async queries over HTTP. Install clickhouse-connect[async].
+
+A native TCP client runs one operation at a time. Use separate TCP clients
+for concurrent queries.
 
 Executes 10 queries with a concurrency limit of 2. Each query sleeps for 2 seconds,
 so the total wall time is ~10 seconds rather than ~20.

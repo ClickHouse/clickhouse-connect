@@ -8,8 +8,9 @@ import pytest
 
 from clickhouse_connect import common
 from clickhouse_connect.common import _native_codec_env_default
-from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver import rustcodec, tzutil
+from clickhouse_connect.datatypes.dynamic import typed_variant
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
+from clickhouse_connect.driver import rustcodec, rustnumpy, tzutil
 from clickhouse_connect.driver.exceptions import (
     GENERIC_CLICKHOUSE_ERROR,
     DataError,
@@ -46,6 +47,7 @@ class _PresentCore:
     __version__ = "0.1.0"
     BINDING_API_VERSION = rustcodec.REQUIRED_BINDING_API_VERSION
     COLUMN_BUFFER_API_VERSION = rustcodec.REQUIRED_COLUMN_BUFFER_API_VERSION
+    LEAF_MATERIALIZER_API_VERSION = rustcodec.LEAF_MATERIALIZER_API_VERSION
 
 
 def eligible_ctx(**kwargs) -> QueryContext:
@@ -228,6 +230,7 @@ def test_resolve_rust_logs_versions_once(monkeypatch, caplog, reset_version_log)
     assert f"binding API {_PresentCore.BINDING_API_VERSION}" in message
     assert f"column buffer API {_PresentCore.COLUMN_BUFFER_API_VERSION}" in message
     assert "default timezone API 0" in message
+    assert "Variant wire order API 0" in message
     assert common.version() in message
 
 
@@ -284,13 +287,15 @@ def test_rust_query_ineligible(builder, reason):
         pytest.param(lambda: eligible_ctx(use_numpy=True, as_pandas=True), id="as_pandas"),
     ],
 )
-def test_rust_query_eligible(builder):
+def test_rust_query_eligible(monkeypatch, builder):
+    monkeypatch.setitem(sys.modules, "_ch_core", _PresentCore)
     assert _rust_query_ineligible_reason(builder()) is None
 
 
 @pytest.mark.parametrize("as_pandas", [False, True])
 def test_rust_query_eligible_without_pyarrow(monkeypatch, as_pandas):
     monkeypatch.setattr("clickhouse_connect.driver.options.arrow", None)
+    monkeypatch.setitem(sys.modules, "_ch_core", _PresentCore)
     assert _rust_query_ineligible_reason(eligible_ctx(use_numpy=True, as_pandas=as_pandas)) is None
 
 
@@ -420,6 +425,31 @@ def test_build_insert_probe_not_implemented_non_strict(monkeypatch):
     assert rust_out == python_out
     assert len(calls) == 1  # only the probe ran
     assert rust_ctx.insert_exception is None
+
+
+def test_build_insert_legacy_core_variant_order(monkeypatch):
+    calls = []
+
+    class FakeCore:
+        @staticmethod
+        def encode_native_block(names, types, columns, row_count, prefix):
+            calls.append(types)
+            return b"encoded"
+
+    monkeypatch.setitem(sys.modules, "_ch_core", FakeCore)
+    modern = _get_from_server_name("Variant(String, UInt8)")
+    simple = InsertContext("t", ["v"], [modern], [(13,)])
+    assert b"".join(_RustNativeTransform(strict=True).build_insert(simple)) == b"encoded"
+    assert calls == [[modern.name], [modern.name]]
+
+    legacy = _get_from_server_name("Variant(Tuple(a UInt8), Tuple(values String))")
+    rows = [(typed_variant((13,), "Tuple(a UInt8)"),)]
+    context = InsertContext("t", ["v"], [legacy], rows)
+    with pytest.raises(NotSupportedError, match="requires a newer clickhouse-connect-core"):
+        _RustNativeTransform(strict=True).build_insert(context)
+    python_context = InsertContext("t", ["v"], [legacy], rows)
+    assert b"".join(_RustNativeTransform().build_insert(context)) == b"".join(NativeTransform.build_insert(python_context))
+    assert len(calls) == 2
 
 
 def test_build_insert_python_fallback_forwards_error_handler(monkeypatch):
@@ -683,11 +713,12 @@ def test_build_insert_success(monkeypatch):
 
 
 class _FakeBatch:
-    def __init__(self, names, type_names, columns=None, error=None):
+    def __init__(self, names, type_names, columns=None, error=None, json_shared_columns=()):
         self.column_names = names
         self.column_type_names = type_names
         self._columns = columns
         self._error = error
+        self._json_shared_columns = json_shared_columns
 
     def to_python_columns(self, typed_numeric=False, tuple_columns=None):
         del typed_numeric
@@ -699,6 +730,9 @@ class _FakeBatch:
 
     def to_python_rows(self):
         return list(zip(*self.to_python_columns()))
+
+    def to_python_columns_with_json_shared(self, typed_numeric=False, tuple_columns=None):
+        return self.to_python_columns(typed_numeric, tuple_columns), list(self._json_shared_columns)
 
 
 def _fake_decoder_core(feed_batches=(), finish_batches=(), feed_error=None):
@@ -928,6 +962,56 @@ def test_decode_buffered_result_columns_uses_direct_column_exit(monkeypatch):
     result = _RustNativeTransform(strict=True).parse_response(FakeSource([b"chunk"]), eligible_ctx())
 
     assert result.result_columns == [[13, 79], [1, 2]]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("api_version", "binary_type"),
+    [(0, bytes), (1, bytes), (1, bytearray), (1, memoryview)],
+)
+def test_decode_json_shared_columns(monkeypatch, streaming, api_version, binary_type):
+    clean = {"array": [{"name": "user_1"}]}
+    raw = binary_type(b"\x1e\x01\x02\x0d\x4f")
+    first_row = (typed_variant(["user_1"], "Array(String)"),)
+    prefix = (typed_variant(["user_2"], "Array(String)"),)
+    dirty = (typed_variant([{"shared": raw}], "Array(JSON)"),)
+    names = ["clean", "dirty", "label"]
+    types = ["JSON", "Tuple(Variant(Array(JSON), Array(String)))", "String"]
+    first = _FakeBatch(names, types, [[clean], [first_row], ["user_1"]])
+    second = _FakeBatch(names, types, [[clean, clean], [prefix, dirty], ["user_2", "user_3"]], json_shared_columns=[1])
+    core = _fake_decoder_core(feed_batches=[first, second])
+    if api_version:
+        core.JSON_SHARED_COLUMNS_API_VERSION = api_version
+    monkeypatch.setitem(sys.modules, "_ch_core", core)
+
+    normalize = rustcodec._normalize_json_shared_column
+    walked = []
+
+    def record_walk(ch_type, column, context):
+        walked.append((ch_type.name, list(column)))
+        return normalize(ch_type, column, context)
+
+    monkeypatch.setattr(rustcodec, "_normalize_json_shared_column", record_walk)
+    result = _RustNativeTransform(strict=True).parse_response(FakeSource([b"chunk"]), eligible_ctx(streaming=streaming))
+    if streaming:
+        with result.column_block_stream as stream:
+            blocks = list(stream)
+        assert all(isinstance(columns[1], tuple) and isinstance(columns[2], tuple) for columns in blocks)
+        rows = [row for columns in blocks for row in zip(*columns)]
+    else:
+        rows = result.result_rows
+
+    assert rows == [
+        (clean, first_row, "user_1"),
+        (clean, prefix, "user_2"),
+        (clean, (typed_variant([{"shared": [13, 79]}], "Array(JSON)"),), "user_3"),
+    ]
+    tuple_type = get_from_name(types[1]).name
+    if api_version:
+        assert walked == [(tuple_type, [prefix, dirty])]
+    else:
+        json_walks = [entry for entry in walked if entry[0] != "String"]
+        assert json_walks == [("JSON", [clean]), (tuple_type, [first_row]), ("JSON", [clean, clean]), (tuple_type, [prefix, dirty])]
 
 
 @pytest.mark.parametrize(
@@ -1185,3 +1269,89 @@ def test_decode_releases_large_chunk_view_before_next_chunk(monkeypatch):
     assert result.result_rows == [(13,)]
     assert not large_chunk
     assert src.closed is True
+
+
+@pytest.mark.parametrize("capability", [None, 0, 1])
+def test_optional_leaf_materializer_capability(monkeypatch, capability):
+    class PublishedCore:
+        __version__ = "0.2.3"
+        BINDING_API_VERSION = 3
+        COLUMN_BUFFER_API_VERSION = 1
+
+    if capability is not None:
+        PublishedCore.LEAF_MATERIALIZER_API_VERSION = capability
+    monkeypatch.setitem(sys.modules, "_ch_core", PublishedCore)
+    assert resolve_native_codec("rust") == "rust"
+    assert resolve_native_codec("rust_strict") == "rust_strict"
+    assert _rust_query_ineligible_reason(eligible_ctx()) is None
+    reason = _rust_query_ineligible_reason(eligible_ctx(use_numpy=True))
+    assert reason == (None if capability == 1 else "NumPy/pandas leaf materialization capability")
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_missing_leaf_capability_routes_numpy_queries(monkeypatch, strict):
+    monkeypatch.setitem(sys.modules, "_ch_core", object())
+    sentinel = object()
+    monkeypatch.setattr(NativeTransform, "parse_response", staticmethod(lambda *_: sentinel))
+    source = FakeSource([])
+    context = eligible_ctx(use_numpy=True)
+    transform = _RustNativeTransform(strict=strict)
+    if strict:
+        with pytest.raises(NotSupportedError, match="leaf materialization capability") as raised:
+            transform.parse_response(source, context)
+        assert "pip install --upgrade clickhouse-connect-core" in str(raised.value)
+        assert source.closed
+    else:
+        assert transform.parse_response(source, context) is sentinel
+        assert not source.closed
+
+
+@pytest.mark.parametrize("later_block", [False, True])
+@pytest.mark.parametrize("prefix", ["", "Malformed payload: ", "internal error: "])
+def test_numpy_conversion_value_error(monkeypatch, later_block, prefix):
+    batches = [_FakeBatch(["a"], ["Int32"], columns=[[13]]) for _ in range(2)]
+    core = _fake_decoder_core(feed_batches=batches)
+    core.LEAF_MATERIALIZER_API_VERSION = 1
+    monkeypatch.setitem(sys.modules, "_ch_core", core)
+    error = ValueError(f"{prefix}conversion rejected this value")
+    calls = 0
+
+    def convert(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == (2 if later_block else 1):
+            raise error
+        return [[13]]
+
+    monkeypatch.setattr(rustcodec, "_build_converters", lambda *_: [])
+    monkeypatch.setattr(rustcodec, "_convert_block", convert)
+    source = FakeSource([b"chunk"])
+    with pytest.raises(DataError if prefix else ValueError) as raised:
+        result = _RustNativeTransform(strict=True).parse_response(source, eligible_ctx(use_numpy=True))
+        with result.np_stream as stream:
+            list(stream)
+    if prefix:
+        assert raised.value.__cause__ is error
+    else:
+        assert raised.value is error
+    assert source.closed
+
+
+def test_numpy_leaf_materializer_wrong_length(monkeypatch):
+    core = pytest.importorskip("_ch_core")
+    pytest.importorskip("numpy")
+    block = core.encode_native_block(["a"], ["Array(Int32)"], [[[13]]], 1, None)
+    monkeypatch.setattr(rustnumpy, "_make_leaf_materializer", lambda _context: lambda *_args: [])
+    with pytest.raises(DataError, match=r"Malformed payload: leaf_materializer returned the wrong number of values") as raised:
+        _RustNativeTransform(strict=True).parse_response(bytes_source(block), eligible_ctx(use_numpy=True))
+    assert isinstance(raised.value.__cause__, ValueError)
+
+
+def test_numpy_binding_date_out_of_range():
+    core = pytest.importorskip("_ch_core")
+    pytest.importorskip("numpy")
+    block = core.encode_native_block(["d"], ["LowCardinality(Date32)"], [[2_000_000_000]], 1, None)
+    with pytest.raises(DataError) as raised:
+        _RustNativeTransform(strict=True).parse_response(bytes_source(block), eligible_ctx(use_numpy=True))
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert str(raised.value) == str(raised.value.__cause__)

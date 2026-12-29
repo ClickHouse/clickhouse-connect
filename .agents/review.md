@@ -56,7 +56,7 @@ When reviewing a change, explicitly check whether it affects:
 Review client changes at the layer that owns the behavior:
 
 - Shared client semantics should not be duplicated into one facade when they belong in `Client`, a context, binding, formats, or shared orchestration.
-- A change to synchronous client semantics in `SyncBackendClient` needs corresponding async consideration in `AsyncClient`.
+- For changes to synchronous client semantics in `SyncBackendClient`, check the corresponding behavior in `AsyncBackendClient`. `AsyncClient` builds the HTTP backend.
 - HTTP transport changes usually need matching checks in `HttpSyncBackend` and `HttpAsyncBackend`.
 - Synchronous backend changes must consider both `HttpSyncBackend` and `ChdbBackend`, subject to documented chDB limitations.
 - Initialization and insert-context changes must preserve the sync and async sequences in `clickhouse_connect/driver/_backend/orchestration.py`.

@@ -5,10 +5,95 @@ from itertools import islice
 import pytest
 
 from clickhouse_connect import common
+from clickhouse_connect.driver import _asyncbackendclient
+from clickhouse_connect.driver.asyncqueue import AsyncSyncQueue
+from clickhouse_connect.driver.buffer import ResponseBuffer
 from clickhouse_connect.driver.compression import _lz4_frame
 from clickhouse_connect.driver.exceptions import ProgrammingError, StreamClosedError, StreamFailureError
 from clickhouse_connect.driver.httputil import ResponseSource
 from clickhouse_connect.driver.streaming import StreamingResponseSource
+
+
+@pytest.mark.parametrize("client_mode", ["async"], indirect=True)
+@pytest.mark.parametrize(
+    "method, codec, cycle",
+    [
+        ("query", "python", False),
+        pytest.param("raw_stream", "python", False, marks=pytest.mark.http_only("HTTP raw stream")),
+        pytest.param("query_arrow_stream", "python", False, marks=pytest.mark.http_only("Arrow streams")),
+        ("query_rows_stream", "python", False),
+        ("query_np_stream", "python", False),
+        ("query_rows_stream", "rust", False),
+        pytest.param("raw_stream", "python", True, id="raw_stream-python-cycle", marks=pytest.mark.http_only("HTTP raw stream")),
+    ],
+)
+def test_close_after_abandoning_stream(client_factory, call, monkeypatch, method, codec, cycle):
+    arrow = method == "query_arrow_stream"
+    native = method not in ("raw_stream", "query_arrow_stream")
+    if codec == "rust":
+        pytest.importorskip("_ch_core")
+    if arrow:
+        pytest.importorskip("pyarrow")
+    if method == "query_np_stream":
+        pytest.importorskip("numpy")
+
+    timeout = 30
+    # Compression can let the full response fit in the read buffers.
+    client = client_factory(compress=False, native_codec=codec, send_receive_timeout=2 * timeout)
+    open_stream = getattr(client, method)
+    # Keep the response larger than the read buffers.
+    query = "SELECT number, materialize(repeat('x', 64)) AS text FROM numbers(500000)"
+    kwargs = {"settings": {"max_block_size": 4096, "max_threads": 1}}
+    if method == "raw_stream":
+        kwargs["fmt"] = "TabSeparated"
+    elif method == "query":
+        kwargs["context"] = client.create_query_context(query, streaming=True)
+
+    async def abandon_and_close():
+        queues = []
+        jobs = []
+        producers = set()
+        original_init = AsyncSyncQueue.__init__
+        loop = asyncio.get_running_loop()
+        original_submit = loop.run_in_executor
+
+        def record_queue(queue, *args, **kwargs):
+            original_init(queue, *args, **kwargs)
+            queues.append(queue)
+
+        def record_job(*args):
+            job = original_submit(*args)
+            jobs.append(job)
+            return job
+
+        before = asyncio.all_tasks()
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(AsyncSyncQueue, "__init__", record_queue)
+                if arrow:
+                    patch.setattr(loop, "run_in_executor", record_job)
+                elif native and codec == "python":
+                    # The C buffer already closes its source on deallocation.
+                    patch.setattr(_asyncbackendclient, "RespBuffCls", ResponseBuffer)
+                stream = await asyncio.wait_for(open_stream(query, **kwargs), timeout)
+            producers = (asyncio.all_tasks() - before).union(jobs)
+            if cycle:
+                holder = [stream]
+                holder.append(holder)
+                del holder
+            del stream
+            await asyncio.wait_for(client.close(), timeout)
+            if producers:
+                _, pending = await asyncio.wait(producers, timeout=timeout)
+                assert not pending, "Stream producers did not stop"
+        finally:
+            # Wake blocked workers even if close timed out.
+            for queue in queues:
+                queue.shutdown()
+            if producers:
+                await asyncio.wait(producers, timeout=timeout)
+
+    call(abandon_and_close)
 
 
 @pytest.fixture
@@ -96,6 +181,7 @@ def test_early_stream_close_reuses_client(client_factory, call, consume_stream, 
 
 
 @pytest.mark.parametrize("native_codec", ["python", "rust_strict"])
+@pytest.mark.http_only("HTTP response handling")
 def test_close_during_slow_stream_read(client_factory, call, consume_stream, client_mode, response_reads, native_codec):
     if native_codec == "rust_strict":
         pytest.importorskip("_ch_core")
@@ -269,17 +355,28 @@ def test_stream_failure_sync(test_client):
 
 
 @pytest.mark.asyncio
-async def test_stream_failure_async(test_native_async_client):
-    query = "SELECT toString(cityHash64(number)) FROM numbers(10000000)" + " where intDiv(1,number-300000)>-100000000"
-
-    stream = await test_native_async_client.query_row_block_stream(query)
-
-    with pytest.raises(StreamFailureError):
+async def test_stream_failure_async_slow_consumer(test_native_async_client, test_config, monkeypatch):
+    if test_config.cloud:
+        # aiohttp drops the chunked body tail its paused parser holds when a TLS connection closes.
+        pytest.skip("aiohttp can drop the server error block at close over TLS")
+    # Small reads leave the end of the response in aiohttp's buffer.
+    monkeypatch.setattr(StreamingResponseSource, "READ_BUFFER_SIZE", 4096)
+    query = """
+        SELECT number, randomPrintableASCII(200) FROM numbers(1000000)
+        WHERE throwIf(number = 20000, 'slow consumer stream error') = 0
+    """
+    stream = await test_native_async_client.query_row_block_stream(query, settings={"max_block_size": 1000, "max_threads": 1})
+    rows = 0
+    with pytest.raises(StreamFailureError, match="slow consumer stream error"):
         async with stream:
-            async for _ in stream:
-                pass
+            async for block in stream:
+                rows += len(block)
+                await asyncio.sleep(0.001)
+
+    assert rows > 0
 
 
+@pytest.mark.http_only("HTTP raw queries and streams are unavailable over TCP")
 def test_raw_stream(param_client, call, consume_stream):
     """Test raw_stream for streaming response."""
     chunks = []

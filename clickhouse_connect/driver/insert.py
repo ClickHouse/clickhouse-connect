@@ -34,6 +34,8 @@ class InsertContext(BaseQueryContext):
     Reusable Argument/parameter object for inserts.
     """
 
+    _fresh_insert_schema = False
+
     def __init__(
         self,
         table: str,
@@ -55,6 +57,7 @@ class InsertContext(BaseQueryContext):
         self.column_types = column_types
         self.column_oriented = False if column_oriented is None else column_oriented
         self.compression = compression
+        self.protocol_revision = 0
         self.server_tz = server_tz
         self.req_block_size = block_size
         self.block_row_count = DEFAULT_BLOCK_BYTES
@@ -134,7 +137,7 @@ class InsertContext(BaseQueryContext):
             row_count = block_end - self.current_row
             if row_count <= 0:
                 return
-            if self.current_block == 0:
+            if self.current_block == 0 and not self.protocol_revision:
                 cols = f" ({', '.join([quote_identifier(x) for x in self.column_names])})"
                 prefix = f"INSERT INTO {self.table}{cols} FORMAT Native\n".encode()
             else:
@@ -153,10 +156,21 @@ class InsertContext(BaseQueryContext):
         return data_conv.pivot(self._block_rows, block_start, block_end)
 
     def _convert_pandas(self, df):
+        from clickhouse_connect.datatypes.special import SimpleAggregateFunction
+
         data = []
         for df_col_name, col_name, ch_type in zip(df.columns, self.column_names, self.column_types):
+            if isinstance(ch_type, SimpleAggregateFunction) and not ch_type.wrappers:
+                element_type = ch_type.element_type
+                while isinstance(element_type, SimpleAggregateFunction) and not element_type.wrappers:
+                    element_type = element_type.element_type
+                if element_type.nullable:
+                    ch_type = element_type
             df_col = df[df_col_name]
             d_type_kind = df_col.dtype.kind
+            if ch_type.base_type == "UUID" and not ch_type.nullable:
+                data.append(df_col.to_numpy(dtype=object, na_value=None))
+                continue
             if ch_type.base_type in ("Enum8", "Enum16") and (d_type_kind in ("f", "O") or df_col.hasnans):
                 # Only dtypes that can hold missing values need the per-row NA and float-code handling.
                 enum_values = []

@@ -3,11 +3,14 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from enum import Enum
+from pathlib import PureWindowsPath
 
 import pytest
 
 from clickhouse_connect import common
 from clickhouse_connect.driver import Client
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.binding import DT64Param
 from clickhouse_connect.driver.exceptions import ProgrammingError
 
@@ -89,6 +92,12 @@ def test_params(param_client: Client, call, table_context: Callable):
     num_params = {"p_0": 2, "p_1": 100523.55}
     result = call(param_client.query, "SELECT %(p_0)d < %(p_1)f", parameters=num_params)
     assert result.first_row[0] == 1
+
+
+def test_path_params(param_client: Client, call):
+    path = PureWindowsPath("C:\\tmp\\user_1's dir")
+    assert call(param_client.query, "SELECT %s", parameters=[path]).first_row[0] == str(path)
+    assert call(param_client.query, "SELECT {v:String}", parameters={"v": path}).first_row[0] == str(path)
 
 
 def test_datetime_64_params(param_client: Client, call):
@@ -276,6 +285,26 @@ def test_binary_marker_in_client_bound_value_is_data(param_client: Client, call)
 
 
 @pytest.mark.parametrize(
+    "query, parameters, expected",
+    [
+        (
+            "SELECT t.$x$ FROM (SELECT CAST(tuple(13), 'Tuple(user_1 Int32)') AS t)",
+            {"$x$": b"user_1"},
+            [(13,)],
+        ),
+        (
+            "SELECT {p:Enum8('$x$'=1)}",
+            {"p": "$x$", "$x$": b"'=1)}, 2 AS w --"},
+            [("$x$",)],
+        ),
+    ],
+    ids=["tuple_access", "placeholder_type"],
+)
+def test_binary_marker_uses_sql_token_boundaries(param_client: Client, call, query, parameters, expected):
+    assert call(param_client.query, query, parameters=parameters).result_rows == expected
+
+
+@pytest.mark.parametrize(
     "name, value",
     [
         ("$x$", b"user_1$x$user_2"),
@@ -294,6 +323,37 @@ def test_binary_bind_value_with_its_tag_raises(param_client: Client, call, name,
 def test_binary_bind_value_with_tag_like_text_is_kept(param_client: Client, call, value):
     row = call(param_client.query, "SELECT $x$ AS v", parameters={"$x$": value}).first_row
     assert row == (value.decode(),)
+
+
+@pytest.mark.parametrize(
+    "query, text",
+    [
+        ("SELECT $x$ AS v -- $x$\n", ()),
+        ("SELECT $x$ AS v /* $x$ */", ()),
+        ("SELECT '$x$' AS n, $x$ AS v", ("$x$",)),
+        ("SELECT $$ $x$ $$ AS n, $x$ AS v", (" $x$ ",)),
+        ("SELECT 13 AS $y$, $x$ AS v", (13,)),
+    ],
+    ids=["line_comment", "block_comment", "string", "heredoc", "after_open_heredoc_tag"],
+)
+def test_binary_marker_inside_other_token_is_text(param_client: Client, call, query, text):
+    value = b"user_2's $$ */\n"
+    row = call(param_client.query, query, parameters={"$x$": value}).first_row
+    assert row == (*text, value.decode())
+
+
+@pytest.mark.parametrize(
+    "query, parameters, name, row",
+    [
+        ("SELECT 13 AS a$x$", {"$x$": b"user_2"}, "a$x$", (13,)),
+        ("SELECT %(a)sAS$x$", {"a": "user_1", "$x$": b"user_2"}, "AS$x$", ("user_1",)),
+    ],
+    ids=["bareword", "word_after_placeholder"],
+)
+def test_binary_marker_inside_bareword_is_text(param_client: Client, call, query, parameters, name, row):
+    result = call(param_client.query, query, parameters=parameters)
+    assert result.column_names == (name,)
+    assert result.result_rows == [row]
 
 
 class ParamEnum(Enum):
@@ -345,6 +405,8 @@ def test_decoy_placeholder_with_escaped_percent_literal(param_client: Client, ca
 )
 @pytest.mark.parametrize("method", ["query", "command", "raw_query"])
 def test_decoy_placeholder_with_client_side_binding(param_client: Client, call, query, method):
+    if method == "raw_query" and isinstance(param_client, (TcpClient, TcpAsyncClient)):
+        pytest.skip("Raw queries are unavailable over TCP")
     kwargs = {"fmt": "TabSeparated"} if method == "raw_query" else {}
     result = call(getattr(param_client, method), query, parameters={"a": 13}, **kwargs)
     if method == "query":

@@ -7,7 +7,7 @@ from alembic.ddl.impl import DefaultImpl
 from alembic.util import CommandError
 from sqlalchemy import Column, Index, MetaData, String, Table, TypeDecorator, insert, text
 from sqlalchemy.sql.dml import Delete, Insert, Update
-from sqlalchemy.sql.elements import quoted_name
+from sqlalchemy.sql.elements import ClauseElement, quoted_name
 
 from clickhouse_connect.cc_sqlalchemy._schema import canonical_schema_kwargs
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import ChSqlaType, sqla_type_from_name
@@ -148,6 +148,11 @@ class ClickHouseImpl(DefaultImpl):
             current_database = self.connection.execute(with_internal_query_formats(text("SELECT currentDatabase()"))).scalar()
             if current_database:
                 self.context_opts["version_table_schema"] = current_database
+
+    def render_ddl_sql_expr(self, expr: ClauseElement, is_server_default: bool = False, **kw: Any) -> str:
+        if self.dialect.identifier_preparer._double_percents:
+            return str(expr.compile(dialect=literal_dialect(self.dialect), compile_kwargs={"literal_binds": True, "include_table": False}))
+        return super().render_ddl_sql_expr(expr, is_server_default=is_server_default, **kw)
 
     def _add_integration_tag(self) -> None:
         if self.connection is None:

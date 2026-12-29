@@ -42,7 +42,7 @@ permissions:
 
 jobs:
   docs-drift:
-    uses: ClickHouse/integrations-shared-workflows/.github/workflows/claude-docs-drift.yml@main
+    uses: ClickHouse/integrations-shared-workflows/.github/workflows/claude-docs-drift.yml@6934351d2132ec2cd7a0694bf2eb41ea51b432e1 # main
     # The dispatch path needs the PR number forwarded; the pull_request path
     # reads it from the event automatically, so pr_number can be empty there.
     with:

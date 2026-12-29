@@ -5,14 +5,21 @@ import ipaddress
 import logging
 import struct
 import sys
+import threading
+import weakref
 from collections.abc import Callable, Generator, Iterator, MutableSequence, Sequence
 from io import IOBase
+from numbers import Integral
 from typing import Any, Literal, Protocol
+from weakref import ReferenceType, ref
 
 from clickhouse_connect.driver.exceptions import DataError, ProgrammingError, StreamClosedError
 from clickhouse_connect.driver.types import Closable
 
 logger = logging.getLogger(__name__)
+
+_TRUE_BOOL_VALUES = frozenset({"1", "on", "true", "y", "yes"})
+_FALSE_BOOL_VALUES = frozenset({"0", "false", "n", "no", "off"})
 
 
 def format_uri_host(host: str) -> str:
@@ -62,6 +69,46 @@ async def _close_async(source: _CloseableSource) -> None:
     close_result = source.close()
     if inspect.isawaitable(close_result):
         await close_result
+
+
+class _AbandonedStreamClose:
+    def __init__(self, source: _CloseableSource):
+        self.source: _CloseableSource | None = source
+
+    def __call__(self) -> None:
+        source, self.source = self.source, None
+        try:
+            if source is not None:
+                source.close()
+        except Exception:
+            logger.debug("Error closing an abandoned stream", exc_info=True)
+
+    def __del__(self) -> None:
+        # A closing loop can discard the scheduled callback.
+        if self.source is not None and not sys.is_finalizing():
+            try:
+                threading.Thread(target=self, daemon=True).start()
+            except RuntimeError:
+                pass
+
+
+def _close_abandoned_stream(loop: asyncio.AbstractEventLoop, source: _CloseableSource) -> None:
+    close = _AbandonedStreamClose(source)
+    try:
+        # GC can invoke this callback while the current thread holds a queue lock.
+        if loop.is_running():
+            loop.call_soon_threadsafe(close)
+    except RuntimeError:
+        pass
+
+
+def _close_collected(source: _CloseableSource) -> None:
+    """Close a source from a finalizer, on the source's event loop when it has a running one."""
+    loop = getattr(source, "_loop", None)
+    if loop is None or not loop.is_running():
+        source.close()
+        return
+    _close_abandoned_stream(loop, source)
 
 
 def array_type(size: int, signed: bool):
@@ -228,6 +275,24 @@ def coerce_bool(val: str | bool | None) -> bool:
     return val is True or (isinstance(val, str) and val.lower() in ("true", "1", "y", "yes"))
 
 
+def _parse_bool_option(name: str, value: object, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Integral):
+        number = int(value)
+        if number in (0, 1):
+            return bool(number)
+    elif isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _TRUE_BOOL_VALUES:
+            return True
+        if normalized in _FALSE_BOOL_VALUES:
+            return False
+    raise ProgrammingError(f"Invalid value {value!r} for option {name}")
+
+
 def coerce_show_clickhouse_errors(val: ShowClickHouseErrors | str | None) -> ShowClickHouseErrors:
     """
     Normalize show_clickhouse_errors to True, False, or the string "scrub".
@@ -353,15 +418,29 @@ class _RowStreamState:
 
 
 def _iterate_rows(state: _RowStreamState) -> Generator:
-    while state.row_blocks is not None:
+    while (row_blocks := state.row_blocks) is not None:
         rows = state.rows
         yield from rows
         # Async iteration may have moved to another block while this generator was paused.
         if rows is state.rows:
             try:
-                state.rows = iter(next(state.row_blocks))
+                state.rows = iter(next(row_blocks))
             except StopIteration:
                 return
+
+
+class _ClosedStreamIterator:
+    def __bool__(self) -> bool:
+        return False
+
+    def __iter__(self) -> Iterator:
+        return self
+
+    def __next__(self):
+        raise StreamClosedError
+
+
+_CLOSED_STREAM = _ClosedStreamIterator()
 
 
 class StreamContext:
@@ -371,7 +450,7 @@ class StreamContext:
     asynchronous usage.
     """
 
-    __slots__ = "source", "gen", "_in_context", "_row_stream", "_block_lock"
+    __slots__ = "source", "gen", "_in_context", "_row_stream", "_block_lock", "_abandon", "__weakref__"
 
     def __init__(self, source: Closable | IOBase, gen: Generator, *, row_stream: bool = False):
         self.source = source
@@ -379,10 +458,25 @@ class StreamContext:
         # Both protocols consume the same rows; async fetches whole blocks in the executor.
         self._row_stream = _RowStreamState(gen) if row_stream else None
         self._block_lock: asyncio.Lock | None = None
-        self.gen: Generator | None = _iterate_rows(self._row_stream) if self._row_stream is not None else gen
+        self._abandon: weakref.finalize | None = None
+        gen = _iterate_rows(self._row_stream) if self._row_stream is not None else gen
+        if getattr(source, "_interrupt_on_close", False):
+            gen = self._interruptible(gen, ref(self))
+        self.gen: Iterator | None = gen
+
+    @staticmethod
+    def _interruptible(gen: Generator, owner: ReferenceType["StreamContext"]) -> Generator:
+        yield from gen
+        context = owner()
+        if context is None or not context._in_context:
+            raise StreamClosedError
 
     def _reset(self) -> None:
-        self.gen = None
+        if self._abandon is not None:
+            self._abandon.detach()
+            self._abandon = None
+        # A concurrent next() may already have passed the context check.
+        self.gen = _CLOSED_STREAM if getattr(self.source, "_interrupt_on_close", False) else None
         if self._row_stream is not None:
             self._row_stream.row_blocks = None
             self._row_stream.rows = iter(())

@@ -416,24 +416,9 @@ pub(super) fn convert_scalar(
         ChType::FixedString(width) => Ok(Scalar::Bytes(fixed_string_value(
             value, *width, column, row,
         )?)),
-        ChType::Date => Ok(Scalar::Date(date_days(value, column, row).and_then(
-            |days| {
-                u16::try_from(days).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "column {column:?} row {row} Date value {days} is outside UInt16 range"
-                    ))
-                })
-            },
-        )?)),
-        ChType::Date32 => Ok(Scalar::Date32(date_days(value, column, row).and_then(
-            |days| {
-                i32::try_from(days).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "column {column:?} row {row} Date32 value {days} is outside Int32 range"
-                    ))
-                })
-            },
-        )?)),
+        ChType::Date | ChType::Date32 => Err(PyRuntimeError::new_err(
+            "internal error: Date columns use the date builder",
+        )),
         ChType::DateTime { .. } => {
             let secs = datetime_seconds(value, column, row)?;
             Ok(Scalar::DateTime(u32::try_from(secs).map_err(|_| {
@@ -1093,7 +1078,7 @@ fn ipv4_value(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<u3
 
 fn ipv6_bytes(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<Vec<u8>> {
     if let Ok(s) = value.cast::<PyString>() {
-        return ip_string_to_ipv6(s.to_str()?, column, row);
+        return Ok(ip_string_to_ipv6(s.to_str()?, column, row)?.to_vec());
     }
     if let Ok(v) = value.extract::<u128>() {
         return Ok(v.to_be_bytes().to_vec());
@@ -1105,13 +1090,13 @@ fn ipv6_bytes(value: &Bound<'_, PyAny>, column: &str, row: usize) -> PyResult<Ve
     packed_to_ipv6(bytes, false, column, row)
 }
 
-fn ip_string_to_ipv6(value: &str, column: &str, row: usize) -> PyResult<Vec<u8>> {
+pub(super) fn ip_string_to_ipv6(value: &str, column: &str, row: usize) -> PyResult<[u8; 16]> {
     match value.parse::<IpAddr>() {
-        Ok(IpAddr::V6(addr)) => Ok(addr.octets().to_vec()),
+        Ok(IpAddr::V6(addr)) => Ok(addr.octets()),
         Ok(IpAddr::V4(addr)) => {
-            let mut out = Vec::with_capacity(16);
-            out.extend_from_slice(&IPV4_V6_PREFIX);
-            out.extend_from_slice(&addr.octets());
+            let mut out = [0; 16];
+            out[..12].copy_from_slice(&IPV4_V6_PREFIX);
+            out[12..].copy_from_slice(&addr.octets());
             Ok(out)
         }
         Err(_) => Err(conversion_error(column, row, "IPv6")),

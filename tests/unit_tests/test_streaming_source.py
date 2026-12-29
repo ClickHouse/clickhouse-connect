@@ -3,27 +3,44 @@ import gc
 import gzip
 import logging
 import queue
+import subprocess
+import sys
 import threading
 import time
 import weakref
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from textwrap import dedent
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import aiohttp
 import pytest
+from aiohttp.base_protocol import BaseProtocol
+from clickhouse_connect.driverc.buffer import ResponseBuffer as CResponseBuffer
 
+from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver._backend.http_async import SessionLease, _one_shot
+from clickhouse_connect.driver.asyncclient import AsyncClient
+from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL
+from clickhouse_connect.driver.buffer import ResponseBuffer as PyResponseBuffer
+from clickhouse_connect.driver.common import StreamContext
 from clickhouse_connect.driver.compression import _lz4_frame, _zstd_compress
-from clickhouse_connect.driver.exceptions import NotSupportedError, OperationalError
+from clickhouse_connect.driver.exceptions import NotSupportedError, OperationalError, StreamClosedError, StreamFailureError
+from clickhouse_connect.driver.insert import InsertContext
+from clickhouse_connect.driver.query import QueryContext, QueryResult
 from clickhouse_connect.driver.streaming import (
+    QueuedStreamSource,
     ReadAheadSource,
     StreamingInsertSource,
     StreamingResponseSource,
     _finalize_read_ahead_off_loop,
     _SyncStreamingInsertSource,
+    _watch_stream,
 )
-from tests.helpers import run_in_new_loop
+from clickhouse_connect.driver.transform import NativeTransform
+from tests.helpers import PROJECT_ROOT_DIR, TAGGED_EXCEPTION_BODY, TAGGED_EXCEPTION_TAG, run_in_new_loop
 
 
 class MockAsyncIterator:
@@ -409,6 +426,123 @@ async def test_sync_close_runs_on_event_loop_thread():
             pass
 
 
+@pytest.mark.parametrize("discard_callback", [False, True])
+def test_abandoned_queued_source_when_loop_closes(discard_callback):
+    closed = threading.Event()
+    released = threading.Event()
+    response = Mock(closed=False, close=closed.set, _lease_release=Mock(side_effect=released.set))
+    source = StreamingResponseSource(response)
+    producer = Mock(done=Mock(return_value=False), cancel=Mock(side_effect=RuntimeError("Event loop is closed")))
+    source._producer_task = producer
+    queued = QueuedStreamSource(source)
+
+    async def watch():
+        source._loop = asyncio.get_running_loop()
+        owner = StreamContext(queued, queued.items())
+        owner._abandon = _watch_stream(owner, queued)
+        return [owner]
+
+    dropped = threading.Event()
+
+    def run_and_close():
+        loop = asyncio.new_event_loop()
+        owners = loop.run_until_complete(watch())
+
+        def drop():
+            with queued.queue._lock:
+                owners.clear()
+            dropped.set()
+
+        if discard_callback:
+            loop.call_soon(drop)
+            loop.call_soon(loop.stop)
+            loop.run_forever()
+            loop.close()
+        else:
+            loop.close()
+            drop()
+
+    threading.Thread(target=run_and_close, daemon=True).start()
+
+    assert dropped.wait(3)
+    assert closed.wait(3)
+    assert released.wait(3)
+    assert queued.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+    assert source.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+    producer.cancel.assert_not_called()
+    response._lease_release.assert_called_once_with()
+
+
+def test_abandoned_queued_source_on_stopped_loop_stops_producers():
+    source = StreamingResponseSource(Mock(closed=True))
+    queued = QueuedStreamSource(source)
+
+    async def watch():
+        source._loop = asyncio.get_running_loop()
+        owner = StreamContext(queued, queued.items())
+        owner._abandon = _watch_stream(owner, queued)
+        return [owner]
+
+    loop = asyncio.new_event_loop()
+    try:
+        owners = loop.run_until_complete(watch())
+        owners.clear()
+        # The loop does not run again.
+        assert queued.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+        assert source.queue.sync_q.get(timeout=3) is EOF_SENTINEL
+    finally:
+        loop.close()
+
+
+def test_abandoned_raw_stream_allows_interpreter_exit():
+    code = dedent("""
+        import asyncio
+        from unittest.mock import Mock
+
+        from clickhouse_connect.driver.asyncclient import AsyncClient
+
+        async def abandon():
+            stream = AsyncClient._raw_stream_context(Mock(), Mock())
+            # Drop the stream in the loop's final iteration.
+            asyncio.get_running_loop().call_soon([stream].clear)
+
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(abandon())
+    """)
+    result = subprocess.run([sys.executable, "-c", code], cwd=PROJECT_ROOT_DIR, capture_output=True, text=True, timeout=10, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [False, True])
+async def test_stream_close_detaches_finalizer_after_read_error(queued):
+    def retain_via_traceback(source, owner):
+        try:
+            raise ValueError("read failed")
+        except ValueError as ex:
+            source._producer_error = ex
+
+    async def close_owner():
+        source = StreamingResponseSource(Mock(closed=True))
+        if queued:
+            output = QueuedStreamSource(source)
+            stream = StreamContext(output, output.items())
+            stream._abandon = _watch_stream(stream, output)
+            retain_via_traceback(source, stream)
+            await stream.__aexit__(None, None, None)
+            return weakref.ref(stream)
+
+        result = QueryResult(source=source)
+        source._watch_owner(result)
+        retain_via_traceback(source, result)
+        await result.aclose()
+        return weakref.ref(result)
+
+    owner = await asyncio.wait_for(close_owner(), 3)
+    gc.collect()
+    assert owner() is None
+
+
 @pytest.mark.asyncio
 async def test_sync_close_releases_session_lease_on_event_loop_thread():
     class FakeSession:
@@ -749,14 +883,22 @@ class MockTransform:
 class FailingTransform:
     """Mock NativeTransform that raises error."""
 
-    @staticmethod
-    def build_insert(context, error_handler=None):
+    def __init__(self, error=None):
+        self.error = error if error is not None else ValueError("Serialization error")
+
+    def build_insert(self, context, error_handler=None):
         yield b"chunk1"
-        raise ValueError("Serialization error")
+        raise self.error
 
 
 class MockContext:
     """Mock InsertContext."""
+
+    insert_exception = None
+
+
+class ProducerAbort(BaseException):
+    pass
 
 
 class BackpressuredTransform:
@@ -817,6 +959,36 @@ async def test_streaming_insert_error_propagation():
     assert getattr(context, "insert_exception", None) is None
 
 
+@pytest.mark.asyncio
+async def test_streaming_insert_wraps_producer_base_exception(caplog):
+    error = ProducerAbort()
+    context = MockContext()
+    source = StreamingInsertSource(FailingTransform(error), context, asyncio.get_running_loop())
+    caplog.set_level(logging.DEBUG, logger="clickhouse_connect.driver.streaming")
+    source.start_producer()
+    blocks = []
+
+    async def consume():
+        with pytest.raises(RuntimeError, match="Insert data raised BaseException") as caught:
+            async for block in source.async_generator():
+                blocks.append(block)
+        assert caught.value.__cause__ is error
+
+    future = source._producer_future
+    await asyncio.wait_for(asyncio.wait([future]), timeout=5)
+    try:
+        await asyncio.wait_for(consume(), timeout=5)
+        assert future.result() is None
+    finally:
+        future.exception()
+        await source.close()
+
+    assert blocks == [b"chunk1"]
+    assert source.insert_exception is error
+    assert context.insert_exception is None
+    assert not any("Insert producer error" in message or "Insert consumer error" in message for message in caplog.messages)
+
+
 def test_sync_streaming_insert_error_propagation():
     """Test that insert producer errors are propagated to sync consumer."""
     transform = FailingTransform()
@@ -833,6 +1005,41 @@ def test_sync_streaming_insert_error_propagation():
     assert isinstance(context.insert_exception, ValueError)
 
     assert chunks == [b"chunk1"]
+
+
+@pytest.mark.parametrize("error_type", [KeyboardInterrupt, ProducerAbort])
+def test_sync_streaming_insert_producer_propagates_base_exception(error_type, caplog):
+    error = error_type()
+    context = MockContext()
+    source = _SyncStreamingInsertSource(FailingTransform(error), context)
+    caplog.set_level(logging.DEBUG, logger="clickhouse_connect.driver.streaming")
+    blocks = []
+    errors = []
+
+    def consume():
+        try:
+            blocks.extend(source.gen)
+        except BaseException as ex:
+            errors.append(ex)
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    source.start_producer()
+    consumer.start()
+    try:
+        consumer.join(timeout=5)
+        assert not consumer.is_alive(), "Insert consumer did not receive the producer error"
+        assert blocks == [b"chunk1"]
+        assert errors == [error]
+        assert context.insert_exception is None
+        producer = source._thread
+        assert producer is not None
+        producer.join(timeout=5)
+        assert not producer.is_alive()
+        assert not any("Insert producer error" in message for message in caplog.messages)
+    finally:
+        if consumer.is_alive():
+            source.queue.put_nowait(EOF_SENTINEL)
+            consumer.join(timeout=5)
 
 
 class RefusingTransform:
@@ -1037,6 +1244,25 @@ class AsyncCloseReadBlockedSource:
         self.sync_close_finished = True
 
 
+def test_interruptible_stream_context_close_raises_on_blocked_next():
+    started, closed = threading.Event(), threading.Event()
+
+    def blocks():
+        started.set()
+        assert closed.wait(5)
+        yield from ()
+
+    source = SimpleNamespace(_interrupt_on_close=True, close=closed.set)
+    stream = StreamContext(source, blocks())
+    with ThreadPoolExecutor() as threads:
+        with stream:
+            blocked = threads.submit(next, stream)
+            assert started.wait(5)
+        with pytest.raises(StreamClosedError) as error:
+            blocked.result(timeout=5)
+    assert type(error.value) is StreamClosedError
+
+
 def test_read_ahead_chunk_order():
     src = MockByteSource([b"a", b"b", b"c"])
     read_source = ReadAheadSource(src)
@@ -1146,6 +1372,27 @@ def test_read_ahead_close_during_block_terminates_thread():
     read_source.close()
     assert src.closed is True
     assert read_source._thread.is_alive() is False
+
+
+def test_read_ahead_closes_interruptible_source_before_join(monkeypatch):
+    source = ReadBlockedByteSource()
+    read_source = ReadAheadSource(source, close_source_first=True)
+    try:
+        assert next(read_source.gen) == b"early_1"
+        assert next(read_source.gen) == b"early_2"
+        assert source.read_started.wait(5)
+        join = read_source._thread.join
+
+        def check_join(*args, **kwargs):
+            assert source.closed
+            return join(*args, **kwargs)
+
+        monkeypatch.setattr(read_source._thread, "join", check_join)
+        read_source.close()
+        assert not read_source._thread.is_alive()
+    finally:
+        source.close()
+        read_source.close()
 
 
 @pytest.mark.parametrize("async_close", [False, True])
@@ -1608,6 +1855,145 @@ async def test_read_ahead_aclose_after_multi_chunk_stream():
     await read_source.aclose()
     assert thread.is_alive() is False
     assert src.closed is True
+
+
+def _make_aiohttp_reader(
+    loop: asyncio.AbstractEventLoop,
+    chunks: list[bytes],
+    error: BaseException | None = None,
+) -> aiohttp.StreamReader:
+    protocol = BaseProtocol(loop)
+    protocol.transport = Mock()
+    reader = aiohttp.StreamReader(protocol, 2**16, loop=loop)
+    for chunk in chunks:
+        reader.feed_data(chunk)
+    if error is not None:
+        reader.set_exception(error)
+    return reader
+
+
+def _make_native_int32_block(values: list[int]) -> bytes:
+    ctx = InsertContext(
+        table="t",
+        column_names=["x"],
+        column_types=[get_from_name("Int32")],
+        data=[values],
+        column_oriented=True,
+    )
+    return b"".join(NativeTransform().build_insert(ctx)).split(b"\n", 1)[1]
+
+
+@pytest.mark.asyncio
+async def test_payload_error_drains_buffered_chunks_in_order():
+    loop = asyncio.get_running_loop()
+    reader = _make_aiohttp_reader(loop, [b"chunk_1", b"chunk_2", b"chunk_3"])
+    response = Mock()
+    response.content = reader
+    response.headers = {}
+    response.closed = False
+
+    first_read = await reader.read(len(b"chunk_1") + 3)
+    assert first_read == b"chunk_1chu"
+    assert reader._buffer_offset == 3
+    reader.set_exception(aiohttp.ClientPayloadError("Response payload is not completed"))
+
+    source = StreamingResponseSource(response, encoding=None)
+    await source.start_producer(loop)
+
+    collected: list[bytes] = []
+
+    def consume() -> Exception | None:
+        try:
+            for chunk in source.gen:
+                collected.append(chunk)
+        except Exception as ex:
+            return ex
+        return None
+
+    caught = await loop.run_in_executor(None, consume)
+
+    assert isinstance(caught, aiohttp.ClientPayloadError)
+    assert collected == [b"nk_2", b"chunk_3"]
+
+
+def _lz4_frame_per_chunk(chunks: list[bytes]) -> list[bytes]:
+    compressor = _lz4_frame.LZ4FrameCompressor(auto_flush=True)
+    header = compressor.begin()
+    parts = [compressor.compress(chunk) for chunk in chunks]
+    parts[0] = header + parts[0]
+    parts[-1] += compressor.flush()
+    return parts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "buffer_cls, encoding",
+    [
+        pytest.param(PyResponseBuffer, None, id="py"),
+        pytest.param(CResponseBuffer, None, id="c"),
+        pytest.param(
+            PyResponseBuffer,
+            "lz4",
+            id="py-lz4",
+            marks=pytest.mark.skipif(_lz4_frame is None, reason="lz4 is not installed"),
+        ),
+    ],
+)
+async def test_payload_error_preserves_preceding_blocks_and_tagged_exception(buffer_cls, encoding):
+    loop = asyncio.get_running_loop()
+    chunks = [_make_native_int32_block([13, 79]), _make_native_int32_block([130, 790]), TAGGED_EXCEPTION_BODY]
+    if encoding == "lz4":
+        chunks = _lz4_frame_per_chunk(chunks)
+    reader = _make_aiohttp_reader(
+        loop,
+        chunks,
+        error=aiohttp.ClientPayloadError("Response payload is not completed"),
+    )
+    response = Mock()
+    response.content = reader
+    response.headers = {}
+    response.closed = False
+
+    source = StreamingResponseSource(response, encoding=encoding, exception_tag=TAGGED_EXCEPTION_TAG)
+    await source.start_producer(loop)
+
+    rows: list[tuple[int, ...]] = []
+
+    def consume() -> StreamFailureError:
+        res = NativeTransform.parse_response(buffer_cls(source), QueryContext())
+        with res.row_block_stream as stream:
+            for block in stream:
+                rows.extend(block)
+        raise AssertionError("Expected StreamFailureError")
+
+    with pytest.raises(StreamFailureError) as exc_info:
+        await loop.run_in_executor(None, consume)
+
+    assert rows == [(13,), (79,), (130,), (790,)]
+    assert str(exc_info.value) == "Big bam occurred right while reading the data"
+
+
+@pytest.mark.asyncio
+async def test_async_client_raw_stream_drains_buffered_chunks_on_payload_error():
+    loop = asyncio.get_running_loop()
+    reader = _make_aiohttp_reader(
+        loop,
+        [b"row_1\n", b"row_2\n"],
+        error=aiohttp.ClientPayloadError("Response payload is not completed"),
+    )
+    response = Mock(content=reader, headers={}, closed=False, close=Mock(), _lease_release=Mock())
+
+    client = AsyncClient("http", "unit.invalid", 8123)
+    client._backend.execute_raw_stream = AsyncMock(return_value=response)
+
+    chunks: list[bytes] = []
+    stream = await client.raw_stream("SELECT 13", fmt="TabSeparated")
+    with pytest.raises(aiohttp.ClientPayloadError):
+        async with stream:
+            async for chunk in stream:
+                chunks.append(chunk)
+
+    assert chunks == [b"row_1\n", b"row_2\n"]
 
 
 if __name__ == "__main__":

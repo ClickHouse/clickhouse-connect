@@ -1,14 +1,17 @@
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from alembic import command
-from sqlalchemy import Column, MetaData, Table, inspect, text
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from sqlalchemy import Column, MetaData, Table, func, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import NoSuchTableError
 
-from clickhouse_connect.cc_sqlalchemy.alembic import UnsupportedTableChangeError
-from clickhouse_connect.cc_sqlalchemy.alembic.compare import _expressions_match
-from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import DateTime, UInt32
+from clickhouse_connect.cc_sqlalchemy.alembic import UnsupportedTableChangeError, include_object
+from clickhouse_connect.cc_sqlalchemy.alembic.compare import _expressions_match, _grouping_matches
+from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import DateTime, LowCardinality, Nullable, String, UInt32, UInt64
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import MergeTree, Null, ReplacingMergeTree
 
 # ruff: noqa: F811
@@ -122,6 +125,95 @@ def test_autogenerate_accepts_equivalent_table_options_live(test_engine: Engine,
         revision = command.revision(config, message="no change", autogenerate=True)
         contents = Path(revision.path).read_text(encoding="utf-8")
     assert "op." not in contents
+
+
+@pytest.mark.local_only
+@pytest.mark.parametrize(
+    ("option", "type_change"),
+    [("codec", False), ("codec", True), ("ttl", False), ("alias", False), ("materialized", False)],
+    ids=["codec", "codec-with-type-change", "ttl", "alias", "materialized"],
+)
+def test_autogenerate_column_option_change_live(test_engine, test_db, ch_name, option, type_change):
+    table_name = ch_name("alembic_column")
+    column_type = UInt64 if option == "codec" else DateTime
+    option_key = f"clickhousedb_{option}"
+    server_expression = "Delta, ZSTD" if option == "codec" else "ts + INTERVAL 1 DAY"
+    model_expression = "Delta, ZSTD(3)" if option == "codec" else "ts + INTERVAL 2 DAY"
+    if type_change:
+        model_expression = server_expression
+
+    def table(expression, value_type):
+        kwargs = {option_key: expression if option == "codec" else text(expression)}
+        return Table(
+            table_name,
+            MetaData(schema=test_db),
+            Column("id", UInt32),
+            Column("ts", DateTime),
+            Column("v", value_type, **kwargs),
+            MergeTree(order_by="id"),
+        )
+
+    with test_engine.begin() as conn:
+        table(server_expression, UInt32 if type_change else column_type).create(conn)
+        reflected = Table(table_name, MetaData(schema=test_db), autoload_with=conn)
+        context = _column_comparison_context(conn, table_name)
+        with pytest.raises(UnsupportedTableChangeError) as excinfo:
+            compare_metadata(context, table(model_expression, column_type).metadata)
+        (drift,) = excinfo.value.drifts
+        assert (drift.table_name, drift.option, drift.reflected, drift.declared) == (
+            table_name,
+            f"column `v` {option}",
+            str(reflected.c.v.dialect_kwargs[option_key]),
+            model_expression,
+        )
+
+
+def _column_comparison_context(conn, table_name):
+    return MigrationContext.configure(
+        conn,
+        opts={
+            "include_name": lambda name, kind, _: kind != "table" or name == table_name,
+            "include_object": include_object,
+            "compare_server_default": True,
+        },
+    )
+
+
+@pytest.mark.local_only
+def test_autogenerate_normalizes_column_options_in_one_describe_live(test_engine, test_db, ch_name):
+    table_name = ch_name("alembic_column")
+    metadata = MetaData(schema=test_db)
+    table = Table(
+        table_name,
+        metadata,
+        Column("id", UInt32),
+        Column("name", String),
+        Column("ts", DateTime),
+        Column("coded", Nullable(UInt64), clickhousedb_codec="Delta, ZSTD"),
+        Column("category", LowCardinality(String), clickhousedb_codec="ZSTD"),
+        Column("expiry", UInt32, clickhousedb_ttl=text("DATE_TRUNC('day', ts) + INTERVAL 1 DAY")),
+        Column("short_name", String, clickhousedb_alias=text("substr(name, 1, 2)")),
+        Column("upper_name", String, clickhousedb_materialized=text("UPPER(name)")),
+        MergeTree(order_by="id"),
+    )
+    with test_engine.begin() as conn:
+        table.create(conn)
+        table.c.upper_name.dialect_kwargs["clickhousedb_materialized"] = func.UPPER(table.c.name)
+        context = _column_comparison_context(conn, table_name)
+        with patch.object(conn, "execute", wraps=conn.execute) as execute:
+            assert compare_metadata(context, metadata) == []
+        (normalization,) = [call for call in execute.call_args_list if str(call.args[0]).startswith("DESCRIBE TABLE format(")]
+        structure = normalization.args[1]["structure"]
+        assert "Nullable(UInt64) CODEC(Delta, ZSTD)" in structure
+        assert "LowCardinality(String) CODEC(ZSTD)" in structure
+
+
+def test_column_expression_comparison_preserves_operator_grouping(test_engine):
+    with test_engine.connect() as conn, patch.object(conn, "exec_driver_sql", wraps=conn.exec_driver_sql) as execute:
+        assert _grouping_matches(conn, "(id) * 13", "id * 13")
+        assert not _grouping_matches(conn, "abs(id * (13 + 79))", "abs(id * 13 + 79)")
+        assert len(execute.call_args_list) == 4
+        assert all(call.args[0].startswith("EXPLAIN AST SELECT ") for call in execute.call_args_list)
 
 
 def test_autogenerate_settings_change_round_trip_live(test_engine: Engine, test_db: str, tmp_path: Path, ch_name):

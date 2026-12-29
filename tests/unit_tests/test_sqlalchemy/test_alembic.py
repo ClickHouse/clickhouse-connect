@@ -15,7 +15,7 @@ from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.schema import CreateTable
 
 from clickhouse_connect import cc_sqlalchemy
-from clickhouse_connect.cc_sqlalchemy import engines, types
+from clickhouse_connect.cc_sqlalchemy import ClickHouseFunction, ClickHouseMaterializedView, ClickHouseView, engines, types
 from clickhouse_connect.cc_sqlalchemy.alembic import (
     ClickHouseImpl,
     ClickHouseIndex,
@@ -46,7 +46,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     _ReloadClickHouseDictionaryOp,
     _ResetClickHouseTableSettingsOp,
 )
-from clickhouse_connect.cc_sqlalchemy.alembic.utils import make_include_object
+from clickhouse_connect.cc_sqlalchemy.alembic.utils import make_include_name, make_include_object
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import sqla_type_from_name
 from clickhouse_connect.cc_sqlalchemy.ddl.dictionary import Dictionary
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
@@ -928,6 +928,43 @@ def test_utils_factories():
     assert filter_fn(t_sys, "query_log", "table", False, None) is False
 
 
+def test_include_filters_can_keep_tables_with_mv_suffix():
+    table = Table("daily_mv", MetaData())
+    assert make_include_name()(table.name, "table", {}) is False
+    assert make_include_name(exclude_mv_pattern=None)(table.name, "table", {}) is True
+    assert make_include_object()(table, table.name, "table", True, None) is False
+    assert make_include_object(exclude_mv_pattern=None)(table, table.name, "table", True, None) is True
+
+
+@pytest.mark.parametrize(
+    "kind,entity_type,options",
+    [
+        ("view", ClickHouseView, {}),
+        ("materialized_view", ClickHouseMaterializedView, {"engine": "Memory"}),
+    ],
+)
+def test_include_filters_scope_views_by_database(kind, entity_type, options):
+    schemas = frozenset({"analytics"})
+    name = "rollup_mv"
+    name_filter = make_include_name(include_schemas=schemas, default_schema="analytics")
+    object_filter = make_include_object(include_schemas=schemas, exclude_tables=frozenset({name}))
+    empty_name_filter = make_include_name(include_schemas=frozenset())
+    empty_object_filter = make_include_object(include_schemas=frozenset())
+    for schema, included in ((None, True), ("analytics", True), ("outside", False)):
+        entity = entity_type(name, "SELECT 13 AS n", schema=schema, **options)
+        assert name_filter(name, kind, {"schema_name": schema}) is included
+        assert object_filter(entity, name, kind, True, None) is included
+        assert empty_name_filter(name, kind, {"schema_name": schema}) is False
+        assert empty_object_filter(entity, name, kind, True, None) is True
+
+
+def test_include_filters_do_not_scope_global_functions():
+    schemas = frozenset({"analytics"})
+    function = ClickHouseFunction("score_mv", "n -> n + 13")
+    assert make_include_name(include_schemas=schemas)(function.name, "function", {}) is True
+    assert make_include_object(include_schemas=schemas)(function, function.name, "function", False, None) is True
+
+
 def test_alembic_impl_version_table_sql():
     buffer = StringIO()
     impl = ClickHouseImpl(ClickHouseDialect(), None, True, False, buffer, {})
@@ -1189,18 +1226,29 @@ def test_alembic_public_exports():
         "ResetClickHouseTableSettingsOp",
         "CreateClickHouseViewOp",
         "DropClickHouseViewOp",
+        "CreateClickHouseDatabaseOp",
         "CreateClickHouseFunctionOp",
+        "DropClickHouseDatabaseOp",
         "DropClickHouseFunctionOp",
         "CreateClickHouseMaterializedViewOp",
         "DropClickHouseMaterializedViewOp",
         "ModifyClickHouseMaterializedViewRefreshOp",
         "ModifyClickHouseMaterializedViewQueryOp",
+        "ModifyClickHouseDatabaseCommentOp",
+        "ModifyClickHouseViewSQLSecurityOp",
         "CreateClickHouseDictionaryOp",
         "DropClickHouseDictionaryOp",
         "ReloadClickHouseDictionaryOp",
         "COMPARE_TABLE_OPTIONS_OPT",
         "COMPARE_INDEXES_OPT",
         "COMPARE_PROJECTIONS_OPT",
+        "COMPARE_ENTITIES_OPT",
+        "DROP_UNDECLARED_DATABASES_OPT",
+        "DROP_UNDECLARED_FUNCTIONS_OPT",
+        "DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT",
+        "DROP_UNDECLARED_VIEWS_OPT",
+        "ENTITY_SCRATCH_VIEWS_OPT",
+        "EntityComparisonError",
         "IndexComparisonError",
         "ProjectionComparisonError",
         "patch_alembic_version",
@@ -1213,11 +1261,19 @@ def test_alembic_public_exports():
         "ClickHouseIndex",
         "ClickHouseProjection",
         "ClickHouseRefresh",
+        "ClickHouseDatabase",
+        "ClickHouseEntity",
+        "ClickHouseFunction",
+        "ClickHouseMaterializedView",
+        "ClickHouseView",
+        "register_entities",
         "TableOptionDrift",
         "UnsupportedTableChangeError",
     }
-    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 23
+    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 27
+    assert cc_sqlalchemy.ClickHouseDatabase is ch_alembic.ClickHouseDatabase
     assert cc_sqlalchemy.ClickHouseRefresh is ch_alembic.ClickHouseRefresh
+    assert cc_sqlalchemy.ClickHouseMaterializedView is ch_alembic.ClickHouseMaterializedView
 
 
 def test_positional_engine_autogenerate_render():
@@ -2205,6 +2261,24 @@ def test_refresh_settings_copy_equality_hash_and_defaults():
             "REFRESH EVERY 1 DAY ENGINE = Memory EMPTY COMMENT 'owner\\'s\\\\view%'",
         ),
         ("sink", {"comment": ""}, "TO `sink` COMMENT ''"),
+        (
+            "(sink)",
+            {"columns": [Column("id`%", types.UInt32)], "sql_security": "none", "to_schema": "reporting"},
+            "TO `reporting`.`(sink)` (`id\\`%` UInt32) SQL SECURITY NONE",
+        ),
+        (
+            None,
+            {
+                "refresh": ClickHouseRefresh(after="1 DAY"),
+                "columns": [Column("id", types.UInt32, clickhousedb_codec="LZ4")],
+                "engine": "Memory",
+                "empty": True,
+                "definer": "CURRENT_USER",
+                "sql_security": "definer",
+                "comment": "hourly",
+            },
+            "REFRESH AFTER 1 DAY (`id` UInt32 CODEC(LZ4)) ENGINE = Memory EMPTY DEFINER = CURRENT_USER SQL SECURITY DEFINER COMMENT 'hourly'",
+        ),
     ],
 )
 def test_materialized_view_forms_offline(to_table, kwargs, clause):
@@ -2225,6 +2299,8 @@ def test_materialized_view_forms_offline(to_table, kwargs, clause):
         (None, {"engine": ""}, "engine must be"),
         (None, {"engine": " "}, "engine must be"),
         (None, {"engine": 13}, "engine must be"),
+        ("sink", {"sql_security": "invoker"}, "INVOKER"),
+        (None, {"engine": "Memory", "sql_security": "wrong"}, "sql_security must be"),
     ],
 )
 def test_materialized_view_validation(to_table, kwargs, match):
@@ -2232,6 +2308,24 @@ def test_materialized_view_validation(to_table, kwargs, match):
     with pytest.raises(ValueError, match=match):
         op.create_clickhouse_materialized_view("mv", to_table, "SELECT 13", **kwargs)
     assert buffer.getvalue() == ""
+
+
+def test_materialized_view_revision_with_quoted_engine_column():
+    column = Column("unit cost", types.UInt32)
+    operation = _CreateClickHouseMaterializedViewOp(
+        "(mv)", None, "SELECT 13 AS `unit cost`", schema="olap", columns=[column], engine=MergeTree(order_by=column)
+    )
+    code = render_python_code(ops.UpgradeOps([operation]), migration_context=MigrationContext.configure(dialect=ClickHouseDialect()))
+    op, buffer = _offline_op()
+    exec(
+        "\n".join(line[4:] for line in code.splitlines() if line.startswith("    ")),
+        {"op": op, "sa": sa, "UInt32": types.UInt32, "MergeTree": MergeTree},
+    )
+    op.invoke(operation.reverse())
+    assert buffer.getvalue().splitlines()[::2] == [
+        "CREATE MATERIALIZED VIEW `olap`.`(mv)` (`unit cost` UInt32) Engine MergeTree ORDER BY `unit cost` AS SELECT 13 AS `unit cost`;",
+        "DROP VIEW IF EXISTS `olap`.`(mv)`;",
+    ]
 
 
 @pytest.mark.parametrize("if_not_exists", [False, True])
@@ -2357,10 +2451,10 @@ def test_materialized_view_modify_refresh_validation(refresh, existing_refresh, 
 )
 def test_materialized_view_modify_sql_and_literal_percent(method, value, clause):
     op, buffer = _offline_op()
-    getattr(op, method)("mv%%", value, schema="olap")
-    expected = f"ALTER TABLE `olap`.`mv%%` MODIFY {clause}"
+    getattr(op, method)("(mv%%)", value, schema="olap")
+    expected = f"ALTER TABLE `olap`.`(mv%%)` MODIFY {clause}"
     assert buffer.getvalue() == expected + ";\n\n"
     connection = Mock(dialect=ClickHouseDialect())
     context = MigrationContext.configure(connection=connection)
-    getattr(Operations(context), method)("mv%%", value, schema="olap")
+    getattr(Operations(context), method)("(mv%%)", value, schema="olap")
     connection.exec_driver_sql.assert_called_once_with(expected.replace("%", "%%"))

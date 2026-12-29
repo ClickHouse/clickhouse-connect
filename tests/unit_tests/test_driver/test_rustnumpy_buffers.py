@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from clickhouse_connect.datatypes.registry import get_from_name
-from clickhouse_connect.driver import rustnumpy
+from clickhouse_connect.driver import rustcodec, rustnumpy
 from clickhouse_connect.driver.npquery import NumpyResult
 from clickhouse_connect.driver.query import QueryContext
 
@@ -361,11 +361,25 @@ def test_numeric_alias_buffers_preserve_chunk_promotion(core, monkeypatch, type_
     np.testing.assert_array_equal(result, expected)
 
 
-def test_nested_nullable_integer_alias_preserves_dtype_error():
-    pytest.importorskip("pandas")
-    declared = "SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, Int32)))"
-    with pytest.raises(TypeError, match="data type 'SimpleAggregateFunction' not understood"):
-        rustnumpy._build_converter(get_from_name(declared), QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=True))
+@pytest.mark.parametrize(
+    "leaf,extended,chunks,dtype",
+    [
+        pytest.param("Int32", False, [[13, 79]], "int32", id="plain-int32"),
+        pytest.param("Int32", True, [[13, None]], "float64", id="extended-int32"),
+        pytest.param("Int32", True, [[None, None]], "object", id="all-null"),
+        pytest.param("Int32", True, [[None, None], [13, 79]], "object", id="all-null-then-valid"),
+        pytest.param("IntervalSecond", True, [[13, None]], "float64", id="extended-interval"),
+    ],
+)
+def test_nested_nullable_integer_alias_dataframe(core, leaf, extended, chunks, dtype):
+    pd = pytest.importorskip("pandas")
+    declared = f"SimpleAggregateFunction(anyLast, Nullable(SimpleAggregateFunction(anyLast, {leaf})))"
+    ch_type = get_from_name(declared)
+    converter = rustnumpy._build_converter(ch_type, QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended))
+    blocks = (rustnumpy._convert_block(_batch(core, [declared], [chunk]), [converter]) for chunk in chunks)
+    frame = NumpyResult(blocks, ("c0",), (ch_type,)).df_result
+    values = [value for chunk in chunks for value in chunk]
+    pd.testing.assert_frame_equal(frame, pd.DataFrame({"c0": pd.Series(values, dtype=dtype)}), check_exact=True)
 
 
 @pytest.mark.parametrize("block_count", [1, 2])
@@ -374,9 +388,13 @@ def test_nested_nullable_integer_alias_preserves_dtype_error():
 def test_nullable_numeric_dataframe_boundary(core, monkeypatch, block_count, streaming, extended):
     np = pytest.importorskip("numpy")
     pd = pytest.importorskip("pandas")
-    type_names = ["Nullable(UInt64)", "Nullable(Float32)", "Nullable(Bool)", "Array(Int32)"]
+    type_names = ["Nullable(UInt64)", "Nullable(Float32)", "Nullable(Bool)"]
+    columns = [[2**64 - 1, None, 2**63 + 13], [-0.0, None, float("nan")], [True, None, False]]
+    leaf_materializer = getattr(core, "LEAF_MATERIALIZER_API_VERSION", 0) >= rustcodec.LEAF_MATERIALIZER_API_VERSION
+    if leaf_materializer:
+        type_names.append("Array(Int32)")
+        columns.append([[13], [], [79]])
     types = [get_from_name(name) for name in type_names]
-    columns = [[2**64 - 1, None, 2**63 + 13], [-0.0, None, float("nan")], [True, None, False], [[13], [], [79]]]
     context = QueryContext(use_numpy=True, as_pandas=True, use_extended_dtypes=extended)
     converters = rustnumpy._build_converters(types, context)
     monkeypatch.setattr(rustnumpy.options, "arrow", None)
@@ -386,7 +404,7 @@ def test_nullable_numeric_dataframe_boundary(core, monkeypatch, block_count, str
             batch = _batch(core, type_names, [column[rows] for column in columns])
             yield rustnumpy._convert_block(batch, converters)
 
-    result = NumpyResult(blocks(), ("c0", "c1", "c2", "c3"), tuple(types), [typ.np_type for typ in types])
+    result = NumpyResult(blocks(), tuple(f"c{index}" for index in range(len(types))), tuple(types), [typ.np_type for typ in types])
     pieces = []
     if streaming:
         with result.df_stream as stream:
@@ -405,7 +423,8 @@ def test_nullable_numeric_dataframe_boundary(core, monkeypatch, block_count, str
         pd.testing.assert_series_equal(frame["c0"], expected, check_names=False)
     assert np.signbit(frame["c1"].iloc[0])
     assert list(frame["c2"]) == columns[2]
-    assert list(frame["c3"]) == columns[3]
+    if leaf_materializer:
+        assert list(frame["c3"]) == columns[3]
     frame.iloc[0, 0] = 79
     frame.iloc[1, 1] = 13.5
     frame.iloc[1, 2] = True
@@ -1433,6 +1452,51 @@ _DICTIONARY_ALIAS_CASES = [(name, dtype, values[:2]) for name, dtype, values in 
     ("IntervalSecond", "timedelta64[s]", [13, -79]),
     ("IntervalDay", "int64", [13, -79]),
 ]
+
+
+@pytest.mark.parametrize("type_name", ["Int32", "Float32", "Bool"])
+@pytest.mark.parametrize("as_pandas,extended", [(False, False), (True, False), (True, True)])
+def test_low_cardinality_nullable_numeric_empty_chunks(core, type_name, as_pandas, extended):
+    np = pytest.importorskip("numpy")
+    pd = pytest.importorskip("pandas")
+    declared = f"LowCardinality(Nullable({type_name}))"
+    context = QueryContext(use_numpy=True, as_pandas=as_pandas, use_extended_dtypes=extended)
+    converter = rustnumpy._build_converter(get_from_name(declared), context)
+    values = [True, None, False] if type_name == "Bool" else [13, None, 79]
+    decoder = core.StreamDecoder()
+    batches = []
+    for chunk in ([], values[:1], [], values[1:], []):
+        batches.extend(decoder.feed(core.encode_native_block(["c0"], [declared], [chunk], len(chunk), None)))
+    for empty in (_batch(core, [declared], [[]]), batches[0], batches[2], batches[4]):
+        actual = converter(None, empty, 0)
+        assert len(actual) == 0
+        if type_name == "Int32" and extended:
+            assert isinstance(actual, pd.arrays.IntegerArray)
+            assert actual.dtype == pd.Int32Dtype()
+        elif type_name == "Bool":
+            assert isinstance(actual, np.ndarray)
+            assert actual.dtype == np.dtype("float64")
+        else:
+            assert isinstance(actual, list)
+    actual = converter(None, core.ColBatch.from_batches(batches), 0)
+    if type_name == "Int32" and extended:
+        assert isinstance(actual, pd.arrays.IntegerArray)
+        assert actual.dtype == pd.Int32Dtype()
+        assert actual[1] is pd.NA
+    elif type_name == "Bool":
+        assert isinstance(actual, np.ndarray)
+        assert actual.dtype == np.dtype(object)
+        assert actual[1] is None
+    else:
+        assert isinstance(actual, list)
+        if type_name == "Float32" and extended:
+            assert np.isnan(actual[1])
+        else:
+            assert actual[1] is None
+    scalar_type = {"Int32": np.int32, "Float32": np.float32, "Bool": bool}[type_name]
+    for index in (0, 2):
+        assert type(actual[index]) is scalar_type
+        assert actual[index] == values[index]
 
 
 @pytest.mark.parametrize("type_name,dtype,values", _DICTIONARY_ALIAS_CASES)

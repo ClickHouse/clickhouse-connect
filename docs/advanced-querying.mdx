@@ -387,7 +387,7 @@ client.query(
 | Geometry              | tuple or list           | typed             | Point values are 2-tuples. Other members, including MultiPoint, use nested lists. Select `typed` with the `Geometry` key to preserve the member type. `Variant` format settings do not apply. |
 | QBit                  | list[float]             | -                 | NumPy is used automatically for faster bit transposition when installed.                                          |
 
-`query_np`, `query_np_stream`, `query_df`, and `query_df_stream` support `Time64` scales 0, 3, 6, and 9. Other scales raise `ProgrammingError` because they do not have a matching NumPy time unit. Use a standard Python query with the `int` or `string` read format to preserve those precisions. The experimental [Rust codec](/integrations/language-clients/python/rust-codec#known-behavior-differences) documents an exception for `Time64` stored inside `Dynamic`.
+`query_np`, `query_np_stream`, `query_df`, and `query_df_stream` support `Time64` scales 0, 3, 6, and 9. Other scales raise `ProgrammingError` because they do not have a matching NumPy time unit. This also applies to native `Dynamic` members with either codec. Values in `Dynamic` shared storage at other temporal scales return Python `datetime` or `timedelta` values, with sub-microsecond digits truncated. Use a standard Python query with the `int` or `string` read format to preserve those precisions.
 
 ### Map values with duplicate keys {#map-pairs}
 

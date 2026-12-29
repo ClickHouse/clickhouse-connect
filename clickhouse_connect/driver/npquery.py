@@ -25,6 +25,8 @@ def _concat_column(pieces: Sequence[Any]) -> Any:
 
 
 class NumpyResult(Closable):
+    _interrupt_on_close = False
+
     def __init__(
         self,
         block_gen: Generator[Sequence, None, None] | None = None,

@@ -154,5 +154,6 @@ class Geometry(Variant):
 
     def __init__(self, type_def: TypeDef):
         ClickHouseType.__init__(self, type_def)
+        self._insert_name = self.name
         self.element_types = [get_from_name(name) for name in self._alternative_names]
         self._build_dispatch()
