@@ -417,6 +417,9 @@ class ClickHouseDialect(DefaultDialect):
     def do_execute(self, cursor, statement, parameters, context=None):
         ch_cursor = cast(Cursor, cursor)
         if parameters:
+            compiled = getattr(context, "compiled", None)
+            if isinstance(compiled, ChStatementCompiler):
+                compiled._validate_decimal_parameters(parameters)
             parameters = self._ch_typed_parameters(parameters, self._ch_typed_parameter_plan(context))
         internal = self._ch_internal_query(context)
         result_columns = self._ch_result_column_provider(ch_cursor, statement, context)
@@ -449,6 +452,10 @@ class ClickHouseDialect(DefaultDialect):
         if native_plan is not None:
             ch_cursor._executemany_native(native_plan, parameters)
             return
+        compiled = getattr(context, "compiled", None)
+        if isinstance(compiled, ChStatementCompiler):
+            for row in parameters:
+                compiled._validate_decimal_parameters(row)
         typed_plan = self._ch_typed_parameter_plan(context)
         if typed_plan:
             parameters = [self._ch_typed_parameters(row, typed_plan) for row in parameters]
