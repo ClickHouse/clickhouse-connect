@@ -1433,7 +1433,7 @@ def test_rust_codec_eligibility_routing(client_factory, call):
 
 
 @pytest.mark.local_only
-def test_rust_codec_insert_refusal_surfaces_directly(client_factory, call, caplog, table_context):
+def test_rust_codec_insert_refusal_surfaces_directly(client_factory, client_mode, call, caplog, table_context):
     client = client_factory(native_codec="rust_strict")
     context = InsertContext(
         "rust_codec_insert_refusal",
@@ -1453,7 +1453,8 @@ def test_rust_codec_insert_refusal_surfaces_directly(client_factory, call, caplo
     # An expected refusal is quiet: no ERROR-level records and no rebuilt second attempt.
     streaming_records = [r for r in caplog.records if r.name == "clickhouse_connect.driver.streaming"]
     assert not [r for r in streaming_records if r.levelno >= logging.ERROR]
-    assert sum("Insert producer error" in r.getMessage() for r in streaming_records) == 1
+    # The sync client refuses before it starts a producer or a request. The async producer reports the refusal once.
+    assert sum("Insert producer error" in r.getMessage() for r in streaming_records) == (1 if client_mode == "async" else 0)
 
 
 @pytest.mark.parametrize("method", ["query_row_block_stream", "query_df_stream"])
