@@ -230,6 +230,20 @@ def embed_insert_query(
     return insert_block, query
 
 
+def build_kill_query(query_id: str) -> bytes:
+    """Build a KILL QUERY ... SYNC statement for cancelling an in-flight session query."""
+    escaped = query_id.replace("\\", "\\\\").replace("'", "\\'")
+    return f"KILL QUERY WHERE query_id = '{escaped}' SYNC".encode()
+
+
+def pop_cancel_query(response: Any) -> Any:
+    """Pop an attached session-query cancel callback without triggering Mock.__getattr__."""
+    response_dict = getattr(response, "__dict__", None)
+    if response_dict is None:
+        return None
+    return response_dict.pop("_cancel_query", None)
+
+
 class HttpTransportState(Protocol):
     """Transport slots for server-negotiated HTTP behavior."""
 

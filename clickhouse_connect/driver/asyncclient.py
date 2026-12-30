@@ -30,6 +30,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     ex_header,  # noqa: F401  (compatibility re-export)
     ex_tag_header,
     negotiate_compression,
+    pop_cancel_query,
 )
 from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.binding import use_form_encoding  # noqa: F401  (compatibility re-export)
@@ -55,6 +56,7 @@ from clickhouse_connect.driver.streaming import (
     StreamingResponseSource,
     _drain_buffered_chunks,
     _run_on_loop,
+    _schedule_cancel_query,
     _watch_stream,
     start_streaming_response,
 )
@@ -391,22 +393,40 @@ class AsyncClient(AsyncBackendClient):
     def _raw_stream_context(self, result: object) -> StreamContext:
         response = cast(aiohttp.ClientResponse, result)
         loop = asyncio.get_running_loop()
+        completed = False
 
         async def byte_iterator():
+            nonlocal completed
             try:
                 async for chunk in response.content.iter_any():
                     yield chunk
+                completed = True
             except Exception:
                 for tail_chunk in _drain_buffered_chunks(response):
                     yield tail_chunk
                 raise
 
         class _RawStreamSource(Closable):
+            async def aclose(self) -> None:
+                try:
+                    if not response.closed:
+                        response.close()
+                    if not completed:
+                        cancel_query = pop_cancel_query(response)
+                        if cancel_query is not None:
+                            await cancel_query()
+                finally:
+                    release_lease(response)
+
             def close(self) -> None:
                 def cleanup() -> None:
                     try:
                         if not response.closed:
                             response.close()
+                        if not completed:
+                            cancel_query = pop_cancel_query(response)
+                            if cancel_query is not None and not loop.is_closed():
+                                _schedule_cancel_query(loop, cancel_query)
                     finally:
                         release_lease(response)
 
