@@ -305,7 +305,7 @@ def test_dsn_config(test_config: TestConfig):
 
 def test_columns_and_types_when_no_results(param_client, call):
     result = call(param_client.query, "SELECT name, database, NOW() as dt FROM system.tables WHERE FALSE")
-    if isinstance(param_client, (TcpClient, TcpAsyncClient)):
+    if isinstance(param_client, (TcpClient, TcpAsyncClient)) or param_client.min_version("27.1"):
         assert result.column_names == ("name", "database", "dt")
         assert tuple(t.name for t in result.column_types) == ("String", "String", "DateTime")
     else:

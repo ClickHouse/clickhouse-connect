@@ -87,6 +87,11 @@ def nullable_tuple_settings(client: Client | AsyncBackendClient) -> dict[str, in
     return {setting: 1}
 
 
+def no_empty_result_header_settings(client: Client | AsyncBackendClient) -> dict[str, int]:
+    setting = "output_format_native_write_header_for_empty_result"
+    return {setting: 0} if setting in client.server_settings else {}
+
+
 def supports_multi_point(client: Client | AsyncBackendClient, call: Callable | None = None) -> bool:
     if call is None and isinstance(client, AsyncBackendClient):
         raise TypeError("call is required when checking MultiPoint support with an async client")

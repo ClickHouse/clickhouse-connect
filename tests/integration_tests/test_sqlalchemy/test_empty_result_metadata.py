@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, column_property, declarative_base
 from clickhouse_connect.cc_sqlalchemy.datatypes.sqltypes import DateTime64, UInt64
 from clickhouse_connect.cc_sqlalchemy.sql import cte
 from clickhouse_connect.driver._tcpclient import TcpClient
+from tests.integration_tests.conftest import no_empty_result_header_settings
 
 Base = declarative_base()
 
@@ -51,7 +52,7 @@ class _Status(Enum):
 
 
 @pytest.fixture
-def metadata_connection(client_mode, call, test_engine, test_async_url):
+def default_connection(client_mode, call, test_engine, test_async_url):
     if client_mode == "sync":
         with test_engine.connect() as connection:
             yield connection
@@ -67,6 +68,32 @@ def metadata_connection(client_mode, call, test_engine, test_async_url):
     finally:
         call(connection.close)
         call(engine.dispose)
+
+
+@pytest.fixture
+def metadata_connection(default_connection, client_mode, call):
+    raw_connection = call(default_connection.get_raw_connection) if client_mode == "async" else default_connection.connection
+    client = raw_connection.driver_connection
+    if client_mode == "sync":
+        client = client.client
+    return call(default_connection.execution_options, settings=no_empty_result_header_settings(client))
+
+
+def test_empty_core_result_reports_server_types(default_connection, client_mode, call):
+    raw_connection = call(default_connection.get_raw_connection) if client_mode == "async" else default_connection.connection
+    client = raw_connection.driver_connection
+    if client_mode == "sync":
+        client = client.client
+    statement = sa.select(Number.number.label("value_1"), sa.func.toNullable(Number.number).label("value_2")).where(sa.false())
+
+    result = call(default_connection.execute, statement)
+
+    description = [(column[0], column[1], column[6]) for column in result.cursor.description]
+    if isinstance(client, TcpClient) or client.min_version("27.1"):
+        assert description == [("value_1", "UInt64", False), ("value_2", "Nullable(UInt64)", True)]
+    else:
+        assert description == [("value_1", None, None), ("value_2", None, None)]
+    assert result.all() == []
 
 
 @pytest.mark.parametrize("no_parameters", [False, True])
