@@ -5,9 +5,10 @@ import threading
 import weakref
 import zlib
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
-from typing import cast
+from collections.abc import Callable, Coroutine, Iterable, Iterator
+from typing import Any, cast
 
+from clickhouse_connect.driver._backend.httpcommon import pop_cancel_query
 from clickhouse_connect.driver.asyncqueue import EOF_SENTINEL, AsyncSyncQueue
 from clickhouse_connect.driver.asyncqueue import Full as AsyncQueueFull
 from clickhouse_connect.driver.common import _close_abandoned_stream
@@ -19,6 +20,14 @@ from clickhouse_connect.driver.types import ByteSource, Closable
 logger: logging.Logger = logging.getLogger(__name__)
 
 _INSERT_QUEUE_DEPTH = 2
+_cancel_query_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _schedule_cancel_query(loop: asyncio.AbstractEventLoop, cancel_query: Callable[[], Coroutine[Any, Any, Any]]) -> None:
+    task = loop.create_task(cancel_query())
+    _cancel_query_tasks.add(task)
+    task.add_done_callback(_cancel_query_tasks.discard)
+
 
 __all__ = [
     "StreamingResponseSource",
@@ -280,9 +289,14 @@ class StreamingResponseSource(Closable):
                     for task in done:
                         self._retrieve_producer_task_result(task)
             finally:
-                if self.response and not self.response.closed:
-                    if not self._producer_completed:
+                if self.response and not self._producer_completed:
+                    was_open = not self.response.closed
+                    if was_open:
                         self.response.close()
+                    cancel_query = pop_cancel_query(self.response)
+                    if cancel_query is not None:
+                        await cancel_query()
+                    elif was_open:
                         await asyncio.sleep(0.05)
         finally:
             self._release_lease()
@@ -294,9 +308,12 @@ class StreamingResponseSource(Closable):
         def cleanup():
             if loop is not None and not loop.is_closed() and self._producer_task and not self._producer_task.done():
                 self._producer_task.cancel()
-            if self.response and not self.response.closed:
-                if not self._producer_completed:
+            if self.response and not self._producer_completed:
+                if not self.response.closed:
                     self.response.close()
+                cancel_query = pop_cancel_query(self.response)
+                if cancel_query is not None and loop is not None and not loop.is_closed():
+                    _schedule_cancel_query(loop, cancel_query)
 
         try:
             try:

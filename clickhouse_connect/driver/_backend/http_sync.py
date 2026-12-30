@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlencode
 
 from urllib3 import Timeout
-from urllib3.exceptions import HTTPError
+from urllib3.exceptions import HTTPError, MaxRetryError, ReadTimeoutError
 from urllib3.poolmanager import PoolManager
 from urllib3.response import HTTPResponse
 
@@ -28,6 +28,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     _request_is_read_only,
     auth_failed_ex_code,
     build_http_error,
+    build_kill_query,
     columns_only_meta,
     ex_header,
     ex_tag_header,
@@ -59,6 +60,14 @@ _REMOTE_CLOSE_ERRORS = (ConnectionResetError, BrokenPipeError)
 
 class _IncompleteResponseError(HTTPError):
     """The connection closed before the response headers completed."""
+
+
+def _is_sync_read_timeout(ex: BaseException) -> bool:
+    if isinstance(ex, (ReadTimeoutError, TimeoutError)):
+        return True
+    if isinstance(ex, MaxRetryError) and isinstance(ex.reason, (ReadTimeoutError, TimeoutError)):
+        return True
+    return False
 
 
 def _plan_fields(plan: QueryRequestPlan) -> dict[str, Any] | None:
@@ -115,6 +124,40 @@ class HttpSyncBackend:
         self.send_progress: bool | None = None
         self.progress_interval: str | None = None
         self._active_session: str | None = None
+
+    def _cancel_session_query(self, query_id: str) -> None:
+        """Cancel an in-flight session query via a sessionless KILL QUERY ... SYNC request."""
+        headers = dict_copy(self.headers)
+        kwargs: dict[str, Any] = {
+            "body": build_kill_query(query_id),
+            "headers": headers,
+            "timeout": Timeout(connect=3.0, read=5.0),
+            "retries": False,
+        }
+        if self.server_host_name:
+            kwargs["assert_same_host"] = False
+            headers["Host"] = self.server_host_name
+        try:
+            response = cast(PoolManager, self.http).request("POST", self._base_url, **kwargs)
+            response.close()
+        except Exception:
+            logger.debug("Failed to cancel query %s", query_id, exc_info=True)
+
+    def _attach_early_close_cancel(self, response: HTTPResponse, query_id: str) -> None:
+        orig_close = response.close
+        cancelled = False
+
+        def close_with_cancel() -> None:
+            nonlocal cancelled
+            early = not cancelled and not response.isclosed()
+            cancelled = True
+            try:
+                orig_close()
+            finally:
+                if early:
+                    self._cancel_session_query(query_id)
+
+        response.close = close_with_cancel  # type: ignore[method-assign]
 
     def set_access_token(self, access_token: str, *, replacing: str | None = None) -> None:
         with self._token_lock:
@@ -351,6 +394,7 @@ class HttpSyncBackend:
             kwargs["body"] = data
         check_conn_expiration(cast(PoolManager, self.http))
         query_session = final_params.get("session_id")
+        query_id = final_params.get("query_id")
         while True:
             attempts += 1
             if query_session:
@@ -396,15 +440,29 @@ class HttpSyncBackend:
                         time.sleep(0.1 * attempts)
                         continue
                 logger.debug("Non-retryable HTTP transport error type=%s", type(ex).__name__)
+                if query_session and query_id and _is_sync_read_timeout(ex):
+                    self._cancel_session_query(query_id)
                 if self.show_clickhouse_errors is True:
                     logger.warning("Unexpected Http Driver Exception")
                     raise OperationalError(f"Error {ex} executing HTTP request attempt {attempts} ({self.url})") from ex
                 logger.warning("Unexpected Http Driver Exception", exc_info=True)
                 raise OperationalError("Error executing HTTP request") from ex
+            except BaseException as ex:
+                if query_session and query_id and not isinstance(ex, Exception):
+                    self._cancel_session_query(query_id)
+                raise
             finally:
                 if query_session:
                     self._active_session = None  # Make sure we always clear this
             if 200 <= response.status < 300 and not error_code:
+                if (
+                    stream
+                    and query_session
+                    and query_id
+                    and hasattr(response, "isclosed")
+                    and callable(getattr(response, "close", None))
+                ):
+                    self._attach_early_close_cancel(response, query_id)
                 return response
             refresh_write_token = None
             if error_code == auth_failed_ex_code:

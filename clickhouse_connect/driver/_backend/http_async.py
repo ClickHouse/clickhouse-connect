@@ -31,6 +31,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     _request_is_read_only,
     auth_failed_ex_code,
     build_http_error,
+    build_kill_query,
     columns_only_meta,
     decompress_response,
     ex_header,
@@ -40,6 +41,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     plan_query_request,
     plan_raw_insert_request,
     plan_raw_query_request,
+    pop_cancel_query,
     query_id_header,
     retryable_http_statuses,
     summary_from_headers,
@@ -425,11 +427,67 @@ class HttpAsyncBackend:
             retried,
         ) from None
 
+    async def _cancel_session_query(self, query_id: str) -> None:
+        """Cancel an in-flight session query via a sessionless KILL QUERY ... SYNC request."""
+        lease = self.session_lease
+        if lease is None or lease.session.closed:
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if lease._owner_loop is not running_loop:
+            return
+        async with self.session_lock:
+            lease = self.session_lease
+            if lease is None or lease.session.closed or lease._owner_loop is not running_loop:
+                return
+            session = lease.session
+            lease.acquire()
+        try:
+            req_headers = dict_copy(self.headers)
+            request_kwargs: dict[str, Any] = {
+                "method": "POST",
+                "url": self._base_url,
+                "data": build_kill_query(query_id),
+                "headers": req_headers,
+                "timeout": aiohttp.ClientTimeout(total=5.0),
+            }
+            if self.proxy_url:
+                request_kwargs["proxy"] = self.proxy_url
+            if self.server_host_name:
+                req_headers["Host"] = self.server_host_name
+                if self.ssl_context is not None:
+                    request_kwargs["ssl"] = self.ssl_context
+                    request_kwargs["server_hostname"] = self.server_host_name
+            response = await session.request(**request_kwargs)
+            try:
+                await response.read()
+            finally:
+                response.close()
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            logger.debug("Failed to cancel query %s", query_id, exc_info=True)
+        finally:
+            lease.release()
+
     async def _read_body(self, response: aiohttp.ClientResponse) -> bytes:
         """Read a full response body, reporting a connection lost mid-body as OperationalError like request()."""
         try:
             return await response.read()
+        except asyncio.CancelledError:
+            if not response.closed:
+                response.close()
+            cancel_query = pop_cancel_query(response)
+            if cancel_query is not None:
+                await cancel_query()
+            raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if isinstance(e, (asyncio.TimeoutError, aiohttp.ServerTimeoutError)):
+                if not response.closed:
+                    response.close()
+                cancel_query = pop_cancel_query(response)
+                if cancel_query is not None:
+                    await cancel_query()
             if self.show_clickhouse_errors is True:
                 raise OperationalError(f"Network Error: {str(e)}") from e
             logger.warning("Unexpected aiohttp transport error", exc_info=True)
@@ -687,6 +745,7 @@ class HttpAsyncBackend:
         if self.server_host_name:
             req_headers["Host"] = self.server_host_name
         query_session = final_params.get("session_id")
+        query_id = final_params.get("query_id")
         attempts = 0
         auth_retried = False
         connection_timeout_retried = False
@@ -759,6 +818,8 @@ class HttpAsyncBackend:
                 if 200 <= response.status < 300 and not error_code:
                     # Caller releases lease after consuming the body.
                     response._lease_release = _one_shot(lease.release)  # type: ignore[attr-defined]
+                    if query_session and query_id:
+                        response._cancel_query = partial(self._cancel_session_query, query_id)  # type: ignore[attr-defined]
                     lease_released = True
                     return response
 
@@ -826,16 +887,25 @@ class HttpAsyncBackend:
                             await asyncio.sleep(0.1 * attempts)
                             continue
                 logger.debug("Not retrying aiohttp connection error type=%s", type(e).__name__)
+                if query_session and query_id and isinstance(e, aiohttp.ServerTimeoutError) and not _is_async_connection_timeout(e):
+                    await self._cancel_session_query(query_id)
                 if self.show_clickhouse_errors is True:
                     raise OperationalError(f"Network Error: {msg}") from e
                 logger.warning("Unexpected aiohttp connection error", exc_info=True)
                 raise OperationalError("Network Error") from e
 
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                if query_session and query_id and isinstance(e, (asyncio.TimeoutError, aiohttp.ServerTimeoutError)):
+                    await self._cancel_session_query(query_id)
                 if self.show_clickhouse_errors is True:
                     raise OperationalError(f"Network Error: {str(e)}") from e
                 logger.warning("Unexpected aiohttp transport error", exc_info=True)
                 raise OperationalError("Network Error") from e
+
+            except asyncio.CancelledError:
+                if query_session and query_id:
+                    await self._cancel_session_query(query_id)
+                raise
 
             finally:
                 if not lease_released:
