@@ -17,7 +17,7 @@ from clickhouse_connect.driver._backend.httpcommon import plan_data_insert_reque
 from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.binding import _query_is_insert, _strip_trailing_semicolons
 from clickhouse_connect.driver.client import Client
-from clickhouse_connect.driver.exceptions import DatabaseError, DataError, OperationalError, ProgrammingError
+from clickhouse_connect.driver.exceptions import DatabaseError, DataError, NotSupportedError, OperationalError, ProgrammingError
 from clickhouse_connect.driver.external import ExternalData
 from clickhouse_connect.driver.httpclient import HttpClient, ex_header
 from clickhouse_connect.driver.query import QueryContext
@@ -288,6 +288,30 @@ class TestHttpClientInsert:
             assert exc.value is expected_error
         assert context.insert_exception is None
 
+    def test_refused_insert_sends_no_request(self):
+        context = _MockInsertContext({})
+        refusal = NotSupportedError("strict refusal")
+
+        class RefusingTransform:
+            threaded_insert = True
+
+            @staticmethod
+            def build_insert(context, error_handler=None):
+                raise refusal
+
+        client = object.__new__(HttpClient)
+        client.database = None
+        client.write_compression = None
+        client._transform = RefusingTransform()
+        client._validate_settings = Mock(return_value={})
+        client._backend = Mock()
+
+        with pytest.raises(NotSupportedError) as exc:
+            client.data_insert(context)
+        assert exc.value is refusal
+        client._backend.execute_data_insert.assert_not_called()
+        assert context.data is None
+
     def test_late_producer_error_does_not_fail_next_insert(self):
         context = _MockInsertContext({})
         release = threading.Event()
@@ -367,7 +391,7 @@ class TestHttpClientInsert:
         class TrackingSource:
             instances = 0
 
-            def __init__(self, transform, context, maxsize=10):
+            def __init__(self, transform, context, maxsize=10, block_gen=None):
                 TrackingSource.instances += 1
                 self.index = TrackingSource.instances
                 self.context = context
