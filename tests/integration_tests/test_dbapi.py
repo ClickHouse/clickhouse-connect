@@ -8,7 +8,7 @@ from pytest import fixture
 from clickhouse_connect import dbapi
 from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.exceptions import DatabaseError, ProgrammingError
-from tests.integration_tests.conftest import TestConfig
+from tests.integration_tests.conftest import TestConfig, no_empty_result_header_settings
 
 
 @fixture(name="dbapi_connection")
@@ -244,7 +244,10 @@ def test_description_null_ok_reflects_result_type(dbapi_connection):
 
 def test_description_metadata_requery_with_leading_and_trailing_comments(dbapi_connection, test_config):
     cursor = dbapi_connection.cursor()
-    cursor.execute("/* leading /* nested */ comment */ SELECT 13 AS value_1 WHERE 0 -- trailing")
+    cursor.execute(
+        "/* leading /* nested */ comment */ SELECT 13 AS value_1 WHERE 0 -- trailing",
+        settings=no_empty_result_header_settings(dbapi_connection.client),
+    )
 
     assert cursor.fetchall() == []
     if test_config.interface == "tcp":
