@@ -61,8 +61,16 @@ def _ch_type_name(sqla_type):
         # `precision`/`scale` of `None` mean "not specified", not "18"/"0".
         # Defaulting an unspecified scale to 0 made bare `Numeric()` render as
         # `Decimal(18, 0)`, silently dropping fractions (clickhouse-connect#1546).
+        # An unspecified scale must never exceed the precision (ClickHouse requires
+        # scale <= precision), so a precision-only `Numeric(p)` keeps scale 0 while
+        # only a fully bare `Numeric()` widens scale to 10 to preserve fractions.
         p = sqla_type.precision if sqla_type.precision is not None else 18
-        s = sqla_type.scale if sqla_type.scale is not None else 10
+        if sqla_type.scale is not None:
+            s = sqla_type.scale
+        elif sqla_type.precision is None:
+            s = 10
+        else:
+            s = 0
         return f"Decimal({p}, {s})"
     if isinstance(sqla_type, sqltypes.Boolean):
         return "Bool"

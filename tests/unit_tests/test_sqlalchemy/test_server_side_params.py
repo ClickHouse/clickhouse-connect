@@ -45,6 +45,21 @@ def test_bare_numeric_keeps_fraction():
     assert "Decimal(18, 10)" in sql, sql
 
 
+def test_numeric_precision_only_keeps_scale_zero():
+    # Regression for Cursor Bugbot finding on clickhouse-connect#1551: an
+    # unspecified scale must never exceed the precision, so `Numeric(p)` must
+    # render as `Decimal(p, 0)`, never `Decimal(p, 10)` which ClickHouse
+    # rejects when p < 10.
+    from decimal import Decimal
+
+    from sqlalchemy import values
+
+    v = values(column("price", Numeric(5)), name="v").data([(Decimal("1"),)])
+    sql = _sql(v)
+    assert "Decimal(5, 0)" in sql, sql
+    assert "Decimal(5, 10)" not in sql, sql
+
+
 def test_between_renders_two_scalar_binds():
     sql = _sql(select(events.c.id).where(events.c.id.between(13, 79)))
     assert "BETWEEN {id_1:Int32} AND {id_2:Int32}" in sql
