@@ -4,7 +4,7 @@ from datetime import timedelta
 from unittest.mock import Mock, patch
 
 import pytest
-from sqlalchemy import Integer, String, TypeDecorator, bindparam, column, create_engine, func, insert, select, table, text, tuple_
+from sqlalchemy import Integer, Numeric, String, TypeDecorator, bindparam, column, create_engine, func, insert, select, table, text, tuple_
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import CompileError
 
@@ -29,6 +29,20 @@ def test_scalar_binds_render_server_side():
     assert "{name_1:String}" in sql
     assert "{id_1:Int32}" in sql
     assert "%(" not in sql
+
+
+def test_bare_numeric_keeps_fraction():
+    # Regression test for clickhouse-connect#1546: bare `Numeric()` (no
+    # precision/scale) must render as a `Decimal` whose scale preserves
+    # fractions, never `Decimal(18, 0)`.
+    from decimal import Decimal
+
+    from sqlalchemy import values
+    v = values(column("price", Numeric), name="v").data([(Decimal("1.5"),), (Decimal("2.99"),)])
+    compiled = _compile(v)
+    sql = str(compiled)
+    assert "Decimal(18, 0)" not in sql, sql
+    assert "Decimal(18, 10)" in sql, sql
 
 
 def test_between_renders_two_scalar_binds():

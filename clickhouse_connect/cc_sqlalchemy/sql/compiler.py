@@ -58,8 +58,11 @@ def _ch_type_name(sqla_type):
     if isinstance(sqla_type, sqltypes.Float):
         return "Float64"
     if isinstance(sqla_type, sqltypes.Numeric):
-        p = sqla_type.precision or 18
-        s = sqla_type.scale or 0
+        # `precision`/`scale` of `None` mean "not specified", not "18"/"0".
+        # Defaulting an unspecified scale to 0 made bare `Numeric()` render as
+        # `Decimal(18, 0)`, silently dropping fractions (clickhouse-connect#1546).
+        p = sqla_type.precision if sqla_type.precision is not None else 18
+        s = sqla_type.scale if sqla_type.scale is not None else 10
         return f"Decimal({p}, {s})"
     if isinstance(sqla_type, sqltypes.Boolean):
         return "Bool"
