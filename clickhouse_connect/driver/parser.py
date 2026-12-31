@@ -56,7 +56,7 @@ def parse_callable(expr) -> tuple[str, tuple[str | int, ...], str]:
                     while temp_char == " ":
                         space += 1
                         temp_char = expr[space]
-                    if not value or temp_char in "()',=><0":
+                    if not value or temp_char in "()',=><":
                         char = temp_char
                         pos = space + 1
                 if char == ",":
