@@ -1486,3 +1486,116 @@ def test_none_offset_tzinfo_is_naive_for_wall_binding():
         assert DT64Param(value).format(berlin, top_level=True) == "2025-01-01 12:00:00.250306"
     finally:
         common.set_setting("naive_datetime_binding", original_setting)
+
+
+class TestBindQueryRepeatedHour:
+    """In the repeated hour of a fall-back change, one wall clock names two instants.
+    A value bound to a DateTime or DateTime64 placeholder in that hour is sent as Unix time."""
+
+    berlin = zoneinfo.ZoneInfo("Europe/Berlin")
+    new_york = zoneinfo.ZoneInfo("America/New_York")
+    # The two instants of the wall clock 2024-10-27 02:30 in Europe/Berlin.
+    first = datetime(2024, 10, 27, 0, 30, tzinfo=timezone.utc)
+    second = datetime(2024, 10, 27, 1, 30, tzinfo=timezone.utc)
+
+    @pytest.mark.parametrize(
+        "type_hint, expected",
+        [
+            ("DateTime('Europe/Berlin')", ("1729989000", "1729992600")),
+            ("Nullable(DateTime('Europe/Berlin'))", ("1729989000", "1729992600")),
+            ("LowCardinality(Nullable(DateTime('Europe/Berlin')))", ("1729989000", "1729992600")),
+            ("DateTime64(3, 'Europe/Berlin')", ("1729989000.000000", "1729992600.000000")),
+            ("Nullable(DateTime64(3, 'Europe/Berlin'))", ("1729989000.000000", "1729992600.000000")),
+        ],
+    )
+    def test_both_instants_are_sent_as_unix_time(self, type_hint, expected):
+        for value, text in zip((self.first, self.second), expected):
+            _, params = bind_query(f"SELECT {{p:{type_hint}}}", {"p": value}, server_tz=timezone.utc)
+            assert params["param_p"] == text
+
+    def test_same_zone_values_with_fold(self):
+        query = "SELECT {p:DateTime('Europe/Berlin')}"
+        for fold, text in ((0, "1729989000"), (1, "1729992600")):
+            value = datetime(2024, 10, 27, 2, 30, tzinfo=self.berlin, fold=fold)
+            _, params = bind_query(query, {"p": value}, server_tz=timezone.utc)
+            assert params["param_p"] == text
+
+    def test_array_elements_are_quoted(self):
+        query = "SELECT {p:Array(DateTime('Europe/Berlin'))}"
+        _, params = bind_query(query, {"p": [self.first, self.second, None]}, server_tz=timezone.utc)
+        assert params["param_p"] == "['1729989000', '1729992600', NULL]"
+
+    def test_array_of_datetime64(self):
+        query = "SELECT {p:Array(Nullable(DateTime64(3, 'Europe/Berlin')))}"
+        value = self.second.replace(microsecond=250000)
+        _, params = bind_query(query, {"p": [value]}, server_tz=timezone.utc)
+        assert params["param_p"] == "['1729992600.250000']"
+
+    def test_server_timezone_without_type_hint(self):
+        _, params = bind_query("SELECT {p:DateTime}", {"p": self.second}, server_tz=self.berlin)
+        assert params["param_p"] == "1729992600"
+
+    def test_new_york(self):
+        query = "SELECT {p:DateTime('America/New_York')}"
+        for value, text in (
+            (datetime(2024, 11, 3, 5, 30, tzinfo=timezone.utc), "1730611800"),
+            (datetime(2024, 11, 3, 6, 30, tzinfo=timezone.utc), "1730615400"),
+        ):
+            _, params = bind_query(query, {"p": value}, server_tz=timezone.utc)
+            assert params["param_p"] == text
+
+    def test_datetime64_pre_1970(self):
+        # 1960-10-30 01:30:00.5 EST is 0.5 seconds after -289416600.
+        value = datetime(1960, 10, 30, 1, 30, 0, 500000, tzinfo=self.new_york, fold=1)
+        _, params = bind_query("SELECT {p:DateTime64(6, 'America/New_York')}", {"p": value}, server_tz=timezone.utc)
+        assert params["param_p"] == "-289416599.500000"
+
+    def test_datetime64_nanoseconds(self):
+        value = pd.Timestamp("2024-10-27 01:30:00.123456789", tz="UTC")
+        _, params = bind_query("SELECT {p:DateTime64(9, 'Europe/Berlin')}", {"p": value}, server_tz=timezone.utc)
+        assert params["param_p"] == "1729992600.123456789"
+
+    def test_dt64param(self):
+        _, params = bind_query("SELECT {p:DateTime64(3)}", {"p": DT64Param(self.second, self.berlin)}, server_tz=timezone.utc)
+        assert params["param_p"] == "1729992600.000000"
+
+    # The tests below pass before and after the change. They show that other values do not change.
+
+    def test_hour_after_the_change_keeps_wall_clock(self):
+        value = datetime(2024, 10, 27, 2, 30, tzinfo=timezone.utc)
+        _, params = bind_query("SELECT {p:DateTime('Europe/Berlin')}", {"p": value}, server_tz=timezone.utc)
+        assert params["param_p"] == "2024-10-27 03:30:00"
+
+    def test_spring_forward_gap_keeps_wall_clock(self):
+        # 02:30 does not exist on this day in Europe/Berlin. Only a repeated wall clock changes.
+        value = datetime(2024, 3, 31, 2, 30, tzinfo=self.berlin)
+        _, params = bind_query("SELECT {p:DateTime('Europe/Berlin')}", {"p": value}, server_tz=timezone.utc)
+        assert params["param_p"] == "2024-03-31 02:30:00"
+
+    def test_naive_value_keeps_wall_clock(self):
+        value = datetime(2024, 10, 27, 2, 30)
+        _, params = bind_query("SELECT {p:DateTime('Europe/Berlin')}", {"p": value}, server_tz=timezone.utc)
+        assert params["param_p"] == "2024-10-27 02:30:00"
+
+    @pytest.mark.parametrize(
+        "type_hint, expected",
+        [
+            ("String", "2024-10-27 02:30:00"),
+            ("Variant(DateTime, UInt64)", "2024-10-27 02:30:00"),
+            ("Tuple(DateTime, String)", "('2024-10-27 02:30:00', '2024-10-27 02:30:00')"),
+        ],
+    )
+    def test_other_placeholder_types_keep_wall_clock(self, type_hint, expected):
+        value = (self.second, self.second) if type_hint.startswith("Tuple") else self.second
+        _, params = bind_query(f"SELECT {{p:{type_hint}}}", {"p": value}, server_tz=self.berlin)
+        assert params["param_p"] == expected
+
+    def test_datetime_pre_1970_keeps_wall_clock(self):
+        # DateTime cannot hold this instant, and the server rejects negative Unix time for DateTime.
+        value = datetime(1960, 10, 30, 1, 30, tzinfo=self.new_york, fold=1)
+        _, params = bind_query("SELECT {p:DateTime('America/New_York')}", {"p": value}, server_tz=timezone.utc)
+        assert params["param_p"] == "1960-10-30 01:30:00"
+
+    def test_client_side_binding_keeps_wall_clock(self):
+        assert format_query_value(self.second, server_tz=self.berlin) == "'2024-10-27 02:30:00'"
+        assert format_query_value(DT64Param(self.second, self.berlin)) == "'2024-10-27 02:30:00.000000'"

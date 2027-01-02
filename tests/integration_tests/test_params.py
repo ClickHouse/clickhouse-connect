@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import PureWindowsPath
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -469,3 +470,68 @@ def test_null_in_containers(param_client: Client, call):
         assert result[0] == {"user_1": None}
     finally:
         common.set_setting("dict_parameter_format", original)
+
+
+# The two instants of the wall clock 2024-10-27 02:30 in Europe/Berlin (+02:00, then +01:00).
+BERLIN_REPEATED_HOUR = (datetime(2024, 10, 27, 0, 30, tzinfo=timezone.utc), datetime(2024, 10, 27, 1, 30, tzinfo=timezone.utc))
+BERLIN_REPEATED_HOUR_UNIX = [1729989000, 1729992600]
+
+
+@pytest.mark.parametrize(
+    "type_hint",
+    [
+        "DateTime('Europe/Berlin')",
+        "Nullable(DateTime('Europe/Berlin'))",
+        "DateTime64(3, 'Europe/Berlin')",
+    ],
+)
+def test_datetime_params_in_repeated_hour(param_client: Client, call, type_hint):
+    query = f"SELECT toUnixTimestamp({{p:{type_hint}}})"
+    got = [call(param_client.query, query, parameters={"p": value}).first_row[0] for value in BERLIN_REPEATED_HOUR]
+    assert got == BERLIN_REPEATED_HOUR_UNIX
+
+
+def test_datetime_array_param_in_repeated_hour(param_client: Client, call):
+    query = "SELECT arrayMap(x -> toUnixTimestamp(x), {p:Array(DateTime('Europe/Berlin'))})"
+    result = call(param_client.query, query, parameters={"p": list(BERLIN_REPEATED_HOUR)})
+    assert result.first_row[0] == BERLIN_REPEATED_HOUR_UNIX
+
+
+def test_datetime64_param_in_repeated_hour_keeps_fraction(param_client: Client, call):
+    value = BERLIN_REPEATED_HOUR[1].replace(microsecond=250000)
+    result = call(param_client.query, "SELECT toUnixTimestamp64Milli({p:DateTime64(3, 'Europe/Berlin')})", parameters={"p": value})
+    assert result.first_row[0] == 1729992600250
+
+
+def test_datetime_param_in_new_york_repeated_hour(param_client: Client, call):
+    # The two instants of the wall clock 2024-11-03 01:30 in America/New_York.
+    values = (datetime(2024, 11, 3, 5, 30, tzinfo=timezone.utc), datetime(2024, 11, 3, 6, 30, tzinfo=timezone.utc))
+    query = "SELECT toUnixTimestamp({p:DateTime('America/New_York')})"
+    got = [call(param_client.query, query, parameters={"p": value}).first_row[0] for value in values]
+    assert got == [1730611800, 1730615400]
+
+
+def test_datetime_command_param_in_repeated_hour(param_client: Client, call):
+    query = "SELECT toUnixTimestamp({p:DateTime('Europe/Berlin')})"
+    got = [int(call(param_client.command, query, parameters={"p": value})) for value in BERLIN_REPEATED_HOUR]
+    assert got == BERLIN_REPEATED_HOUR_UNIX
+
+
+def test_insert_values_param_in_repeated_hour(param_client: Client, call, table_context: Callable):
+    with table_context("test_repeated_hour_params", ["key UInt32", "dt DateTime('Europe/Berlin')"]):
+        for key, value in zip((13, 79), BERLIN_REPEATED_HOUR):
+            call(
+                param_client.command,
+                "INSERT INTO test_repeated_hour_params VALUES ({key:UInt32}, {dt:DateTime('Europe/Berlin')})",
+                parameters={"key": key, "dt": value},
+            )
+        result = call(param_client.query, "SELECT key, toUnixTimestamp(dt) FROM test_repeated_hour_params ORDER BY key")
+        assert result.result_rows == [(13, 1729989000), (79, 1729992600)]
+
+
+def test_datetime64_param_in_repeated_hour_before_1970(param_client: Client, call):
+    # 1960-10-30 01:30:00.5 EST, the second instant of that wall clock in America/New_York.
+    value = datetime(1960, 10, 30, 1, 30, 0, 500000, tzinfo=ZoneInfo("America/New_York"), fold=1)
+    query = "SELECT toUnixTimestamp64Micro({p:DateTime64(6, 'America/New_York')})"
+    result = call(param_client.query, query, parameters={"p": value})
+    assert result.first_row[0] == -289416599500000
