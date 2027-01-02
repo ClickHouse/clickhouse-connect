@@ -12,6 +12,9 @@ import pytest
 
 import clickhouse_connect
 from clickhouse_connect.driver import ctypes
+from clickhouse_connect.driver._backend import tcp_async
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.exceptions import NotSupportedError, ProgrammingError, StreamFailureError
 from clickhouse_connect.driver.httputil import ResponseSource
 from clickhouse_connect.driver.rustcodec import _rust_query_ineligible_reason, _RustNativeTransform
@@ -79,13 +82,13 @@ def strict_client(client_factory, monkeypatch):
     data_queries = []
     lock = Lock()
 
-    def parse(transform, source, context):
+    def parse(transform, source, context, **kwargs):
         if not context.internal:
             assert transform.strict
             assert _rust_query_ineligible_reason(context) is None
             with lock:
                 data_queries.append(context.query)
-        return original(transform, source, context)
+        return original(transform, source, context, **kwargs)
 
     monkeypatch.setattr(_RustNativeTransform, "parse_response", parse)
     client = client_factory(native_codec="rust_strict")
@@ -213,7 +216,7 @@ def test_empty_and_error_contract(strict_client, client_factory, call, consume_s
     pieces = []
     consume_stream(call(getattr(client, f"{method}_stream"), query), pieces.append)
     assert not pieces
-    assert queries == [query] * 2
+    assert queries == ([] if isinstance(client, (TcpClient, TcpAsyncClient)) else [query] * 2)
     bad = "SELECT toDateTime64(number, 1) AS dt FROM numbers(3)"
     for target in (python, client):
         with pytest.raises(ProgrammingError):
@@ -248,6 +251,7 @@ def test_explicit_arrow_storage_dependency(strict_client, call, consume_stream, 
         pd.testing.assert_frame_equal(pieces[0], result)
 
 
+@pytest.mark.http_only("Arrow queries and inserts are unavailable over TCP")
 def test_arrow_wire_api_remains_optional(strict_client, call):
     pytest.importorskip("pyarrow")
     client, queries = strict_client
@@ -268,7 +272,7 @@ def test_stream_close_retains_output(strict_client, call, client_mode, transport
     query = "SELECT number AS n FROM numbers(20000000)"
     stream = call(getattr(client, method), query, settings={"max_block_size": 8192, "max_threads": 1})
     source = stream.source.source
-    response = transport_responses[-1]
+    response = None if isinstance(client, (TcpClient, TcpAsyncClient)) else transport_responses[-1]
 
     def retained(piece):
         return piece.iloc[1:4] if method == "query_df_stream" else piece[1:4]
@@ -283,12 +287,14 @@ def test_stream_close_retains_output(strict_client, call, client_mode, transport
                 return retained(await active_stream.__anext__())
 
         output = call(first, stream)
-    assert source.source is None
-    assert source._thread is None or not source._thread.is_alive()
-    if client_mode == "async":
-        call(asyncio.sleep, 0)
-        assert response.closed
+    if isinstance(client, TcpAsyncClient):
+        assert client._backend._active is None
     else:
+        assert source.source is None
+        assert source._thread is None or not source._thread.is_alive()
+    if response is not None:
+        if client_mode == "async":
+            call(asyncio.sleep, 0)
         assert response.closed
     del stream
     gc.collect()
@@ -318,8 +324,11 @@ def test_late_error_releases_stream(strict_client, call, consume_stream, method)
     with pytest.raises(StreamFailureError):
         consume_stream(stream, lambda piece: pieces.append(len(piece)))
     assert pieces
-    assert source.source is None
-    assert source._thread is None or not source._thread.is_alive()
+    if isinstance(client, TcpAsyncClient):
+        assert client._backend._active is None
+    else:
+        assert source.source is None
+        assert source._thread is None or not source._thread.is_alive()
     assert call(client.query, "SELECT 79").first_row == (79,)
 
 
@@ -331,11 +340,12 @@ def test_async_cancellation_releases_stream(strict_client, call, client_mode, tr
     if method == "query_df_stream":
         pytest.importorskip("pandas")
     client, _ = strict_client
+    tcp = isinstance(client, TcpAsyncClient)
 
     async def cancel():
         stream = await getattr(client, method)("SELECT number AS n FROM numbers(20000000)", settings={"max_block_size": 8192})
         source = stream.source.source
-        response = transport_responses[-1]
+        response = None if tcp else transport_responses[-1]
         received = asyncio.Event()
         pieces = []
 
@@ -352,33 +362,66 @@ def test_async_cancellation_releases_stream(strict_client, call, client_mode, tr
             with pytest.raises(asyncio.CancelledError):
                 await task
             await asyncio.sleep(0)
-            assert source.source is None
-            assert source._thread is None or not source._thread.is_alive()
-            assert response.closed
+            if tcp:
+                assert client._backend._active is None
+            else:
+                assert source.source is None
+                assert source._thread is None or not source._thread.is_alive()
+                assert response.closed
             assert len(pieces[0]) > 0
+            assert (await client.query("SELECT 13")).first_row == (13,)
         finally:
             task.cancel()
             await stream.__aexit__(None, None, None)
-        assert (await client.query("SELECT 13")).first_row == (13,)
 
     call(cancel)
 
 
 @pytest.mark.parametrize("method", ["query_np_stream", "query_df_stream"])
-def test_async_pending_read_cancellation_releases_worker(strict_client, call, client_mode, transport_responses, method):
+def test_async_pending_read_cancellation_releases_worker(strict_client, call, client_mode, transport_responses, monkeypatch, method):
     if client_mode != "async":
         pytest.skip("Cancellation uses the async consumer")
     np = pytest.importorskip("numpy")
     if method == "query_df_stream":
         pytest.importorskip("pandas")
     client, _ = strict_client
+    tcp = isinstance(client, TcpAsyncClient)
     query = "SELECT number AS n, repeat('x', 512) AS s, sleepEachRow(0.0001) AS d FROM numbers(20000)"
     consumer_done = Event()
 
     async def cancel_pending():
-        stream = await getattr(client, method)(query, settings={"max_block_size": 1024, "max_threads": 1})
+        loop = asyncio.get_running_loop()
+        waiting_for_block = asyncio.Event()
+        release_blocks = asyncio.Event()
+        make_queue = tcp_async.AsyncSyncQueue
+
+        def pause_after_first_block(*args, **kwargs):
+            queue = make_queue(*args, **kwargs)
+            put = queue.async_q.put
+            wait = queue._sync_not_empty.wait
+
+            async def hold_block(block):
+                await release_blocks.wait()
+                await put(block)
+
+            async def put_first_block(block):
+                await put(block)
+                queue.async_q.put = hold_block
+
+            def observe_wait(timeout=None):
+                loop.call_soon_threadsafe(waiting_for_block.set)
+                return wait(timeout)
+
+            queue.async_q.put = put_first_block
+            queue._sync_not_empty.wait = observe_wait
+            return queue
+
+        with monkeypatch.context() as patch:
+            if tcp:
+                patch.setattr(tcp_async, "AsyncSyncQueue", pause_after_first_block)
+            stream = await getattr(client, method)(query, settings={"max_block_size": 1024, "max_threads": 1})
         source = stream.source.source
-        response = transport_responses[-1]
+        response = None if tcp else transport_responses[-1]
         original = stream.gen
 
         def observed():
@@ -391,28 +434,46 @@ def test_async_pending_read_cancellation_releases_worker(strict_client, call, cl
         try:
             async with stream:
                 first = await stream.__anext__()
-                while source._thread is None:
-                    await stream.__anext__()
-                for _ in range(50):
+                if tcp:
+                    pending = asyncio.create_task(stream.__anext__())
                     try:
-                        await asyncio.wait_for(stream.__anext__(), 0.02)
-                    except asyncio.TimeoutError:
-                        break
+                        await asyncio.wait_for(waiting_for_block.wait(), 10)
+                        assert pending.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await pending
+                    finally:
+                        pending.cancel()
                 else:
-                    pytest.fail("no pending read was cancelled")
+                    while source._thread is None:
+                        await stream.__anext__()
+                    for _ in range(50):
+                        try:
+                            await asyncio.wait_for(stream.__anext__(), 0.02)
+                        except asyncio.TimeoutError:
+                            break
+                    else:
+                        pytest.fail("no pending read was cancelled")
             assert await asyncio.to_thread(consumer_done.wait, 2)
-            assert source.source is None
-            if source._thread is not None:
-                await asyncio.to_thread(source._thread.join, 2)
-            assert source._thread is None or not source._thread.is_alive()
-            assert response.closed
+            if tcp:
+                assert client._backend._active is None
+            else:
+                assert source.source is None
+                if source._thread is not None:
+                    await asyncio.to_thread(source._thread.join, 2)
+                assert source._thread is None or not source._thread.is_alive()
+                assert response.closed
             values = first["n"].to_numpy() if method == "query_df_stream" else first["n"]
             np.testing.assert_array_equal(values, np.arange(len(values)))
             assert (await client.query("SELECT 13")).first_row == (13,)
         finally:
+            release_blocks.set()
             if not consumer_done.is_set():
                 source.close()
-                source.queue.put_nowait(("eof", None))
+                if tcp:
+                    if source._exchange.blocks is not None:
+                        source._exchange.blocks.shutdown()
+                else:
+                    source.queue.put_nowait(("eof", None))
                 await asyncio.to_thread(consumer_done.wait, 2)
 
     call(cancel_pending)

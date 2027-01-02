@@ -13,7 +13,7 @@ from cpython.buffer cimport PyObject_GetBuffer, PyBuffer_Release, PyBUF_ANY_CONT
 from cpython.mem cimport PyMem_Free, PyMem_Malloc
 from libc.string cimport memcpy
 
-from clickhouse_connect.driver.common import _close_async
+from clickhouse_connect.driver.common import _close_async, _close_collected
 from clickhouse_connect.driver.exceptions import StreamCompleteException
 
 cdef extern from "Python.h":
@@ -408,7 +408,11 @@ cdef class ResponseBuffer:
             return self.current_chunk
         return b""
 
+    def __del__(self):
+        source, self.source = self.source, None
+        if source:
+            _close_collected(source)
+
     def __dealloc__(self):
-        self.close()
         PyBuffer_Release(&self.buff_source)
         PyMem_Free(self.slice)

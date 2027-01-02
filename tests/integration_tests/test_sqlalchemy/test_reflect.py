@@ -117,6 +117,15 @@ def test_variant_reflection(test_engine: Engine, test_db: str):
             conn.execute(text(f"DROP TABLE IF EXISTS {test_db}.{table_name}"))
 
 
+@pytest.mark.local_only
+def test_reflect_described_named_tuple(test_engine: Engine, table_context):
+    table_name = "sqlalchemy_described_named_tuple_test"
+    type_name = "Map(String, Tuple(a UInt8))"
+    with table_context(table_name, ["key UInt8", f"value {type_name}"]):
+        _, column = inspect(test_engine).get_columns(table_name)
+        assert column["type"].name == type_name
+
+
 def test_column_expression_reflection(test_engine: Engine, test_db: str):
     table_name = "sqlalchemy_expression_reflection_test"
     with test_engine.begin() as conn:

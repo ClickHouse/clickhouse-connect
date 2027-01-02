@@ -1,6 +1,8 @@
 import logging
+import re
 from collections import namedtuple
 from collections.abc import Collection, Sequence
+from functools import cache
 from typing import Any
 from urllib.parse import unquote
 
@@ -32,15 +34,18 @@ from clickhouse_connect.datatypes.binary_value import (
 from clickhouse_connect.datatypes.binary_value import (
     JSON as JSON_TYPE_INDEX,
 )
-from clickhouse_connect.datatypes.registry import get_from_name
+from clickhouse_connect.datatypes.container import Array, Map, Nested, Tuple
+from clickhouse_connect.datatypes.registry import _building_server_type_name, _get_client_type, _get_from_server_name, get_from_name
+from clickhouse_connect.datatypes.special import SimpleAggregateFunction
 from clickhouse_connect.datatypes.string import String
 from clickhouse_connect.driver.binding import _decode_ch_string_literal, _format_identifier, format_str
 from clickhouse_connect.driver.bytesource import ByteArraySource
 from clickhouse_connect.driver.common import first_value, unescape_identifier, write_uint64
 from clickhouse_connect.driver.ctypes import data_conv
 from clickhouse_connect.driver.errors import handle_error
-from clickhouse_connect.driver.exceptions import DataError, InternalError
+from clickhouse_connect.driver.exceptions import DataError, InternalError, NotSupportedError
 from clickhouse_connect.driver.insert import InsertContext
+from clickhouse_connect.driver.parser import escape_enum_key
 from clickhouse_connect.driver.query import QueryContext
 from clickhouse_connect.driver.types import ByteSource
 from clickhouse_connect.json_impl import any_to_json
@@ -93,6 +98,10 @@ class SharedDataString(String):
 
 
 TypedVariant = namedtuple("TypedVariant", "value type_name")
+_BARE_TYPE_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_LEGACY_QUOTED_TYPE_IDENTIFIERS = frozenset(("null", "distinct", "all", "table", "select"))
+_QUOTED_TYPE_IDENTIFIERS = _LEGACY_QUOTED_TYPE_IDENTIFIERS | {"from", "values"}
+_LEGACY_VARIANT_KEYWORD = re.compile(r"\b(?:from|values)\b", re.ASCII | re.IGNORECASE)
 
 
 def typed_variant(value: Any, type_name: str) -> TypedVariant:
@@ -123,18 +132,116 @@ def typed_variant(value: Any, type_name: str) -> TypedVariant:
         raise DataError(f"Unknown ClickHouse type '{type_name}'") from None
 
 
+def _server_type_identifier(name: str, legacy: bool) -> str:
+    quoted_identifiers = _LEGACY_QUOTED_TYPE_IDENTIFIERS if legacy else _QUOTED_TYPE_IDENTIFIERS
+    if _BARE_TYPE_IDENTIFIER.fullmatch(name) and name.lower() not in quoted_identifiers:
+        return name
+    # Backtick-quoted type identifiers leave apostrophes bare.
+    escaped = escape_enum_key(name).replace("\\'", "'").replace("`", "\\`")
+    return f"`{escaped}`"
+
+
+def _variant_member_name(ch_type: ClickHouseType, legacy: bool = False) -> str:
+    """Build the compact type name used to order Variant alternatives on the wire."""
+    if isinstance(ch_type, Variant):
+        if not legacy or ch_type.base_type != "Variant":
+            return ch_type.insert_name
+        names = sorted(_variant_member_name(element, legacy) for element in ch_type.element_types)
+        name = f"Variant({', '.join(names)})"
+    elif isinstance(ch_type, Array):
+        name = f"Array({_variant_member_name(ch_type.element_type, legacy)})"
+    elif isinstance(ch_type, Map):
+        name = f"Map({_variant_member_name(ch_type.key_type, legacy)}, {_variant_member_name(ch_type.value_type, legacy)})"
+    elif isinstance(ch_type, (Tuple, Nested)):
+        elements = [_variant_member_name(element, legacy) for element in ch_type.element_types]
+        if ch_type.element_names:
+            elements = [f"{_server_type_identifier(key, legacy)} {element}" for key, element in zip(ch_type.element_names, elements)]
+        name = f"{ch_type.base_type}({', '.join(elements)})"
+    elif isinstance(ch_type, SimpleAggregateFunction):
+        name = f"SimpleAggregateFunction({ch_type.type_def.values[0]}, {_variant_member_name(ch_type.element_type, legacy)})"
+    elif isinstance(ch_type, JSON):
+        args = [
+            f"{key}={value}"
+            for key, value in zip(ch_type.type_def.keys, ch_type.type_def.values)
+            if key in ("max_dynamic_types", "max_dynamic_paths")
+        ]
+        for path, path_type in zip(ch_type.typed_paths, ch_type.typed_types):
+            path_name = _format_identifier(path) if path.lower() == "skip" else _server_type_identifier(path, legacy)
+            args.append(f"{path_name} {_variant_member_name(path_type, legacy)}")
+        args.extend(f"SKIP {_server_type_identifier(path, legacy)}" for path in ch_type.skip_paths)
+        args.extend(f"SKIP REGEXP '{escape_enum_key(regexp)}'" for regexp in ch_type.skip_regexps)
+        name = f"JSON({', '.join(args)})" if args else "JSON"
+    else:
+        return ch_type.name
+    for wrapper in reversed(ch_type.wrappers):
+        name = f"{wrapper}({name})"
+    return name
+
+
+def _could_have_legacy_variant_order(ch_type: ClickHouseType) -> bool:
+    suffix = ch_type._name_suffix
+    return (ch_type.base_type == "Variant" or "Variant(" in suffix) and _LEGACY_VARIANT_KEYWORD.search(suffix) is not None
+
+
+@cache
+def _legacy_variant_order_differs(ch_type: ClickHouseType) -> bool:
+    children: Sequence[ClickHouseType]
+    if isinstance(ch_type, Variant):
+        if ch_type.base_type != "Variant":
+            return False
+        children = ch_type.element_types
+        legacy_names = [_variant_member_name(element, legacy=True) for element in children]
+        if legacy_names != sorted(legacy_names):
+            return True
+    elif isinstance(ch_type, (Tuple, Nested)):
+        children = ch_type.element_types
+    elif isinstance(ch_type, (Array, SimpleAggregateFunction)):
+        children = (ch_type.element_type,)
+    elif isinstance(ch_type, Map):
+        children = (ch_type.key_type, ch_type.value_type)
+    else:
+        return False
+    return any(_could_have_legacy_variant_order(element) and _legacy_variant_order_differs(element) for element in children)
+
+
+def _validate_variant_order(ch_type: ClickHouseType) -> None:
+    if ch_type._server_type_name is None and _could_have_legacy_variant_order(ch_type) and _legacy_variant_order_differs(ch_type):
+        raise NotSupportedError(
+            f"Unsupported ClickHouse type '{ch_type.name}': Variant member order differs on servers before 26.5. "
+            "Omit column_types and column_type_names, or use ClickHouse 26.5 or later."
+        )
+
+
 class Variant(ClickHouseType):
-    __slots__ = ("element_types", "_python_map", "_name_index")
+    __slots__ = ("element_types", "_insert_name", "_python_map", "_name_index")
     python_type: type | None = object
     valid_formats: str | tuple[str, ...] = "typed", "native"
     _type_args = _TypeArgs(1, None, variadic_nested=0)
 
+    @property
+    def insert_name(self) -> str:
+        return self._insert_name
+
     def __init__(self, type_def: TypeDef):
-        elements_by_name = {ch_type.name: ch_type for ch_type in (get_from_name(name) for name in type_def.values)}
-        self.element_types: list[ClickHouseType] = sorted(elements_by_name.values(), key=lambda ch_type: ch_type.name)
-        canonical_type_def = TypeDef(type_def.wrappers, type_def.keys, tuple(ch_type.name for ch_type in self.element_types))
+        elements = [get_from_name(name) for name in type_def.values]
+        server_name = _building_server_type_name.get()
+        self.element_types: list[ClickHouseType]
+        if server_name is not None:
+            self.element_types = elements
+            self._insert_name = server_name
+        else:
+            elements_by_name = {ch_type.name: ch_type for ch_type in elements}
+            members = [(_variant_member_name(ch_type), ch_type) for ch_type in elements_by_name.values()]
+            members.sort(key=lambda member: member[0])
+            self.element_types = [ch_type for _, ch_type in members]
+            name = f"Variant({', '.join(name for name, _ in members)})"
+            for wrapper in reversed(type_def.wrappers):
+                name = f"{wrapper}({name})"
+            self._insert_name = name
+        display_names = tuple(ch_type.name for ch_type in self.element_types)
+        canonical_type_def = TypeDef(type_def.wrappers, type_def.keys, display_names)
         super().__init__(canonical_type_def)
-        self._name_suffix = f"({', '.join(ch_type.name for ch_type in self.element_types)})"
+        self._name_suffix = f"({', '.join(display_names)})"
         self._build_dispatch()
 
     def _build_dispatch(self):
@@ -150,6 +257,10 @@ class Variant(ClickHouseType):
                 seen[pt] = i
         self._python_map = {pt: idx for pt, idx in seen.items() if pt not in collisions}
         self._name_index = {etype.name: i for i, etype in enumerate(self.element_types)}
+        for i, etype in enumerate(self.element_types):
+            if etype._server_type_name is not None:
+                # typed_variant uses client order for nested Variant names.
+                self._name_index.setdefault(_get_client_type(etype._server_type_name).name, i)
 
     def _resolve_disc(self, v: Any) -> tuple[int, Any]:
         if isinstance(v, TypedVariant):
@@ -202,7 +313,7 @@ class Variant(ClickHouseType):
                 e_type.write_column_data(sub_columns[ix], dest, ctx)
 
     def _data_size(self, sample: Collection) -> int:
-        if not sample:
+        if len(sample) == 0:
             return 1
         v_count = len(self.element_types)
         if v_count == 0:
@@ -284,10 +395,15 @@ def read_dynamic_prefix(_, source: ByteSource, ctx: QueryContext) -> DynamicStat
     elif struct_version != 2:
         raise DataError("Unrecognized dynamic structure version")
     num_variants = source.read_leb128()
-    variant_types = [get_from_name(source.read_leb128_str()) for _ in range(num_variants)]
-    variant_types.append(SHARED_VARIANT_TYPE)  # noqa: F821 (undefined-name)
-    # replicate the sort after appending SharedVariant
-    variant_types.sort(key=lambda t: t.name)
+    variants = []
+    for _ in range(num_variants):
+        name = source.read_leb128_str()
+        ch_type = _get_from_server_name(name)
+        variants.append((name, ch_type))
+    shared = SHARED_VARIANT_TYPE  # noqa: F821 (undefined-name)
+    variants.append((shared.name, shared))
+    variants.sort(key=lambda variant: variant[0].encode("utf-8", "surrogateescape"))
+    variant_types = [ch_type for _, ch_type in variants]
     if source.read_uint64() != 0:  # discriminator format, currently only 0 is recognized
         raise DataError("Unexpected discriminator format in Variant column prefix")
     variant_states = [e_type.read_column_prefix(source, ctx) for e_type in variant_types]

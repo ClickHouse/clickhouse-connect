@@ -320,7 +320,7 @@ class _AsyncDBAPI:
         port: int | None = None,
         *,
         interface: str | None = None,
-        secure: bool | str = False,
+        secure: bool | int | str | None = False,
         dsn: str | None = None,
         access_token: str | None = None,
         token_provider: Callable[[], str | Awaitable[str]] | None = None,

@@ -14,6 +14,8 @@ from clickhouse_connect.dbapi.cursor import Cursor
 from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
 from clickhouse_connect.driver.options import pd
 
+pytestmark = pytest.mark.http_only("HTTP wire retries")
+
 _HOP_HEADERS = {"connection", "content-length", "expect", "host", "keep-alive", "trailer", "transfer-encoding"}
 _REMOTE_CLOSE_FAULTS = ["disconnect", "progress_headers", "status_only"]
 _FAULTS = [*_REMOTE_CLOSE_FAULTS, 429, 503, 504]
@@ -142,7 +144,7 @@ class _RetryProxy(ThreadingHTTPServer):
 
 @pytest.fixture
 def retry_proxy(param_client, client_factory, test_create_client):
-    observer = test_create_client(autogenerate_session_id=False, connect_timeout=5, send_receive_timeout=5)
+    observer = test_create_client(interface="http", autogenerate_session_id=False, connect_timeout=5, send_receive_timeout=5)
     proxy = _RetryProxy(param_client.url, observer)
     thread = Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()

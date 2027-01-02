@@ -1,7 +1,10 @@
+import ssl
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
 
+import certifi
 import pytest
 
 from clickhouse_connect.driver import create_async_client, create_client
@@ -27,6 +30,14 @@ _BOOL_CASES = (
     ("n", False),
     ("no", False),
     ("off", False),
+)
+_TLS_BOOL_CASES = (
+    pytest.param(" On ", True, id="on-string"),
+    pytest.param(" FALSE ", False, id="false-string"),
+    pytest.param(1, True, id="one"),
+    pytest.param(0, False, id="zero"),
+    pytest.param(True, True, id="true"),
+    pytest.param(False, False, id="false"),
 )
 _SYNC_NUMERIC_OPTIONS = (
     "connect_timeout",
@@ -76,6 +87,122 @@ async def _create_factory_client(
             return create_client(**kwargs)
     with patch.object(AsyncClient, "_initialize", new=AsyncMock()):
         return await create_async_client(**kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_ca_cert", [False, True], ids=["system", "explicit"])
+async def test_async_https_ca_store(monkeypatch, tmp_path, use_ca_cert):
+    ca_cert = Path(__file__).resolve().parents[3] / ".docker/clickhouse/single_node_tls/certificates/ca.crt"
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    options = {"interface": "https"}
+    if use_ca_cert:
+        options["ca_cert"] = str(ca_cert)
+    client = await _create_factory_client("async", "kwargs", options)
+    try:
+        context = client._backend.connector_kwargs["ssl"]
+        expected = ssl.create_default_context(cafile=str(ca_cert) if use_ca_cert else None)
+        expected_certs = set(expected.get_ca_certs(binary_form=True))
+        assert expected_certs
+        assert set(context.get_ca_certs(binary_form=True)) == expected_certs
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("value,expected", (*_TLS_BOOL_CASES, pytest.param(None, False, id="default")))
+@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.asyncio
+async def test_secure_tls_flag(value, expected, client_kind):
+    client = await _create_factory_client(client_kind, "kwargs", {"secure": value})
+    try:
+        assert client.url == ("https://localhost:8443" if expected else "http://localhost:8123")
+    finally:
+        if client_kind == "sync":
+            client.close()
+        else:
+            await client.close()
+
+
+@pytest.mark.parametrize("value,expected", (*_TLS_BOOL_CASES, pytest.param(None, True, id="default")))
+@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.asyncio
+async def test_verify_tls_flag(value, expected, client_kind):
+    options = {"secure": True, "verify": value, "server_host_name": "localhost"}
+    client = await _create_factory_client(client_kind, "kwargs", options)
+    try:
+        if client_kind == "sync":
+            pool_options = client.http.connection_pool_kw
+            assert pool_options["cert_reqs"] == ("CERT_REQUIRED" if expected else "CERT_NONE")
+            assert pool_options.get("assert_hostname") == ("localhost" if expected else None)
+        else:
+            context = client._backend.connector_kwargs["ssl"]
+            assert context.verify_mode == (ssl.CERT_REQUIRED if expected else ssl.CERT_NONE)
+            assert context.check_hostname is expected
+    finally:
+        if client_kind == "sync":
+            client.close()
+        else:
+            await client.close()
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [(flag, value) for flag in ("secure", "verify") for value in ("required", 2, 1.0, " \t", ("on", "off"))] + [("secure", "proxy")],
+)
+@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.asyncio
+async def test_invalid_tls_flag(flag, value, client_kind):
+    options = {"interface": "https", flag: value}
+    with pytest.raises(ProgrammingError, match=flag) as caught:
+        await _create_factory_client(client_kind, "kwargs", options)
+    assert repr(value) in str(caught.value)
+
+
+@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.asyncio
+async def test_verify_proxy_defaults_tls_mode(client_kind, monkeypatch):
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", lambda *_: None)
+    options = {"secure": True, "verify": " PrOxY ", "client_cert": "test-cert.pem"}
+    client = await _create_factory_client(client_kind, "kwargs", options)
+    try:
+        if client_kind == "sync":
+            assert client.http.connection_pool_kw["cert_reqs"] == "CERT_REQUIRED"
+        else:
+            assert client._backend.connector_kwargs["ssl"].verify_mode == ssl.CERT_REQUIRED
+    finally:
+        if client_kind == "sync":
+            client.close()
+        else:
+            await client.close()
+
+
+@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.asyncio
+async def test_dsn_verify_parses_value(client_kind):
+    client = await _create_factory_client(client_kind, "dsn", {"verify": " On "}, interface="https", server_host_name="localhost")
+    try:
+        if client_kind == "sync":
+            assert client.http.connection_pool_kw["cert_reqs"] == "CERT_REQUIRED"
+        else:
+            assert client._backend.connector_kwargs["ssl"].verify_mode == ssl.CERT_REQUIRED
+    finally:
+        if client_kind == "sync":
+            client.close()
+        else:
+            await client.close()
+
+
+@pytest.mark.parametrize("client_kind", ("sync", "async"))
+@pytest.mark.asyncio
+async def test_plain_http_ignores_verify(client_kind):
+    client = await _create_factory_client(client_kind, "kwargs", {"interface": "http", "verify": "garbage"})
+    try:
+        assert client.url == "http://localhost:8123"
+    finally:
+        if client_kind == "sync":
+            client.close()
+        else:
+            await client.close()
 
 
 @pytest.mark.parametrize("value,expected", _BOOL_CASES)

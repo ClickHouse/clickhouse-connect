@@ -27,7 +27,7 @@ from clickhouse_connect.driver.binding import (
 from clickhouse_connect.driver.client import _HTTP_RESERVED_SETTING_NAMES, _HTTP_RESERVED_SETTING_PREFIXES
 from clickhouse_connect.driver.common import (
     ShowClickHouseErrors,
-    coerce_bool,
+    coerce_bool,  # noqa: F401  (compatibility re-export)
     coerce_int,
     coerce_show_clickhouse_errors,
     dict_add,
@@ -38,6 +38,7 @@ from clickhouse_connect.driver.exceptions import ProgrammingError
 from clickhouse_connect.driver.httputil import (
     ResponseSource,  # noqa: F401  (compatibility re-export)
     _close_pool_manager,
+    _normalize_tls_options,
     check_env_proxy,
     default_pool_manager,
     get_pool_manager,
@@ -90,7 +91,7 @@ class HttpClient(SyncBackendClient):
         connect_timeout: int = 10,
         send_receive_timeout: int = 300,
         client_name: str | None = None,
-        verify: bool | str = True,
+        verify: bool | int | str | None = True,
         ca_cert: str | None = None,
         client_cert: str | None = None,
         client_cert_key: str | None = None,
@@ -131,12 +132,9 @@ class HttpClient(SyncBackendClient):
         owned_pool: PoolManager | None = None
         try:
             if interface == "https":
-                if isinstance(verify, str) and verify.lower() == "proxy":
-                    verify = True
-                    tls_mode = tls_mode or "proxy"
+                verify, tls_mode = _normalize_tls_options(verify, tls_mode)
                 if not https_proxy:
                     https_proxy = check_env_proxy("https", host, port)
-                verify = coerce_bool(verify)
                 if client_cert and (tls_mode is None or tls_mode == "mutual"):
                     if not username:
                         raise ProgrammingError("username parameter is required for Mutual TLS authentication")

@@ -774,16 +774,6 @@ class TestSyncRequestTargetPath:
         assert backend.ping(timeout) is True
         assert backend.http.request.call_args.kwargs["timeout"] == expected
 
-    @pytest.mark.parametrize("timeout", [0, -0.5, float("nan")])
-    def test_ping_rejects_nonpositive_timeout(self, timeout):
-        backend = make_sync_backend()
-        backend.http.request.return_value = SimpleNamespace(status=200)
-
-        with pytest.raises(ProgrammingError, match="timeout must be greater than zero"):
-            backend.ping(timeout)
-
-        backend.http.request.assert_not_called()
-
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from clickhouse_connect import common
+from clickhouse_connect.datatypes.registry import _get_from_server_name, get_from_name
 from clickhouse_connect.driver._backend.models import ClientConfig, ServerInfo
 from clickhouse_connect.driver._backend.operations import CommandOp, Operation, QueryOp, RawQueryOp
 from clickhouse_connect.driver._backend.orchestration import (
@@ -19,11 +20,17 @@ from clickhouse_connect.driver._backend.orchestration import (
     run_async,
     run_sync,
 )
+from clickhouse_connect.driver._tcpasyncclient import TcpAsyncClient
+from clickhouse_connect.driver._tcpclient import TcpClient
 from clickhouse_connect.driver.asyncclient import AsyncClient
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.constants import PROTOCOL_VERSION_WITH_LOW_CARD
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
+from clickhouse_connect.driver.insert import InsertContext
 from clickhouse_connect.driver.models import SettingDef
+from clickhouse_connect.driver.query import QueryResult
+from clickhouse_connect.driver.summary import QuerySummary
+from clickhouse_connect.driver.types import Matrix
 from tests.helpers import run_in_new_loop
 
 PROTOCOL_RESPONSE = b"\x00" * 8 + b"\x01\x01\x05check"
@@ -77,13 +84,21 @@ class FakeAsyncExecutor:
         return response
 
 
-def _server_settings(*, writable: bool = True) -> list[dict[str, object]]:
+def _settings_result(rows: Matrix, *, typed: bool = False) -> QueryResult:
+    columns = ("name", "value", "readonly", "type") if typed else ("name", "value", "readonly")
+    result = QueryResult(rows, column_names=columns)
+    result.close()
+    return result
+
+
+def _server_settings(*, writable: bool = True) -> QueryResult:
     readonly = 0 if writable else 1
-    return [
-        {"name": "date_time_input_format", "value": "basic", "readonly": readonly},
-        {"name": "cast_string_to_dynamic_use_inference", "value": "0", "readonly": readonly},
-        {"name": "max_threads", "value": "8", "readonly": 0},
-    ]
+    columns = (
+        ("date_time_input_format", "cast_string_to_dynamic_use_inference", "max_threads"),
+        ("basic", "0", "8"),
+        (readonly, readonly, 0),
+    )
+    return QueryResult(block_gen=(block for block in (columns,)), column_names=("name", "value", "readonly"))
 
 
 def _run_both(
@@ -116,24 +131,41 @@ def test_sync_and_async_init_sequences_have_identical_operations_and_results():
     )
 
 
+def test_init_sequence_accepts_empty_settings_result():
+    result, _, _ = _run_both([("25.8.12.129", "UTC"), QueryResult([]), PROTOCOL_RESPONSE])
+
+    assert result.server_info.settings == {}
+    assert result.client_setting_writes == ()
+
+
 def test_init_sequence_can_read_setting_types():
     config = ClientConfig(probe_http_protocol=False, include_setting_types=True)
-    rows = [
-        {"name": "max_threads", "value": "8", "readonly": 0, "type": "MaxThreads"},
-        {"name": "SQL_profile_79", "value": "value", "readonly": 0, "type": "Custom"},
-    ]
-    responses = [("25.8.12.129", "UTC"), rows]
+    settings = _settings_result([("max_threads", "8", 0, "MaxThreads"), ("SQL_profile_79", "value", 0, "Custom")], typed=True)
+    responses = [("25.8.12.129", "UTC"), settings]
     result, sync_backend, async_backend = _run_both(responses, config)
 
     typed_settings_op = QueryOp("SELECT name, value, readonly, type FROM system.settings LIMIT 10000")
     assert sync_backend.operations == async_backend.operations == [VERSION_OP, typed_settings_op]
     assert result.builtin_settings == frozenset({"max_threads"})
 
-    invalid_responses = [responses[0], [{**rows[0], "type": None}]]
+    invalid_responses = [responses[0], _settings_result([("max_threads", "8", 0, None)], typed=True)]
     with pytest.raises(OperationalError, match="Unexpected row in server settings query"):
         run_sync(init_sequence(config), FakeSyncExecutor(invalid_responses).execute)
     with pytest.raises(OperationalError, match="Unexpected row in server settings query"):
         run_in_new_loop(run_async(init_sequence(config), FakeAsyncExecutor(invalid_responses).execute))
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ([{"name": "max_threads", "value": "8", "readonly": 0}], "Unexpected response to server settings query"),
+        (QueryResult(column_names=("name", "value")), "Unexpected row in server settings query: missing column 'readonly'"),
+        (_settings_result([("max_threads", 8, 0)]), "Unexpected row in server settings query"),
+    ],
+)
+def test_init_sequence_rejects_invalid_settings_result(settings, message):
+    with pytest.raises(OperationalError, match=message):
+        run_sync(init_sequence(ClientConfig()), FakeSyncExecutor([("25.8.12.129", "UTC"), settings]).execute)
 
 
 def test_unresolvable_server_timezone_falls_back_to_utc():
@@ -245,6 +277,54 @@ def test_insert_context_sequence_describes_table_identically(column_names):
 
 
 @pytest.mark.parametrize(
+    ("client_class", "method"),
+    [
+        pytest.param(TcpClient, "insert", id="insert"),
+        pytest.param(TcpClient, "insert_df", id="insert-df"),
+        pytest.param(TcpAsyncClient, "insert", id="async-insert"),
+    ],
+)
+@pytest.mark.parametrize("input_kind", ["describe", "column_types", "column_type_names", "context"])
+def test_public_insert_fresh_schema(monkeypatch, client_class, method, input_kind):
+    client = client_class.__new__(client_class)
+    client.server_tz = timezone.utc
+    expected_fresh = input_kind == "describe"
+    responses = [_describe_rows()] if expected_fresh else []
+    fresh_flags = []
+
+    def record_insert(context):
+        fresh_flags.append(context._fresh_insert_schema)
+        return QuerySummary()
+
+    is_async = client_class is TcpAsyncClient
+    executor = FakeAsyncExecutor(responses) if is_async else FakeSyncExecutor(responses)
+    data_insert = AsyncMock(side_effect=record_insert) if is_async else Mock(side_effect=record_insert)
+    monkeypatch.setattr(client, "_execute_operation", executor.execute)
+    monkeypatch.setattr(client, "data_insert", data_insert)
+
+    kwargs = {}
+    if input_kind == "context":
+        kwargs["context"] = InsertContext("target_table", ["user_id"], [get_from_name("UInt32")])
+    else:
+        kwargs.update(table="target_table", column_names=["user_id"])
+        if input_kind == "column_types":
+            kwargs["column_types"] = [get_from_name("UInt32")]
+        elif input_kind == "column_type_names":
+            kwargs["column_type_names"] = ["UInt32"]
+
+    if method == "insert_df":
+        pd = pytest.importorskip("pandas")
+        client.insert_df(df=pd.DataFrame({"user_id": [13]}), **kwargs)
+    elif is_async:
+        run_in_new_loop(client.insert(data=[[13]], **kwargs))
+    else:
+        client.insert(data=[[13]], **kwargs)
+
+    assert fresh_flags == [expected_fresh]
+    assert data_insert.call_args.args[0]._fresh_insert_schema is False
+
+
+@pytest.mark.parametrize(
     "settings,describe_settings",
     [
         (None, {"query_id": ""}),
@@ -292,6 +372,19 @@ def test_insert_context_sequence_skips_describe_with_explicit_types():
     assert backend.operations == []
     assert context.table == "`db2`.`target_table`"
     assert [t.name for t in context.column_types] == ["UInt32"]
+
+
+def test_insert_context_sequence_treats_supplied_variant_as_explicit():
+    backend = FakeSyncExecutor([])
+    type_name = "Variant(Tuple(a UInt8), Tuple(values String))"
+    server_type = _get_from_server_name(type_name)
+    context = run_sync(
+        insert_context_sequence("target_table", column_names=["v"], column_types=[server_type]),
+        backend.execute,
+    )
+
+    assert backend.operations == []
+    assert context.column_types[0] is get_from_name(type_name)
 
 
 def test_insert_context_sequence_rejects_unknown_column():

@@ -9,12 +9,12 @@ from clickhouse_connect.driver.binding import quote_identifier
 
 
 @pytest.fixture
-def reflection_connection(client_mode, call, test_engine):
+def reflection_connection(client_mode, call, test_engine, test_async_url):
     if client_mode == "async":
         pytest.importorskip("sqlalchemy", minversion="2.0.44")
         from sqlalchemy.ext.asyncio import create_async_engine
 
-        engine = create_async_engine(test_engine.url.set(drivername="clickhousedb+async"))
+        engine = create_async_engine(test_async_url)
     else:
         engine = sa.create_engine(test_engine.url)
     connection = call(engine.connect)

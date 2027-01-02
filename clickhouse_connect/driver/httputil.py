@@ -13,20 +13,20 @@ from collections.abc import Callable, Generator
 from typing import Any
 
 import certifi
-import urllib3
+import urllib3  # noqa: F401  (compatibility re-export)
 from urllib3.exceptions import HTTPError
 from urllib3.poolmanager import PoolManager, ProxyManager
 from urllib3.response import HTTPResponse
 
 from clickhouse_connect import common
-from clickhouse_connect.driver.common import coerce_bool
+from clickhouse_connect.driver.common import (
+    _parse_bool_option,
+    coerce_bool,  # noqa: F401  (compatibility re-export)
+)
 from clickhouse_connect.driver.compression import _lz4_decompressor, _zstd_decompress, _zstd_decompressor, _ZstdError
 from clickhouse_connect.driver.exceptions import OperationalError, ProgrammingError
 
 logger = logging.getLogger(__name__)
-
-# We disable this warning.  Verify must be explicitly set to false, so we assume the user knows what they're doing
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # Increase this number just to be safe when ClickHouse is returning progress headers
 http.client._MAXHEADERS = 10000  # type: ignore[attr-defined]
@@ -71,25 +71,26 @@ def resolve_ca_cert(ca_cert: str | None) -> str | None:
     return ca_cert
 
 
-def _normalize_tls_options(verify: bool | str, tls_mode: str | None) -> tuple[bool | str, str | None]:
-    if isinstance(verify, str) and verify.lower() == "proxy":
+def _normalize_tls_options(verify: bool | int | str | None, tls_mode: str | None) -> tuple[bool, str | None]:
+    if isinstance(verify, str) and verify.strip().lower() == "proxy":
         return True, tls_mode or "proxy"
-    return verify, tls_mode
+    return _parse_bool_option("verify", verify, default=True), tls_mode
 
 
 def _create_ssl_context(
-    verify: bool | str,
+    verify: bool | int | str | None,
     ca_cert: str | None,
     client_cert: str | None,
     client_cert_key: str | None,
 ) -> ssl.SSLContext:
-    context = ssl.create_default_context()
-    ssl_verify = verify if isinstance(verify, bool) else coerce_bool(verify)
-    if not ssl_verify:
+    verify = _parse_bool_option("verify", verify, default=True)
+    if verify and ca_cert:
+        context = ssl.create_default_context(cafile=resolve_ca_cert(ca_cert))
+    else:
+        context = ssl.create_default_context()
+    if not verify:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-    elif ca_cert:
-        context.load_verify_locations(resolve_ca_cert(ca_cert))
     if client_cert:
         context.load_cert_chain(client_cert, client_cert_key)
     return context

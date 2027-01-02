@@ -158,6 +158,7 @@ class QueryContext(BaseQueryContext):
         self.response_tz: tzinfo | None = None
         self.block_info = False
         self.protocol_revision = 0
+        self._tcp_decode_blocks = False
         # Marks driver-internal metadata queries, which always decode with the Python codec
         self.internal = False
         self.as_pandas = as_pandas

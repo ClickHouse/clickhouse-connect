@@ -18,6 +18,7 @@ from clickhouse_connect.cc_sqlalchemy._schema import canonical_schema_kwargs
 from clickhouse_connect.cc_sqlalchemy.alembic.operations import _AddClickHouseProjectionOp, _DropClickHouseProjectionOp
 from clickhouse_connect.cc_sqlalchemy.ddl.projection import ClickHouseProjection, projection_definition, table_projections
 from clickhouse_connect.cc_sqlalchemy.inspector import (
+    _CATALOG_LIMIT,
     _database_name,
     _get_clickhouse_projection_catalog,
     _ProjectionCatalogEntry,
@@ -29,9 +30,10 @@ from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_CLOSE_PAREN,
     _SQL_TOKEN_INVALID,
     _SQL_TOKEN_OPEN_PAREN,
-    _SQL_TOKEN_TRIVIA,
     _SQL_TOKEN_WORD,
+    _SQL_TRIVIA,
     _next_sql_token,
+    _SqlScanState,
 )
 
 logger: logging.Logger = logging.getLogger("alembic.autogenerate.compare.clickhouse_projections")
@@ -135,7 +137,10 @@ def _function_names(context: AutogenContext) -> tuple[dict[str, str], dict[str, 
         aggregate: dict[str, str] = {}
         rows = context.connection.execute(
             with_internal_query_formats(
-                text("SELECT name, toString(is_aggregate) AS is_aggregate, alias_to FROM system.functions WHERE case_insensitive = 1")
+                text(
+                    "SELECT name, toString(is_aggregate) AS is_aggregate, alias_to FROM system.functions WHERE case_insensitive = 1"
+                    + _CATALOG_LIMIT
+                )
             )
         )
         for row in rows:
@@ -155,11 +160,12 @@ def _normalize_function_names(query: str, names: tuple[dict[str, str], dict[str,
     index = 0
     previous: tuple[int, int, int] | None = None
     qualified = False
+    scan_state = _SqlScanState({})
     while index < len(query):
-        kind, end = _next_sql_token(query, index, {})
+        kind, end = _next_sql_token(query, index, scan_state)
         if kind == _SQL_TOKEN_INVALID:
             raise ValueError("Cannot tokenize the server's formatted projection definition")
-        if kind == _SQL_TOKEN_TRIVIA:
+        if kind in _SQL_TRIVIA:
             index = end
             continue
         if kind == _SQL_TOKEN_OPEN_PAREN and previous is not None and previous[0] == _SQL_TOKEN_WORD and not qualified:
@@ -183,8 +189,9 @@ def _projection_body(formatted: str) -> tuple[list[str], str]:
     depth = 0
     start = stop = None
     index = 0
+    scan_state = _SqlScanState({})
     while index < len(formatted):
-        kind, end = _next_sql_token(formatted, index, {})
+        kind, end = _next_sql_token(formatted, index, scan_state)
         if kind == _SQL_TOKEN_INVALID:
             raise ValueError("Cannot tokenize the server's formatted projection definition")
         if kind == _SQL_TOKEN_OPEN_PAREN:

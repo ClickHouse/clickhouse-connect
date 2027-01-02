@@ -1,3 +1,4 @@
+import secrets
 import time
 import uuid
 
@@ -13,6 +14,7 @@ from clickhouse_connect.driver.binding import quote_identifier
 
 # ruff: noqa: F811
 from tests.integration_tests.conftest import TEST_DATABASE_PREFIX
+from tests.integration_tests.test_sqlalchemy.conftest import skip_if_sql_security_none_denied
 from tests.integration_tests.test_sqlalchemy.test_alembic import ch_name  # noqa: F401
 from tests.integration_tests.test_sqlalchemy.test_skip_indexes import run_sqlalchemy  # noqa: F401
 
@@ -94,7 +96,8 @@ def test_view_sql_security(run_sqlalchemy, ch_name, test_db, mode):
         migration = Operations(MigrationContext.configure(connection))
         catalog = sa.text("SELECT create_table_query FROM system.tables WHERE database = :db AND name = :name")
         params = {"db": test_db, "name": name}
-        migration.create_clickhouse_view(name, "SELECT 13 AS id", schema=test_db, columns=[sa.Column("id", UInt32)], sql_security=mode)
+        with skip_if_sql_security_none_denied(mode):
+            migration.create_clickhouse_view(name, "SELECT 13 AS id", schema=test_db, columns=[sa.Column("id", UInt32)], sql_security=mode)
         stored = connection.execute(catalog, params).scalar_one()
         assert "`id` UInt32" in stored and f"SQL SECURITY {mode}" in stored
         migration.modify_clickhouse_view_sql_security(name, definer="CURRENT_USER", schema=test_db)
@@ -113,7 +116,8 @@ def test_named_view_definer(run_sqlalchemy, ch_name, test_db):
 
     def workflow(connection):
         try:
-            connection.exec_driver_sql(f"CREATE USER {quoted} HOST NONE")
+            password = f"Test9!{secrets.token_hex(16)}"
+            connection.exec_driver_sql(f"CREATE USER {quoted} IDENTIFIED WITH sha256_password BY '{password}' HOST NONE")
         except DatabaseError as exc:
             if exc.orig.name in {"ACCESS_DENIED", "ACCESS_STORAGE_READONLY", "ACCESS_STORAGE_FOR_INSERTION_NOT_FOUND"}:
                 pytest.skip("Cannot create a temporary ClickHouse user")

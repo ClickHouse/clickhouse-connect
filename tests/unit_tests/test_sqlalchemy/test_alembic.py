@@ -15,7 +15,7 @@ from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.schema import CreateTable
 
 from clickhouse_connect import cc_sqlalchemy
-from clickhouse_connect.cc_sqlalchemy import engines, types
+from clickhouse_connect.cc_sqlalchemy import ClickHouseFunction, ClickHouseMaterializedView, ClickHouseView, engines, types
 from clickhouse_connect.cc_sqlalchemy.alembic import (
     ClickHouseImpl,
     ClickHouseIndex,
@@ -46,7 +46,7 @@ from clickhouse_connect.cc_sqlalchemy.alembic.operations import (
     _ReloadClickHouseDictionaryOp,
     _ResetClickHouseTableSettingsOp,
 )
-from clickhouse_connect.cc_sqlalchemy.alembic.utils import make_include_object
+from clickhouse_connect.cc_sqlalchemy.alembic.utils import make_include_name, make_include_object
 from clickhouse_connect.cc_sqlalchemy.datatypes.base import sqla_type_from_name
 from clickhouse_connect.cc_sqlalchemy.ddl.dictionary import Dictionary
 from clickhouse_connect.cc_sqlalchemy.ddl.tableengine import (
@@ -928,6 +928,43 @@ def test_utils_factories():
     assert filter_fn(t_sys, "query_log", "table", False, None) is False
 
 
+def test_include_filters_can_keep_tables_with_mv_suffix():
+    table = Table("daily_mv", MetaData())
+    assert make_include_name()(table.name, "table", {}) is False
+    assert make_include_name(exclude_mv_pattern=None)(table.name, "table", {}) is True
+    assert make_include_object()(table, table.name, "table", True, None) is False
+    assert make_include_object(exclude_mv_pattern=None)(table, table.name, "table", True, None) is True
+
+
+@pytest.mark.parametrize(
+    "kind,entity_type,options",
+    [
+        ("view", ClickHouseView, {}),
+        ("materialized_view", ClickHouseMaterializedView, {"engine": "Memory"}),
+    ],
+)
+def test_include_filters_scope_views_by_database(kind, entity_type, options):
+    schemas = frozenset({"analytics"})
+    name = "rollup_mv"
+    name_filter = make_include_name(include_schemas=schemas, default_schema="analytics")
+    object_filter = make_include_object(include_schemas=schemas, exclude_tables=frozenset({name}))
+    empty_name_filter = make_include_name(include_schemas=frozenset())
+    empty_object_filter = make_include_object(include_schemas=frozenset())
+    for schema, included in ((None, True), ("analytics", True), ("outside", False)):
+        entity = entity_type(name, "SELECT 13 AS n", schema=schema, **options)
+        assert name_filter(name, kind, {"schema_name": schema}) is included
+        assert object_filter(entity, name, kind, True, None) is included
+        assert empty_name_filter(name, kind, {"schema_name": schema}) is False
+        assert empty_object_filter(entity, name, kind, True, None) is True
+
+
+def test_include_filters_do_not_scope_global_functions():
+    schemas = frozenset({"analytics"})
+    function = ClickHouseFunction("score_mv", "n -> n + 13")
+    assert make_include_name(include_schemas=schemas)(function.name, "function", {}) is True
+    assert make_include_object(include_schemas=schemas)(function, function.name, "function", False, None) is True
+
+
 def test_alembic_impl_version_table_sql():
     buffer = StringIO()
     impl = ClickHouseImpl(ClickHouseDialect(), None, True, False, buffer, {})
@@ -1189,12 +1226,15 @@ def test_alembic_public_exports():
         "ResetClickHouseTableSettingsOp",
         "CreateClickHouseViewOp",
         "DropClickHouseViewOp",
+        "CreateClickHouseDatabaseOp",
         "CreateClickHouseFunctionOp",
+        "DropClickHouseDatabaseOp",
         "DropClickHouseFunctionOp",
         "CreateClickHouseMaterializedViewOp",
         "DropClickHouseMaterializedViewOp",
         "ModifyClickHouseMaterializedViewRefreshOp",
         "ModifyClickHouseMaterializedViewQueryOp",
+        "ModifyClickHouseDatabaseCommentOp",
         "ModifyClickHouseViewSQLSecurityOp",
         "CreateClickHouseDictionaryOp",
         "DropClickHouseDictionaryOp",
@@ -1203,7 +1243,9 @@ def test_alembic_public_exports():
         "COMPARE_INDEXES_OPT",
         "COMPARE_PROJECTIONS_OPT",
         "COMPARE_ENTITIES_OPT",
+        "DROP_UNDECLARED_DATABASES_OPT",
         "DROP_UNDECLARED_FUNCTIONS_OPT",
+        "DROP_UNDECLARED_MATERIALIZED_VIEWS_OPT",
         "DROP_UNDECLARED_VIEWS_OPT",
         "ENTITY_SCRATCH_VIEWS_OPT",
         "EntityComparisonError",
@@ -1219,15 +1261,19 @@ def test_alembic_public_exports():
         "ClickHouseIndex",
         "ClickHouseProjection",
         "ClickHouseRefresh",
+        "ClickHouseDatabase",
         "ClickHouseEntity",
         "ClickHouseFunction",
+        "ClickHouseMaterializedView",
         "ClickHouseView",
         "register_entities",
         "TableOptionDrift",
         "UnsupportedTableChangeError",
     }
-    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 24
+    assert len([name for name in ch_alembic.__all__ if name.endswith("Op")]) == 27
+    assert cc_sqlalchemy.ClickHouseDatabase is ch_alembic.ClickHouseDatabase
     assert cc_sqlalchemy.ClickHouseRefresh is ch_alembic.ClickHouseRefresh
+    assert cc_sqlalchemy.ClickHouseMaterializedView is ch_alembic.ClickHouseMaterializedView
 
 
 def test_positional_engine_autogenerate_render():

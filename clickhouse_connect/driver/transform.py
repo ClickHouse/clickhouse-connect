@@ -101,7 +101,7 @@ class NativeTransform:
                     if block_num == 0:
                         disp_name = renamer(orig_name) if renamer is not None else orig_name
                         names.append(disp_name)
-                        col_type = registry.get_from_name(type_name)
+                        col_type = registry._get_from_server_name(type_name)
                         col_types.append(col_type)
                     else:
                         col_type = col_types[col_num]

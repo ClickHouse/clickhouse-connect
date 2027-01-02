@@ -11,8 +11,9 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Context, Decimal, localcontext
+from functools import partial
 from math import copysign, isfinite
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import uuid4
 
 from clickhouse_connect import common
@@ -26,14 +27,15 @@ from clickhouse_connect.datatypes.special import SimpleAggregateFunction
 from clickhouse_connect.driver._backend.models import QueryRuntime
 from clickhouse_connect.driver.binding import (
     _SQL_TOKEN_CLOSE_PAREN,
+    _SQL_TOKEN_INVALID,
     _SQL_TOKEN_OPEN_PAREN,
-    _SQL_TOKEN_OTHER,
+    _SQL_TOKEN_QUOTED_IDENTIFIER,
     _SQL_TOKEN_SEMICOLON,
-    _SQL_TOKEN_TRIVIA,
     _SQL_TOKEN_WORD,
+    _SQL_TRIVIA,
     _format_identifier,
-    _heredoc_start_re,
     _next_sql_token,
+    _SqlScanState,
     external_bind_re,
     format_str,
 )
@@ -48,7 +50,7 @@ from clickhouse_connect.driver.exceptions import (
     StreamFailureError,
 )
 from clickhouse_connect.driver.query import QueryContext, QueryResult
-from clickhouse_connect.driver.rustcodec import _ch_core_module
+from clickhouse_connect.driver.rustcodec import _ch_core_module, _core_supports_tcp_blocks
 from clickhouse_connect.driver.transform import format_stream_error
 
 if TYPE_CHECKING:
@@ -79,9 +81,18 @@ _CLIENT_SET_EXCLUSIONS = TCP_TRANSPORT_SETTINGS | {"readonly"}
 _PROGRESS_KEYS = ("read_rows", "read_bytes", "total_rows_to_read", "written_rows", "written_bytes", "elapsed_ns")
 _PROTOCOL_REVISION = 54460
 _BLOCK_INFO_SIZE = 8
+_BLOCK_COUNT_PREFIX_SIZE = _BLOCK_INFO_SIZE + 2 * 10  # Two UInt64 varints.
 _BINARY_TYPE_SETTING = "output_format_native_encode_types_in_binary_format"
 _NETWORK_COMPRESSION_METHOD = "network_compression_method"
-_DataBlock = tuple[bytes, ByteArraySource, int, int]
+
+
+class _TcpBlock(Protocol):
+    def __len__(self) -> int: ...
+
+    def __bytes__(self) -> bytes: ...
+
+
+_DataBlock = tuple[bytes | _TcpBlock, ByteArraySource | None, int, int]
 _WireSetting = tuple[str, str, Literal["important", "custom"]]
 _TSV_ESCAPES = (
     (b"\\", b"\\\\"),
@@ -139,6 +150,7 @@ class _Exchange:
     response_started: bool = False
     data_seen: bool = False
     summary: dict[str, str] = field(default_factory=dict)
+    retire: bool = False
 
 
 def _unsupported(feature: str) -> NotSupportedError:
@@ -162,9 +174,10 @@ def _use_target(sql: str, parameters: list[tuple[str, str]]) -> _UseTarget | Non
     start = 0
     use_statement = False
     target = None
+    scan_state = _SqlScanState({})
     while start < len(sql):
-        token, end = _next_sql_token(sql, start, {})
-        if token != _SQL_TOKEN_TRIVIA:
+        token, end = _next_sql_token(sql, start, scan_state)
+        if token not in _SQL_TRIVIA:
             text = sql[start:end]
             if use_statement:
                 if token == _SQL_TOKEN_SEMICOLON:
@@ -200,16 +213,16 @@ def _output_clause(sql: str) -> str | None:
     tokens: list[tuple[int, str]] = []
     depth = 0
     start = 0
-    heredoc_ends = {match.group(1): match.start() for match in _heredoc_start_re.finditer(sql)} if "$" in sql else {}
+    scan_state = _SqlScanState()
     while start < len(sql):
-        token, end = _next_sql_token(sql, start, heredoc_ends)
+        token, end = _next_sql_token(sql, start, scan_state)
         if token == _SQL_TOKEN_SEMICOLON:
             break
         if token == _SQL_TOKEN_OPEN_PAREN:
             depth += 1
         elif token == _SQL_TOKEN_CLOSE_PAREN:
             depth -= 1
-        if token != _SQL_TOKEN_TRIVIA and depth == 0:
+        if token not in _SQL_TRIVIA and depth == 0:
             tokens.append((token, sql[start:end].upper() if token == _SQL_TOKEN_WORD else sql[start:end]))
         start = end
     check_format = bool(tokens) and tokens[0][1] not in _NO_RESULT_STATEMENTS
@@ -221,14 +234,14 @@ def _output_clause(sql: str) -> str | None:
             word == "INTO"
             and len(following) == 2
             and following[0] == (_SQL_TOKEN_WORD, "OUTFILE")
-            and following[1][0] == _SQL_TOKEN_OTHER
+            and following[1][0] != _SQL_TOKEN_INVALID
             and following[1][1][0] in "'$"
         ):
             return "INTO OUTFILE"
         if word != "FORMAT" or not check_format or not index or not following:
             continue
         next_token, next_text = following[0]
-        if next_token != _SQL_TOKEN_WORD and not (next_token == _SQL_TOKEN_OTHER and next_text[0] in '"`'):
+        if next_token != _SQL_TOKEN_WORD and not (next_token == _SQL_TOKEN_QUOTED_IDENTIFIER and next_text[0] in '"`'):
             continue
         if len(following) == 2 and following[1] != (_SQL_TOKEN_WORD, "SETTINGS"):
             continue
@@ -247,10 +260,16 @@ def _output_clause(sql: str) -> str | None:
     return None
 
 
-def _block_counts(block: bytes) -> tuple[ByteArraySource, int, int]:
-    source = ByteArraySource(block)
+def _block_counts(block: Any) -> tuple[ByteArraySource | None, int, int]:
+    source = ByteArraySource(bytes(memoryview(block)[:_BLOCK_COUNT_PREFIX_SIZE]))
     source.pos = _BLOCK_INFO_SIZE
-    return source, source.read_leb128(), source.read_leb128()
+    column_count = source.read_leb128()
+    row_count = source.read_leb128()
+    header = None
+    if not row_count and column_count:
+        header = ByteArraySource(bytes(block))
+        header.pos = source.pos
+    return header, column_count, row_count
 
 
 def _float_text(value: float, single: bool) -> str:
@@ -409,30 +428,38 @@ def render_command(result: QueryResult) -> bytes:
 
 def engine_factory() -> Callable[..., Any]:
     core = _ch_core_module()
-    if core is None or getattr(core, "TCP_API_VERSION", None) != 1:
+    if core is None or getattr(core, "TCP_API_VERSION", None) != 1 or not _core_supports_tcp_blocks(core):
         raise ImportError('The TCP interface requires clickhouse-connect-core 0.3.0 or later. Run pip install "clickhouse-connect[tcp]".')
-    return core.TcpConnection
+    return partial(core.TcpConnection, owned_blocks=True)
 
 
-def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | None]:
-    """Resolve the compress option to (compression enabled, requested response method)."""
+def negotiate_tcp_compression(compress: bool | str | None) -> tuple[bool, str | None, bool]:
+    """Resolve compression to (enabled, response method, explicit method)."""
     if compress in ("lz4", "zstd"):
-        return True, compress.upper()
+        return True, compress.upper(), True
     if coerce_bool(compress):
-        return True, None
+        return True, "ZSTD", False
     if not compress or compress in ("False", "false", "0"):
-        return False, None
+        return False, None, False
     raise ProgrammingError(f"Unsupported TCP compression method {compress!r}. Supported methods: lz4, zstd")
 
 
-def pin_tcp_response_method(client: Client, response_method: str | None, logger: logging.Logger) -> None:
+def tcp_response_method_override(client: Client, response_method: str | None, logger: logging.Logger, *, explicit: bool) -> str | None:
     name = _NETWORK_COMPRESSION_METHOD
     setting = client.server_settings.get(name)
     if response_method and name not in (client._initial_settings or {}) and (setting is None or setting.value.upper() != response_method):
         if client._setting_status(name).is_writable:
-            client.set_client_setting(name, response_method)
-        else:
-            logger.warning("Cannot select %s for TCP responses. The server controls network_compression_method.", response_method)
+            return response_method
+        logger.log(
+            logging.WARNING if explicit else logging.DEBUG,
+            "Cannot select %s for TCP responses. The server controls network_compression_method.",
+            response_method,
+        )
+    return None
+
+
+def is_compression_setting_rejection(error: DatabaseError) -> bool:
+    return type(error) is DatabaseError and error.code in (164, 452)  # READONLY, SETTING_CONSTRAINT_VIOLATION
 
 
 def socket_read_state(data: bytes | None) -> Literal["dead", "alive", "pending"]:
@@ -456,10 +483,18 @@ def response_timezone(conn: ConnectionState, settings: list[_WireSetting]) -> st
     return session_timezone or conn.timezone
 
 
-def client_hello(client_name: str | None, username: str, password: str, quota_key: str, *, compression: bool) -> dict[str, str | int]:
+def client_hello(
+    client_name: str | None,
+    username: str,
+    password: str,
+    quota_key: str,
+    *,
+    compression: bool,
+    mode: Literal["sync", "async"] = "sync",
+) -> dict[str, str | int]:
     major, minor, *_ = common.version().split(".")
     hello: dict[str, str | int] = {
-        "client_name": common.build_client_name(client_name),
+        "client_name": common.build_client_name(client_name, mode=mode, protocol="tcp"),
         "user": username,
         "password": password,
         "database": "",
@@ -488,6 +523,16 @@ def apply_server_hello(conn: ConnectionState, payload: Mapping[str, Any]) -> Non
         raise OperationalError(f"The TCP interface requires protocol revision {_PROTOCOL_REVISION}, got {revision}")
     conn.revision = revision
     conn.timezone = payload["timezone"] or None
+
+
+def reusable_after_exception(conn: ConnectionState, parameters: list[tuple[str, str]] | None, builtin_settings: frozenset[str]) -> bool:
+    if not conn.engine.reusable:
+        return False
+    if not parameters or not any(name in builtin_settings for name, _ in parameters):
+        return True
+    # Before 26.7, parsing a parameter as a setting can leave the terminator unread.
+    hello = conn.engine.server_hello
+    return (hello["version_major"], hello["version_minor"]) >= (26, 7)
 
 
 def server_error(payload: Any, show_clickhouse_errors: ShowClickHouseErrors, *, streaming: bool = False) -> DatabaseError:

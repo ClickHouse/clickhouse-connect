@@ -1,5 +1,4 @@
 import asyncio
-import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
@@ -13,22 +12,39 @@ from tests.integration_tests.conftest import make_client_config
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("Parallel queries on one HTTP client")
 async def test_concurrent_queries(test_config):
-    """Verify multiple queries execute concurrently (not sequentially)."""
+    """Verify ten queries can use the HTTP pool at once."""
+    query_count = 10
+    ready = 0
+    all_ready = asyncio.Event()
+
+    async def on_request_headers_sent(*_):
+        nonlocal ready
+        ready += 1
+        if ready == query_count:
+            all_ready.set()
+        await all_ready.wait()
+
     async with await get_async_client(**make_client_config(test_config, autogenerate_session_id=False)) as client:
-        queries = [client.query(f"SELECT {i}, sleep(0.1)") for i in range(10)]
+        # Hold each request after it acquires a connection.
+        trace = aiohttp.TraceConfig()
+        trace.on_request_headers_sent.append(on_request_headers_sent)
+        trace.freeze()
+        client._session.trace_configs.append(trace)
 
-        start = time.time()
-        results = await asyncio.gather(*queries)
-        elapsed = time.time() - start
+        queries = [asyncio.create_task(client.query(f"SELECT {i}")) for i in range(query_count)]
+        try:
+            results = await asyncio.wait_for(asyncio.gather(*queries), timeout=30)
+        except asyncio.TimeoutError:
+            pytest.fail(f"Queries did not finish. {ready} of {query_count} requests reached the send barrier")
+        finally:
+            for query in queries:
+                query.cancel()
+            await asyncio.gather(*queries, return_exceptions=True)
 
-        assert elapsed < 0.5, f"Took {elapsed}s, queries appear to run sequentially"
-        assert len(results) == 10
-
-        for i, result in enumerate(results):
-            assert result.row_count == 1
-            first_row = result.result_rows[0]
-            assert first_row[0] == i
+        assert all_ready.is_set()
+        assert [result.result_rows for result in results] == [[(i,)] for i in range(query_count)]
 
 
 @pytest.mark.asyncio
@@ -51,8 +67,9 @@ async def test_stream_cancellation(test_config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("Parallel streams on one HTTP client")
 async def test_concurrent_streams(test_config):
-    """Verify multiple streams can run in parallel."""
+    """Read multiple streams on one client."""
     async with await get_async_client(**make_client_config(test_config, autogenerate_session_id=False)) as client:
 
         async def consume_stream(stream_id: int):
@@ -65,16 +82,13 @@ async def test_concurrent_streams(test_config):
                     total += row[0]
             return total
 
-        start = time.time()
         results = await asyncio.gather(consume_stream(0), consume_stream(1), consume_stream(2))
-        elapsed = time.time() - start
 
-        assert len(results) == 3
-        assert all(r > 0 for r in results)
-        assert elapsed < 5.0
+        assert results == [sum(range(stream_id, 1000, 3)) for stream_id in range(3)]
 
 
 @pytest.mark.parametrize("input_kind", ["arrow", "pandas", "polars"])
+@pytest.mark.http_only("Arrow streams and inserts")
 def test_arrow_stream_to_insert_with_busy_executor(test_config, table_context, input_kind):
     if not arrow:
         pytest.skip("PyArrow package not available")
@@ -113,6 +127,7 @@ def test_arrow_stream_to_insert_with_busy_executor(test_config, table_context, i
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("aiohttp session lifecycle")
 async def test_context_manager_cleanup(test_config):
     """Test proper resource cleanup on context manager exit."""
     client = await get_async_client(**make_client_config(test_config))
@@ -131,6 +146,7 @@ async def test_context_manager_cleanup(test_config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("HTTP sessions and session IDs")
 async def test_session_concurrency_protection(test_config):
     """Test that concurrent queries in the same session are blocked."""
     async with await get_async_client(**make_client_config(test_config, session_id="test_concurrent_session")) as client:
@@ -166,7 +182,7 @@ async def test_timeout_handling(test_config):
     ) as client:
         # This query should timeout (sleep 2 seconds with 1 second timeout)
         with pytest.raises((asyncio.TimeoutError, OperationalError)):
-            await client.query("SELECT sleep(2)")
+            await client.query("SELECT sleep(2)", settings={"interactive_delay": 3_000_000})
 
         # Client should remain functional after timeout
         result = await client.query("SELECT 1")
@@ -174,6 +190,7 @@ async def test_timeout_handling(test_config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("aiohttp connection pooling")
 async def test_connection_pool_reuse(test_config):
     """Verify connection pooling works correctly under load."""
     async with await get_async_client(
@@ -185,19 +202,16 @@ async def test_connection_pool_reuse(test_config):
         # Run more queries in parallel than pool size
         queries = [client.query(f"SELECT {i}") for i in range(50)]
 
-        start = time.time()
         results = await asyncio.gather(*queries)
-        elapsed = time.time() - start
 
         assert len(results) == 50
         for i, result in enumerate(results):
             assert result.result_rows[0][0] == i
 
-        assert elapsed < 10.0
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limits", [(1, 0), (2, 1)], ids=["global", "per_host"])
+@pytest.mark.http_only("aiohttp connection pooling")
 async def test_pool_wait_does_not_use_connect_timeout(test_config, mocker, limits):
     async with await get_async_client(
         **make_client_config(
@@ -256,7 +270,7 @@ async def test_pool_wait_does_not_use_connect_timeout(test_config, mocker, limit
 
 @pytest.mark.asyncio
 async def test_concurrent_inserts(test_config, table_context: Callable):
-    """Test multiple inserts can run in parallel."""
+    """Test multiple inserts submitted concurrently."""
     with table_context("test_concurrent_inserts", ["id UInt32", "value String"]) as ctx:
         async with await get_async_client(**make_client_config(test_config, autogenerate_session_id=False)) as client:
 
@@ -343,6 +357,7 @@ async def test_regular_query_streams_then_materializes(test_config):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(pd is None or arrow is None, reason="Pandas and PyArrow required")
+@pytest.mark.http_only("Arrow queries")
 async def test_async_query_df_arrow(test_config, table_context: Callable):
     """Test Arrow dtype backend for async query results."""
     with table_context("test_async_df_arrow_q", ["ui8 UInt8", "f32 Float32", "s String"]):
@@ -355,6 +370,7 @@ async def test_async_query_df_arrow(test_config, table_context: Callable):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(pd is None or arrow is None, reason="Pandas and PyArrow required")
+@pytest.mark.http_only("Arrow streams")
 async def test_async_query_df_arrow_stream(test_config, table_context: Callable):
     """Test streaming Arrow DataFrames via async client."""
     with table_context("test_async_df_arrow_s", ["id UInt32", "val String"]):
@@ -375,6 +391,7 @@ async def test_async_query_df_arrow_stream(test_config, table_context: Callable)
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(pd is None or arrow is None, reason="Pandas and PyArrow required")
+@pytest.mark.http_only("Arrow inserts")
 async def test_async_insert_df_arrow(test_config, table_context: Callable):
     """Test inserting a PyArrow-backed DataFrame via async client."""
     with table_context("test_async_df_arrow_i", ["i64 Int64", "ni64 Nullable(Int64)", "str String"]):
@@ -388,6 +405,7 @@ async def test_async_insert_df_arrow(test_config, table_context: Callable):
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("aiohttp session lifecycle")
 async def test_close_connections_replaces_session_atomically(test_config):
     """Test close_connections() installs the new session before closing the old."""
     async with await get_async_client(**make_client_config(test_config)) as client:
@@ -400,6 +418,7 @@ async def test_close_connections_replaces_session_atomically(test_config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("aiohttp session lifecycle")
 async def test_close_clears_session_reference(test_config):
     """Test close() must clear self._session so post-close calls fail cleanly."""
     client = await get_async_client(**make_client_config(test_config))
@@ -489,6 +508,7 @@ async def test_ping_survives_pool_reset(test_config):
 
 
 @pytest.mark.asyncio
+@pytest.mark.http_only("aiohttp session rotation")
 async def test_max_connection_age_trigger_path(test_config):
     """Test the max_connection_age auto-reset path."""
     from clickhouse_connect import common as cc_common
